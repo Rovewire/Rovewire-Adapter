@@ -872,3 +872,120 @@ test('a closed client refuses further work', async () => {
     (error: unknown) => error instanceof ClientError && error.code === 'client_closed',
   );
 });
+
+// Pause one local write so cancellation races its commit, not a network wait.
+function holdWrite(store: MemoryRequestStore, matches: (value: RequestBinding) => boolean) {
+  let release!: () => void;
+  let writing!: () => void;
+  const paused = new Promise<void>(resolve => { writing = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const write = store.write.bind(store);
+  store.write = async value => {
+    if (matches(value)) {
+      writing();
+      await resume;
+    }
+    await write(value);
+  };
+  return async (client: DefaultPeerClient, work: Promise<unknown>) => {
+    await paused;
+    const cancellation = client.cancel(REQUEST_ID);
+    // Let any unprotected write finish without waiting on a serialized commit.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+    await Promise.all([work, cancellation]);
+  };
+}
+
+test('a delayed not_found write cannot overwrite a concurrent pre-acceptance cancellation', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding({ state: 'pending' }));
+  const transport = submissionTransport()
+    .on('lookup_receipt', () => ({ receipt: formatLookupOutput(REQUESTER, { state: 'not_found' }) }))
+    .on('cancel', () => ({ requestId: REQUEST_ID, accepted: true, state: 'cancelled_before_acceptance' }));
+  const client = clientWith(transport, store);
+  const race = holdWrite(store, value => value.state === 'unknown');
+  await race(client, client.recover(REQUEST_ID));
+  const final = await store.read(REQUEST_ID);
+  assert.equal(final?.state, 'cancelled');
+  assert.equal(final.cancellation?.beforeAcceptance, true);
+  assert.deepEqual((await clientWith(transport, store).recover(REQUEST_ID))?.binding, final);
+  assert.equal(transport.calls.includes('submit'), false);
+});
+
+test('a late cancel acknowledgement cannot recreate or change a replaced binding', async () => {
+  for (const replacement of [null, binding({ inputDigest: 'd'.repeat(64) })]) {
+    const store = new MemoryRequestStore();
+    await store.write(binding({ state: 'pending' }));
+    const transport = submissionTransport().on('cancel', async () => {
+      if (replacement) await store.write(replacement);
+      else await store.remove(REQUEST_ID);
+      return { requestId: REQUEST_ID, accepted: true, state: 'cancelled_before_acceptance' };
+    });
+    await assert.rejects(clientWith(transport, store).cancel(REQUEST_ID), { code: 'client_protocol_violation' });
+    assert.deepEqual(await store.read(REQUEST_ID), replacement);
+  }
+});
+
+test('a confirmed pre-acceptance cancellation excludes any later task admission', async () => {
+  for (const operation of ['submit', 'lookup_receipt']) {
+    const store = new MemoryRequestStore();
+    await store.write(binding({ state: 'pending' }));
+    const transport = submissionTransport()
+      .on('cancel', () => ({ requestId: REQUEST_ID, accepted: true, state: 'cancelled_before_acceptance' }));
+    const client = clientWith(transport, store);
+    transport.on(operation, async () => {
+      await client.cancel(REQUEST_ID);
+      return operation === 'submit' ? submitAck(REQUEST_ID)
+        : { receipt: formatLookupOutput(REQUESTER, { state: 'running', taskId: TASK_ID }) };
+    });
+    await assert.rejects(operation === 'submit' ? client.submit(submission) : client.recover(REQUEST_ID),
+      { code: 'client_protocol_violation' });
+    const final = await store.read(REQUEST_ID);
+    assert.equal(final?.state, 'cancelled');
+    assert.equal(final.taskId, undefined);
+    assert.equal(final.cancellation?.beforeAcceptance, true);
+    const beforeRetry = [...transport.calls];
+    await assert.rejects(client.submit(submission), { code: 'client_invalid_input' });
+    assert.deepEqual(transport.calls, beforeRetry);
+  }
+});
+
+test('a late missing receipt cannot rewind an acceptance committed during lookup', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding({ state: 'pending' }));
+  const transport = submissionTransport().on('submit', () => submitAck(REQUEST_ID));
+  const client = clientWith(transport, store);
+  transport.on('lookup_receipt', async () => {
+    await client.submit(submission);
+    return { receipt: formatLookupOutput(REQUESTER, { state: 'not_found' }) };
+  });
+  const recovered = await client.recover(REQUEST_ID);
+  assert.equal(recovered?.receipt.state, 'not_found');
+  assert.deepEqual(recovered.binding, binding({ taskId: TASK_ID, cursor: 'c0' }));
+  assert.deepEqual(await store.read(REQUEST_ID), recovered.binding);
+  assert.equal(transport.calls.filter(op => op === 'submit').length, 1);
+});
+
+test('cursor and artifact checkpoints preserve a cancellation committed while reading', async () => {
+  for (const op of ['resume_events', 'fetch_artifact']) {
+    const store = new MemoryRequestStore();
+    await store.write(binding({ taskId: TASK_ID }));
+    const bytes = artifactBytes(8);
+    const transport = submissionTransport()
+      .on('cancel', () => ({ requestId: REQUEST_ID, accepted: true, state: 'cancelled' }))
+      .on('resume_events', () => ({ accepted: true }))
+      .on('fetch_artifact', () => chunkAt(bytes, 0));
+    transport.streamEvents = [{ cursor: 'c1', name: 'progress', data: {} }];
+    const client = clientWith(transport, store);
+    const race = holdWrite(store, value => !!(value.cursor || value.artifacts));
+    const checkpoint = op === 'resume_events' ? (await client.resumeEvents(REQUEST_ID))[Symbol.asyncIterator]().next()
+      : client.fetchArtifact({ requestId: REQUEST_ID, artifactId: 'report', digest: sha256Hex(bytes) });
+    await race(client, checkpoint);
+    const final = await store.read(REQUEST_ID);
+    assert.equal(final?.state, 'cancelled');
+    assert.equal(final.cancellation?.terminalConfirmed, true);
+    if (op === 'resume_events') assert.equal(final.cursor, 'c1');
+    else assert.equal(final.artifacts?.[0]?.offset, bytes.length);
+  }
+});
