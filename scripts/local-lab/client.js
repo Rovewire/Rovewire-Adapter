@@ -92,10 +92,39 @@ window.__ModuleLoader__.load({
     }
 
     function createDshMutationSender(send, getStorage) {
-      return function (scope, sessionId, host) {
-        var prefix = (host ? 'rovewire.pi.pending.v1/' : 'rovewire.dsh.pending.v1/') + JSON.stringify([scope, sessionId]) + '/';
+      return function (scope, sessionId, host, submissionSessionId, sessionRoute) {
+        function roots(family, id) {
+          var suffix = '.v1/' + JSON.stringify([scope, id]) + '/';
+          return { plain: 'rovewire.' + family + '.pending' + suffix, attached: 'rovewire.' + family + '.attached' + suffix };
+        }
+        // Legacy Pi keys are host::native. R2 formerly shared their namespace
+        // but used either a Core UUID (create) or a native digest (open).
+        var nativeDigest = /^[a-f0-9]{64}$/;
+        var coreId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+        var ambiguous = nativeDigest.test(sessionId) || coreId.test(sessionId);
+        var family = !host ? 'dsh' : submissionSessionId ? 'r2' : ambiguous ? 'legacy' : 'pi';
+        var primary = roots(family, submissionSessionId || sessionId);
+        var locations = [primary];
+        // Reconcile old records only through a bound lookup. Never resubmit a
+        // pre-upgrade intent whose original binding cannot be verified.
+        if (host && submissionSessionId) {
+          if (coreId.test(submissionSessionId)) locations.push(roots('pi', submissionSessionId));
+          if (nativeDigest.test(sessionId)) locations.push(roots('pi', sessionId));
+        }
 
-        var attachedPrefix = 'rovewire.pi.attached.v1/' + JSON.stringify([scope, sessionId]) + '/';
+        function find(saved, id) {
+          for (var root of locations) {
+            var key = root.plain + id;
+            var value = saved.getItem(key);
+            if (value !== null) return { key: key, prompt: value, primary: root === primary };
+            key = root.attached + id;
+            value = host ? saved.getItem(key) : null;
+            if (value !== null) {
+              var intent = JSON.parse(value);
+              return { key: key, prompt: intent.prompt, attachments: intent.attachments, primary: root === primary };
+            }
+          }
+        }
 
         function storage() {
           if (!scope) throw new Error('The Gateway must identify both devices before sending a remote instruction.');
@@ -105,7 +134,8 @@ window.__ModuleLoader__.load({
         async function dispatch(saved, key, requestId, prompt, recover, resendMissing, attachments) {
           var result;
           try {
-            var body = { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt };
+            var body = { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt,
+              submissionSessionId: submissionSessionId, sessionRoute: sessionRoute };
             if (attachments) body.attachments = attachments;
             result = await send(recover ? 'recoverTurn' : 'submit', body);
             if (recover && resendMissing && result.receiptMissing === true) result = await send('submit', body);
@@ -135,43 +165,40 @@ window.__ModuleLoader__.load({
             for (var i = 0; i < saved.length; i++) {
               var key = saved.key(i);
               if (!key) continue;
-              var attached = host && key.startsWith(attachedPrefix);
-              var root = attached ? attachedPrefix : prefix;
-              if (!key.startsWith(root)) continue;
-              var value = saved.getItem(key);
-              if (value !== null) records.push({ requestId: key.slice(root.length), prompt: attached ? JSON.parse(value).prompt : value });
+              for (var root of locations) {
+                var prefix = host && key.startsWith(root.attached) ? root.attached : root.plain;
+                if (!key.startsWith(prefix)) continue;
+                var id = key.slice(prefix.length);
+                var intent = find(saved, id);
+                if (intent && intent.key === key) records.push({ requestId: id, prompt: intent.prompt });
+              }
             }
             return records;
           },
           uploadChunk: function (attachment, offset, data, signal) {
-            return send('attachmentChunk', { sessionId: sessionId, submissionScope: scope, attachment: attachment, offset: offset, data: data }, signal);
+            return send('attachmentChunk', { sessionId: sessionId, submissionScope: scope, submissionSessionId: submissionSessionId,
+              sessionRoute: sessionRoute, attachment: attachment, offset: offset, data: data }, signal);
           },
           submit: async function (prompt, requestId, attachments) {
             var saved = storage();
             if (host && this.pending().length > 0) throw new Error('Check the pending Pi turn before sending again.');
             var id = requestId || crypto.randomUUID();
-            var key = (attachments ? attachedPrefix : prefix) + id;
+            var key = (attachments ? primary.attached : primary.plain) + id;
             // Persist only the intent and verified attachment references.
             saved.setItem(key, attachments ? JSON.stringify({ prompt: prompt, attachments: attachments }) : prompt);
             return dispatch(saved, key, id, prompt, false, false, attachments);
           },
           check: async function (id) {
             var saved = storage();
-            var key = prefix + id;
-            var prompt = saved.getItem(key);
-            if (prompt === null) return { settled: true };
-            return dispatch(saved, key, id, prompt, true);
+            var intent = find(saved, id);
+            if (!intent) return { settled: true };
+            return dispatch(saved, intent.key, id, intent.prompt, true, false, intent.attachments);
           },
           retry: async function (id) {
             var saved = storage();
-            var key = prefix + id;
-            var prompt = saved.getItem(key);
-            if (prompt !== null) return dispatch(saved, key, id, prompt, host, true);
-            key = attachedPrefix + id;
-            var value = host ? saved.getItem(key) : null;
-            if (value === null) throw new Error('This submission is no longer pending.');
-            var intent = JSON.parse(value);
-            return dispatch(saved, key, id, intent.prompt, host, true, intent.attachments);
+            var intent = find(saved, id);
+            if (!intent) throw new Error('This submission is no longer pending.');
+            return dispatch(saved, intent.key, id, intent.prompt, host, intent.primary, intent.attachments);
           },
         };
       };
@@ -243,7 +270,7 @@ window.__ModuleLoader__.load({
             var binding = bindingFor(session);
             if (!binding || (kind === 'command' && request.position !== 'leading')) return [];
             var result = await action('inputCandidates', {
-              sessionId: binding.serverId, kind: kind, query: request.query,
+              sessionId: binding.serverId, sessionRoute: binding.sessionRoute, kind: kind, query: request.query,
             }, request.signal);
             if (request.signal.aborted || bindingFor(session) !== binding) return [];
             if (result.status !== 'ok') throw new Error(result.message || 'Pi input discovery failed');
@@ -351,9 +378,11 @@ window.__ModuleLoader__.load({
           }
           var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
           var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
+          var changed = state.sessionRoute !== data.sessionRoute;
+          if (changed && activeBinding) localSessionSelected();
           device = gateway === 'stopped' ? null : (data.device || null);
           update({
-            gateway: gateway, pi: pi, command: typeof data.command === 'string' ? data.command : null,
+            sessionRoute: data.sessionRoute, gateway: gateway, pi: pi, command: typeof data.command === 'string' ? data.command : null,
             canStart: data.canStart === true, checking: false, loading: false, error: '', statusLoaded: true,
             sessions: gateway === 'stopped' ? [] : (data.sessions || []),
             settings: data.settings || state.settings,
@@ -494,11 +523,14 @@ window.__ModuleLoader__.load({
 
       function open(sessionId) {
         update({ activeSessionId: sessionId, view: undefined, error: '', permission: state.permission, hostDraft: [], hostRunningTools: [] });
-        return action('open', { sessionId: sessionId }).then(function (result) {
+        var route = state.sessionRoute;
+        return action('open', { sessionId: sessionId, sessionRoute: route }).then(function (result) {
+          if (state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope, result.summary.sessionId, result.view.kind === 'host') : null, update);
+            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope,
+              result.summary.sessionId, result.view.kind === 'host', result.submissionSessionId, route) : null, update, route);
           update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
@@ -513,12 +545,15 @@ window.__ModuleLoader__.load({
 
       function create(selection, confirmed) {
         update({ creating: true, error: '' });
-        return action('create', { selection: selection, confirmed: confirmed === true }).then(function (result) {
+        var route = state.sessionRoute;
+        return action('create', { selection: selection, confirmed: confirmed === true, sessionRoute: route }).then(function (result) {
+          if (state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
           if (result.status === 'confirmation_required') { update({ creating: false }); return result; }
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope, result.summary.sessionId, result.view.kind === 'host') : null, update);
+            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope,
+              result.summary.sessionId, result.view.kind === 'host', result.submissionSessionId, route) : null, update, route);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
             sessions: mergeSummary(state.sessions, result.summary), creating: false });
           project(activeBinding, result, false);
@@ -599,7 +634,7 @@ window.__ModuleLoader__.load({
 
     function isAccessFailure(error) { return error.code === 'authentication' || error.code === 'revoked'; }
 
-    function createBinding(ctx, summary, view, permission, loseAccess, sender, storeUpdate) {
+    function createBinding(ctx, summary, view, permission, loseAccess, sender, storeUpdate, sessionRoute) {
       var serverId = summary.sessionId;
       var isHostBinding = !!(view && view.kind === 'host');
       var sessionId = 'rovewire-remote-' + serverId;
@@ -978,7 +1013,7 @@ window.__ModuleLoader__.load({
         if (hostSyncing) { hostWatch = setTimeout(followHost, 200); return; }
         if (followFailures.host >= FOLLOW_LIMIT) { update({ lastAgentError: '同步已暂停，请手动刷新或重新打开会话' }); return; }
         hostSyncing = true;
-        action('sync', { sessionId: serverId }).then(async function (result) {
+        action('sync', { sessionRoute: sessionRoute, sessionId: serverId }).then(async function (result) {
           if (disposed) return;
           if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
           followFailures.host = 0;
@@ -1013,7 +1048,7 @@ window.__ModuleLoader__.load({
       function followDsh() {
         if (disposed) return;
         if (followFailures.dsh >= FOLLOW_LIMIT) { update({ lastAgentError: '同步已暂停，请手动刷新或重新打开会话' }); return; }
-        action('sync', { sessionId: serverId, after: dshCursor }).then(function (result) {
+        action('sync', { sessionRoute: sessionRoute, sessionId: serverId, after: dshCursor }).then(function (result) {
           if (disposed) return;
           if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
           followFailures.dsh = 0;
@@ -1034,7 +1069,7 @@ window.__ModuleLoader__.load({
         if (disposed || !reference || detailsInFlight.has(callId)) return;
         detailsInFlight.add(callId);
         var content;
-        action('detail', { sessionId: serverId, cursor: reference.cursor }).then(function (result) {
+        action('detail', { sessionRoute: sessionRoute, sessionId: serverId, cursor: reference.cursor }).then(function (result) {
           if (result.status !== 'ok') throw new Error(result.message || 'Detail unavailable');
           if (result.detail.state !== 'verified') throw new Error(result.detail.message || 'Reconnect required');
           content = [result.detail.content, 'SHA-256 ' + result.detail.sha256].join('\n');
@@ -1178,7 +1213,7 @@ window.__ModuleLoader__.load({
       if (view && view.kind === 'dsh') dshWatch = setTimeout(followDsh, 0);
       else if (view && view.kind === 'host') hostWatch = setTimeout(followHost, 0);
       return {
-        sessionId: sessionId, serverId: serverId, binding: binding, session: session,
+        sessionId: sessionId, serverId: serverId, sessionRoute: sessionRoute, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
         submit: session.submit, isHostBinding: isHostBinding, retrySubmission: sender ? retrySubmission : undefined,
         get canSubmit() { return !busy && !sessionState.getSnapshot().running; },
