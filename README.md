@@ -152,13 +152,15 @@ Run `npm run typecheck`, `npm test` and `npm run build`. Build the owned fixture
 With `ROVEWIRE_TEST_DSH_CONTROLLER` pointing to the installed
 `@deepseek-ai/dsh-api-session-controller/lib/types` directory, run the
 following after `npm test` to exercise the installed agent loop, JSONL
-storage, job controller and retry path.
+storage, job controller, retry path and in-process subagents.
 
 ```sh
-node --test .test-dist/tests/dsh-durable-controls.test.js .test-dist/tests/dsh-retry-identity.test.js
+node --test .test-dist/tests/dsh-durable-controls.test.js .test-dist/tests/dsh-retry-identity.test.js .test-dist/tests/dsh-subagent.test.js
 ```
 
 The job case starts and cancels a short-lived Bash process on Unix.
-The retry case uses the installed provider adapter with a loopback HTTP
-endpoint that returns a 503 followed by a streamed reply. It needs no
-external account or model.
+The retry and subagent cases use the installed provider adapter with a
+loopback HTTP endpoint. A 503 followed by a streamed reply exercises
+retry identity. The subagent case queues a second turn, interrupts it
+in flight and checks the child log and the parent's settlement notice.
+These cases need no external account or model.
