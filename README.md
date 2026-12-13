@@ -141,10 +141,26 @@ and Pi resolves the source contents at send time.
 
 ## Experimental session revision 2
 
-Enable `hostSessionR2` only on a Gateway transport. The option defaults to false. Enable the corresponding legacy session option to allow a negotiated legacy reader at initial connection. A route change after selection requires reopening the client. The recent-window panel renders committed history, provisional blocks and unavailable records. Its reads do not acknowledge a durable replica. Advanced operations exposed by the transport have separate UI coverage.
+Enable `hostSessionR2` only on a Gateway transport. The option defaults to false. Enable the corresponding legacy session option to allow a negotiated legacy reader at initial connection. After an endpoint or protocol change, refresh the session list and reopen the session. The browser echoes the catalog’s `sessionRoute` on panel actions; old bindings cannot follow the new route. Pending turns are stored by authenticated endpoint pair and Core session ID, not the catalog handle. Background receipt checks never resend a message. Older R2 records can be checked against a matching binding but cannot be resubmitted. The recent-window panel renders committed history, provisional blocks and unavailable records. Its reads do not acknowledge a durable replica. Advanced operations exposed by the transport have separate UI coverage.
 
 The executor needs a matching Gateway with the DSH bridge enabled. The local host uses the authenticated endpoint and session workspace. Model catalog access and message-anchored forks require a creation grant. The DSH model selector can also persist a host default, so session-only selection is unavailable. Prompt queue admission does not imply completion. DSH exposes a partial text queue of user RPC items. Edit, remove or steer with the latest queue revision. The upstream mutation API lacks a transactional revision check. Reload after conflicts and reconcile unknown outcomes. The experimental panel API accepts `queueUpdate`, `command`, `compact` and an explicit submit mode with optional `attemptId` on supported bindings. These actions require the original submission scope and a request ID.
 
 The optional Gateway `ROVEWIRE_R2_CONTROL_GRANTS` setting grants named actions for one exact peer, host and workspace. Leave unset by default. The binding determines the `features` returned by panel open. Explicit `controls` and `interactions` actions read the corresponding session projections using the current submission scope. Only request interactions while able to answer them. This takes a short exclusive lease in DSH. Submit `type="control"` with `sessionId`, `submissionScope`, an advertised `operation`, its typed `input` and the same `requestId` across retries. Supported controls cover archive, clone, retry, interaction response, agents, jobs, plan updates and Pi statistics. Cancellation uses `type="cancel"` with `attemptId`. The panel API does not add a visual widget for every action.
 
 Run `npm run typecheck`, `npm test` and `npm run build`. Build the owned fixture from the matching runtime revision. Set `ROVEWIRE_PI_HOST_GATEWAY_TARGET` to the binary directory. For the paired Pi test set `PI_ROVEWIRE_DIR` to the built Pi checkout and `ROVEWIRE_R2_E2E=1`. Set `ROVEWIRE_R2_PI_DIST` to a second Pi distribution directory to test its CLI and public entry together. For the DSH stream controller test set `ROVEWIRE_TEST_DSH_CONTROLLER` to the installed controller's `lib/types` directory. Run `node --test --test-name-pattern "R2 paired" .test-dist/tests/pi-host-e2e.test.js`. Also run `node --test .test-dist/tests/dsh-native-controls.test.js`. These tests load installed Cordis, Session and controller implementations. Paired tests use isolated state, synthetic DSH storage and agent effects, and a local Pi model fixture.
+
+With `ROVEWIRE_TEST_DSH_CONTROLLER` pointing to the installed
+`@deepseek-ai/dsh-api-session-controller/lib/types` directory, run the
+following after `npm test` to exercise the installed agent loop, JSONL
+storage, job controller, retry path and in-process subagents.
+
+```sh
+node --test .test-dist/tests/dsh-durable-controls.test.js .test-dist/tests/dsh-retry-identity.test.js .test-dist/tests/dsh-subagent.test.js
+```
+
+The job case starts and cancels a short-lived Bash process on Unix.
+The retry and subagent cases use the installed provider adapter with a
+loopback HTTP endpoint. A 503 followed by a streamed reply exercises
+retry identity. The subagent case queues a second turn, interrupts it
+in flight and checks the child log and the parent's settlement notice.
+These cases need no external account or model.

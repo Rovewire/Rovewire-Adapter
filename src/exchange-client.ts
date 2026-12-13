@@ -84,14 +84,15 @@ export class ExchangePanel {
   readonly #targets = new Map<string, Session>();
   readonly #workspaces = new Map<string, { host: string; workspace: string }>();
   readonly #open = new Map<string, Open>();
-  #route?: { scope: string; r2: boolean };
+  readonly #legacyOpened = new Set<string>();
+  #route?: { scope: string; r2: boolean; token: string; changed: boolean };
   constructor(gateway: GatewayTransport, private readonly settings: RemoteUiSettingsController,
     private readonly legacy?: LegacyPanel) {
     this.#client = new ExchangeClient(gateway);
   }
   // Negotiate before discovery. A route cannot silently change under an
   // in-flight command, even after the connection is re-established.
-  private async route() {
+  private async route(discover = false) {
     const session = await this.#client.gateway.connect();
     const scope = dshSubmissionScope(session);
     if (!scope) throw new GatewayError('authentication', 'Missing authenticated endpoint pair');
@@ -99,11 +100,18 @@ export class ExchangePanel {
     if (!session.capabilities.includes('host_session_v1') || (!r2 && !this.legacy)) {
       throw new GatewayError('unsupported_capability', 'Session protocol is unavailable');
     }
-    if (this.#route && (this.#route.scope !== scope || this.#route.r2 !== r2)) {
-      throw new GatewayError('outcome_unknown', 'Session route changed. Reopen before continuing.');
-    }
-    this.#route = { scope, r2 };
+    if (this.#route?.scope === scope && this.#route.r2 === r2) return this.#route;
+    if (this.#route && !discover) throw this.routeChanged();
+    this.#targets.clear();
+    this.#workspaces.clear();
+    this.#open.clear();
+    this.#legacyOpened.clear();
+    this.#route = { scope, r2, token: randomUUID(), changed: !!this.#route };
     return this.#route;
+  }
+
+  private routeChanged() {
+    return new GatewayError('outcome_unknown', 'Session route changed. Refresh the session list and reopen the session.');
   }
 
   failure(error: unknown): object {
@@ -112,8 +120,13 @@ export class ExchangePanel {
       message: error instanceof Error ? error.message : 'Host exchange failed' };
   }
   async state(): Promise<Record<string, unknown>> {
-    const { scope, r2 } = await this.route();
-    if (!r2) return this.legacy!.state();
+    const route = await this.route(true);
+    const { scope, r2, token: sessionRoute } = route;
+    if (!r2) {
+      const state = await this.legacy!.state();
+      if (this.#route !== route) throw this.routeChanged();
+      return { ...state, sessionRoute };
+    }
     const description = await this.#client.call('host.describe', {}, {}, undefined, scope);
     const workspaces = new Map<string, { host: string; workspace: string }>();
     const targets = new Map<string, Session>();
@@ -152,18 +165,37 @@ export class ExchangePanel {
         page = next;
       } while (page);
     }
+    const settings = await this.settings.read();
+    if (this.#route !== route) throw this.routeChanged();
     this.#targets.clear();
     this.#workspaces.clear();
     for (const [k, v] of targets) this.#targets.set(k, v);
     for (const [k, v] of workspaces) this.#workspaces.set(k, v);
-    return { device: { id: scope, label: 'Rovewire', workspaces: groups }, presets: [], settings: await this.settings.read(),
+    return { sessionRoute, device: { id: scope, label: 'Rovewire', workspaces: groups }, presets: [], settings,
       hostSessions: true, hostStatus: { kind: 'ready' }, sessions };
   }
 
   async action(body: Record<string, unknown>): Promise<object> {
-    const { scope, r2 } = await this.route();
-    if (!r2) return this.legacy!.action(body);
+    const route = await this.route();
+    const { scope, r2 } = route;
+    // Older callers did not echo a route token. Accept them only until the
+    // first route change, never against a newly negotiated reader.
+    if (this.#route !== route || ((route.changed || body.sessionRoute !== undefined) && body.sessionRoute !== route.token)) {
+      throw this.routeChanged();
+    }
     let key = stringOrEmpty(body.sessionId);
+    if (!r2) {
+      // Legacy readers may cache conversations across catalog refreshes.
+      // Only a fresh successful open/create can admit a new binding.
+      const opening = body.type === 'open' || body.type === 'create';
+      if (route.changed && !opening && !this.#legacyOpened.has(key)) throw this.routeChanged();
+      const result = await this.legacy!.action(body);
+      if (this.#route !== route) throw this.routeChanged();
+      if (route.changed && opening && isRecord(result) && result.status === 'ok' && isRecord(result.summary)) {
+        this.#legacyOpened.add(string(result.summary.sessionId));
+      }
+      return result;
+    }
     if (body.type === 'open' || body.type === 'create') {
       let session: Session;
       let opened: Fields;
@@ -187,13 +219,20 @@ export class ExchangePanel {
       const live = records(fields(binding.profile).features).some(f => f.name === 'live.baseline');
       const features = new Set(records(fields(binding.profile).features).map(f => string(f.name)));
       const entry: Open = { epoch: string(fields(binding.profile).epoch), features, live, scope, target, session, mode, uploads: new Map(), resources: new Map() };
-      this.#open.set(key, entry);
+      if (this.#route !== route) throw this.routeChanged();
       const view = await this.view(key, entry);
-      return { status: 'ok', view, features: [...features], submissionScope: scope, summary: { sessionId: key, deviceId: session.host,
+      if (this.#route !== route) throw this.routeChanged();
+      this.#open.set(key, entry);
+      // Keep catalog routing separate from the durable Core session identity.
+      return { status: 'ok', view, submissionSessionId: target.session_id, features: [...features], submissionScope: scope,
+        summary: { sessionId: key, deviceId: session.host,
         workspaceId: JSON.stringify([session.host, session.workspace]), title: session.title, pending: view.running } };
     }
     const entry = this.#open.get(key);
     if (!entry || scope !== entry.scope) throw new GatewayError('not_found', 'Open the session on this connection');
+    if (body.submissionSessionId !== undefined && body.submissionSessionId !== entry.target.session_id) {
+      throw this.routeChanged();
+    }
     const call = (op: string, fields: Fields, id?: string) => this.#client.call(op, entry.target, fields, id, entry.scope);
     if (body.type === 'sync') return { status: 'ok', view: await this.view(key, entry) };
     if (body.type === 'history') {
