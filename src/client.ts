@@ -16,11 +16,9 @@
  *
  * ## Lost receipts
  *
- * A peer that answers `receipt=not_found` for an identity the host still holds
- * is not proof that the task never ran, and it never authorizes a resubmit.
- * {@link PeerClient.recover} therefore downgrades the binding to `unknown`
- * and returns the receipt as-is; only an explicit caller decision may start a
- * new request, and it must use a new identity.
+ * A missing task receipt leaves the outcome unknown unless the worker
+ * confirmed cancellation before acceptance. {@link PeerClient.recover}
+ * returns the original receipt and never submits work.
  *
  * @module
  */
@@ -232,12 +230,19 @@ export function stateForReceipt(receipt: Receipt): RequestState {
 }
 
 function assertTaskMatches(binding: RequestBinding, receipt: Receipt): void {
-  if (binding.taskId !== undefined && receipt.state !== 'not_found' && receipt.taskId !== binding.taskId) {
+  if (receipt.state === 'not_found') return;
+  if (binding.cancellation?.beforeAcceptance) {
+    throw new ClientError('client_protocol_violation', 'Lookup returned a task after cancellation before acceptance');
+  }
+  if (binding.taskId !== undefined && receipt.taskId !== binding.taskId) {
     throw new ClientError('client_protocol_violation', 'Lookup receipt belongs to a different accepted task');
   }
 }
 
 function assertSubmissionMatches(current: RequestBinding, request: RequestBinding): void {
+  if (current.cancellation?.beforeAcceptance) {
+    throw new ClientError('client_invalid_input', 'Request was cancelled before acceptance');
+  }
   if (current.workerId !== request.workerId || current.inputDigest !== request.inputDigest) {
     throw new ClientError('client_invalid_input', 'Request ID is already bound to a different worker or input');
   }
@@ -335,6 +340,9 @@ export class DefaultPeerClient implements PeerClient {
     if (!current || current.workerId !== request.workerId || current.inputDigest !== request.inputDigest) {
       throw new ClientError('client_protocol_violation', 'Request binding changed during submission');
     }
+    if (current.cancellation?.beforeAcceptance) {
+      throw new ClientError('client_protocol_violation', 'Peer acknowledged a task after cancellation before acceptance');
+    }
     if (current.taskId !== undefined && current.taskId !== ack.taskId) {
       throw new ClientError('client_protocol_violation', 'Peer acknowledged a different accepted task');
     }
@@ -380,13 +388,12 @@ export class DefaultPeerClient implements PeerClient {
       { requestId, ...(cursor === undefined ? {} : { cursor }) },
       options,
     );
-    const store = this.store;
+    const advance = (cursor: string) => this.#checkpoint(binding, current => ({ ...current, cursor }));
     return {
       [Symbol.asyncIterator]: async function* iterate(): AsyncIterator<PeerEvent> {
         try {
           for await (const event of stream) {
-            const current = await store.read(requestId);
-            if (current !== null) await store.write({ ...current, cursor: event.cursor });
+            await advance(event.cursor);
             yield event;
           }
         } finally {
@@ -476,18 +483,12 @@ export class DefaultPeerClient implements PeerClient {
       hash.update(bytes);
       offset += chunk.length;
 
-      const current = await this.store.read(input.requestId);
-      if (current !== null) {
-        await this.store.write({
-          ...current,
-          artifacts: mergeArtifactCheckpoint(current.artifacts, {
-            artifactId: input.artifactId,
-            offset,
-            digest: input.digest,
-            totalBytes,
-          }),
-        });
-      }
+      await this.#checkpoint(binding, current => ({
+        ...current,
+        artifacts: mergeArtifactCheckpoint(current.artifacts, {
+          artifactId: input.artifactId, offset, digest: input.digest, totalBytes,
+        }),
+      }));
       if (offset === totalBytes) break;
     }
 
@@ -513,16 +514,18 @@ export class DefaultPeerClient implements PeerClient {
   async cancel(requestId: string, options?: CancelOptions): Promise<CancelAck> {
     this.#assertOpen();
     assertClientRequestId(requestId);
-    const binding = await this.store.read(requestId);
-    if (binding === null) {
-      throw new ClientError('client_unknown_request', `No local binding for request ${requestId}`);
-    }
+    // Reserve the intent with the same per-request queue as recovery. Never
+    // hold that queue during a transport call.
     const requestedAt = Date.now();
-    // Persist intent first: a cancel that was sent but not recorded would
-    // otherwise look like a request that is still running.
-    await this.store.write({
-      ...binding,
-      cancellation: binding.cancellation?.terminalConfirmed ? binding.cancellation : { requested: true, requestedAt, acknowledged: false },
+    const binding = await this.#commitBinding(requestId, async () => {
+      const current = await this.store.read(requestId);
+      if (!current) throw new ClientError('client_unknown_request', `No local binding for request ${requestId}`);
+      if (!current.cancellation?.terminalConfirmed) {
+        await this.store.write({
+          ...current, cancellation: { requested: true, requestedAt, acknowledged: false },
+        });
+      }
+      return current;
     });
     const ack = await this.transport.cancel(
       { requestId, ...(options?.reason === undefined ? {} : { reason: options.reason }) },
@@ -537,12 +540,24 @@ export class DefaultPeerClient implements PeerClient {
         `Peer reported non-canonical cancel state '${ack.state}'`,
       );
     }
-    const current = (await this.store.read(requestId)) ?? binding;
-    const terminal = current.cancellation?.terminalConfirmed === true || (ack.accepted && isTerminalCancelState(ack.state));
-    await this.store.write({
-      ...current,
-      ...(terminal ? { state: 'cancelled' as const } : {}),
-      cancellation: { requested: true, requestedAt, acknowledged: terminal || ack.accepted, ...(terminal ? { terminalConfirmed: true } : {}) },
+    await this.#checkpoint(binding, current => {
+      const beforeAcceptance = ack.accepted && ack.state === 'cancelled_before_acceptance';
+      if (beforeAcceptance && current.taskId !== undefined) {
+        throw new ClientError('client_protocol_violation', 'Peer reported pre-acceptance cancellation for an accepted task');
+      }
+      if (current.cancellation?.terminalConfirmed) return current;
+      const terminal = ack.accepted && isTerminalCancelState(ack.state);
+      return {
+        ...current,
+        ...(terminal ? { state: 'cancelled' as const } : {}),
+        cancellation: {
+          requested: true,
+          requestedAt,
+          acknowledged: ack.accepted,
+          ...(terminal ? { terminalConfirmed: true } : {}),
+          ...(beforeAcceptance ? { beforeAcceptance: true } : {}),
+        },
+      };
     });
     return ack;
   }
@@ -550,11 +565,9 @@ export class DefaultPeerClient implements PeerClient {
   /**
    * Re-read a persisted request and recover its current receipt.
    *
-   * Recovery never resubmits. A `not_found` receipt after a restart means the
-   * peer holds no record for this identity — the original task may still have
-   * run — so the binding is retained and downgraded to `unknown` for the
-   * caller to surface, which keeps a lost receipt from turning into a second
-   * execution under the same grant.
+   * A cancellation confirmed before acceptance creates no task to look up.
+   * Other missing receipts leave execution uncertain. Neither case causes
+   * an automatic retry.
    */
   async recover(requestId: string, options?: CallOptions): Promise<RecoveredRequest | null> {
     this.#assertOpen();
@@ -567,7 +580,20 @@ export class DefaultPeerClient implements PeerClient {
     return this.#commitBinding(requestId, () => this.#commitRecovery(binding, receipt));
   }
 
-  // A receipt and a submit reply can both supply the first accepted task ID.
+  // Every checkpoint rewrites the entire row, including task and cancellation
+  // evidence. Read the latest binding inside the queue and never revive a removed one.
+  async #checkpoint(binding: RequestBinding, update: (current: RequestBinding) => RequestBinding): Promise<void> {
+    await this.#commitBinding(binding.requestId, async () => {
+      const current = await this.store.read(binding.requestId);
+      if (!current || current.workerId !== binding.workerId || current.inputDigest !== binding.inputDigest ||
+          (binding.taskId !== undefined && current.taskId !== binding.taskId)) {
+        throw new ClientError('client_protocol_violation', 'Request binding changed during checkpoint');
+      }
+      const next = update(current);
+      if (next !== current) await this.store.write(next);
+    });
+  }
+
   // Serialize only the local read/modify/write, never a peer round trip.
   async #commitBinding<T>(requestId: string, commit: () => Promise<T>): Promise<T> {
     const previous = this.#bindingCommits.get(requestId);
@@ -588,8 +614,14 @@ export class DefaultPeerClient implements PeerClient {
       throw new ClientError('client_protocol_violation', 'Request binding changed during receipt lookup');
     }
     assertTaskMatches(current, receipt);
+    // An older miss cannot rewind evidence that arrived during this lookup.
+    if (receipt.state === 'not_found' && (current.taskId !== binding.taskId ||
+        (current.state !== binding.state && current.state !== 'unknown'))) {
+      return { binding: current, receipt };
+    }
     const confirmedCancellation = current.cancellation?.terminalConfirmed === true &&
-      receipt.state === 'exited' && isCancelledExitCode(receipt.exitCode);
+      ((receipt.state === 'exited' && isCancelledExitCode(receipt.exitCode)) ||
+       (receipt.state === 'not_found' && current.taskId === undefined && current.cancellation.beforeAcceptance === true));
     const state = confirmedCancellation ? 'cancelled' : stateForReceipt(receipt);
     const taskId = receipt.state === 'not_found' ? current.taskId : receipt.taskId;
     if (state === current.state && taskId === current.taskId) return { binding: current, receipt };
