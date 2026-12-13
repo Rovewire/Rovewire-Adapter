@@ -3,6 +3,7 @@ import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
+import { ExchangePanel } from '../src/exchange-client.js';
 import { DshRequesterUi } from '../src/dsh-requester.js';
 import { GatewayError } from '../src/gateway-wire.js';
 import type { GatewayTransport } from '../src/gateway-transport.js';
@@ -93,9 +94,10 @@ type BrowserAction = (type: string, fields: Record<string, unknown>) => Promise<
 type Sender = {
   pending(): { requestId: string; prompt: string }[];
   submit(prompt: string, requestId?: string, attachments?: readonly object[]): Promise<object>;
+  check(id: string): Promise<object>;
   retry(id: string): Promise<object>;
 };
-type Bind = (scope: string | undefined, session: string, host?: boolean) => Sender;
+type Bind = (scope: string | undefined, session: string, host?: boolean, submissionSessionId?: string, sessionRoute?: string) => Sender;
 
 function storage() {
   const entries = new Map<string, string>();
@@ -276,4 +278,109 @@ test('Pi sidebar retries a missing receipt with the original composer request ID
   assert.equal(sender.pending().length, 0);
   await sender.submit('another turn');
   assert.notEqual(ids.at(-1), 'composer-request');
+});
+
+for (const path of ['client.js', 'scripts/local-lab/client.js']) {
+  test(`${path} tracks a created R2 turn by Core session across catalog reopen and checks attachments without replay`, async () => {
+    const saved = storage();
+    const session = randomUUID();
+    const handle = 'd'.repeat(64);
+    const requestId = randomUUID();
+    let found = false;
+    const calls: string[] = [];
+    const transport = {
+      connect: async () => ({ identity, address, capabilities: ['host_session_v1', 'host_session_v1_r2'] }),
+      hostExchange: async ({ op, target, body, request_id }: { op: string; target: Record<string, string>;
+        body: Record<string, unknown>; request_id: string }) => {
+        switch (op) {
+          case 'host.describe': return { result: { hosts: [{ host_ref: 'host' }] } };
+          case 'catalog.list': return { result: {
+            workspaces: [{ workspace_id: 'ws', directions: ['read', 'continue', 'create'] }],
+            sessions: [{ native_handle: handle, workspace_id: 'ws' }],
+          } };
+          case 'session.create':
+          case 'session.bind': return { result: { session: { session_id: session }, binding: {
+            session_id: session, binding_id: 'binding',
+            profile: { epoch: '1', features: [{ name: 'message.submit', modes: ['start'] }] },
+          } } };
+          case 'history.page': return { result: { records: [], cut: '0' } };
+          case 'state.read': return { result: { projections: [] } };
+          case 'resource.begin': return { result: { upload_id: 'up' } };
+          case 'resource.write': return { result: { next_offset: '1' } };
+          case 'resource.finish': return { result: { resource_id: 'asset' } };
+          case 'message.submit':
+            assert.equal(target.session_id, session);
+            calls.push(op);
+            if (request_id === requestId) throw new Error('lost receipt');
+            return { result: { state: 'completed' } };
+          case 'request.lookup':
+            assert.equal(target.session_id, session);
+            assert.equal(target.binding_id, 'binding');
+            assert.equal(body.original_request_id, requestId);
+            calls.push(op);
+            return { result: { found, outcome: { state: 'completed' } } };
+          default: assert.fail(op);
+        }
+      },
+    } as unknown as GatewayTransport;
+    const settings = { read: async () => ({}) } as RemoteUiSettingsController;
+    let panel = new ExchangePanel(transport, settings);
+    const send: BrowserAction = (type, fields) => panel.action({ type, ...fields });
+    type Opened = { submissionScope: string; submissionSessionId: string; summary: { sessionId: string } };
+    const before = await panel.state();
+    const created = await panel.action({ type: 'create', sessionRoute: before.sessionRoute,
+      selection: { workspaceId: JSON.stringify(['host', 'ws']) } }) as Opened;
+    assert.equal(created.summary.sessionId, session);
+    assert.equal(created.submissionSessionId, session);
+    const attachment = { name: 'a.txt', sha256: 'a'.repeat(64), bytes: 1, media_type: 'text/plain' };
+    await panel.action({ type: 'attachmentChunk', attachment, offset: 0, data: 'YQ==',
+      sessionId: session, submissionScope: scope, sessionRoute: before.sessionRoute });
+    const original = (await browserMutation(path, send, saved))(created.submissionScope, created.summary.sessionId,
+      true, created.submissionSessionId, String(before.sessionRoute));
+    await assert.rejects(original.submit('read the file', requestId, [attachment]), /lost receipt/);
+    panel = new ExchangePanel(transport, settings);
+    const after = await panel.state();
+    const opened = await panel.action({ type: 'open', sessionId: handle, sessionRoute: after.sessionRoute }) as Opened;
+    assert.equal(opened.summary.sessionId, handle);
+    assert.equal(opened.submissionSessionId, session);
+    const bind = await browserMutation(path, send, saved);
+    const current = bind(opened.submissionScope, opened.summary.sessionId, true, opened.submissionSessionId, String(after.sessionRoute));
+    assert.equal(current.pending()[0]?.requestId, requestId);
+    assert.equal(bind(scope, handle, true, randomUUID()).pending().length, 0);
+    const legacy = bind(scope, session, true);
+    assert.equal(legacy.pending().length, 0);
+    await assert.rejects(legacy.retry(requestId), /no longer pending/);
+    assert.equal(bind(scope + '-other', handle, true, session).pending().length, 0);
+    await assert.rejects(current.check(requestId), /Receipt unavailable/);
+    await assert.rejects(current.submit('do not duplicate'), /pending/);
+    await assert.rejects(panel.action({ type: 'submit', sessionId: handle, submissionSessionId: 'other',
+      submissionScope: scope, sessionRoute: after.sessionRoute }), { code: 'outcome_unknown' });
+    found = true;
+    await current.check(requestId);
+    assert.equal(current.pending().length, 0);
+    assert.deepEqual(calls, ['message.submit', 'request.lookup', 'request.lookup']);
+    await current.submit('next message');
+    assert.equal(calls.length, 4);
+  });
+}
+
+test('pre-upgrade R2 UUID and handle records are lookup-only, never resent on a missing receipt', async () => {
+  const saved = storage();
+  const handle = 'e'.repeat(64);
+  const calls: string[] = [];
+  const bind = await browserMutation('client.js', async type => {
+    calls.push(type);
+    return calls.length % 2 === 1 ? { status: 'error', receiptMissing: true } : { status: 'ok', settled: true };
+  }, saved);
+  const session = randomUUID();
+  for (const key of [session, handle]) {
+    saved.setItem('rovewire.pi.pending.v1/' + JSON.stringify([scope, key]) + '/saved-id', 'legacy');
+    assert.equal(bind(scope, key, true).pending().length, 0);
+    const reopened = bind(scope, handle, true, session);
+    assert.equal(reopened.pending()[0]?.requestId, 'saved-id');
+    await assert.rejects(reopened.retry('saved-id'), /status unavailable/);
+    await reopened.check('saved-id');
+    assert.equal(saved.length, 0);
+  }
+  assert.deepEqual(calls, Array(4).fill('recoverTurn'));
 });
