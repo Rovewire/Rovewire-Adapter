@@ -41,6 +41,7 @@ const OTHER_ID = '0'.repeat(32);
 const WORKER_ID = 'b'.repeat(64);
 const INPUT_DIGEST = 'c'.repeat(64);
 const TASK_ID = '12345678-1234-1234-1234-123456789abc';
+const OTHER_TASK_ID = '11111111-1111-1111-1111-111111111111';
 const REQUESTER = 'a1'.repeat(32);
 
 type Handler = (body: Record<string, unknown>) => unknown | Promise<unknown>;
@@ -209,6 +210,129 @@ test('submit writes the pending binding before the peer sees the request', async
   assert.equal(result.binding.taskId, TASK_ID);
 });
 
+const submission = {
+  requestId: REQUEST_ID, workerId: WORKER_ID, inputDigest: INPUT_DIGEST, capability: 'fixture.report',
+};
+
+function submissionTransport(): ScriptedTransport {
+  return new ScriptedTransport().on('negotiate', () => negotiationAck([...DEFAULT_CAPABILITIES, submission.capability]));
+}
+
+test('a different worker or input cannot reuse a request ID, even after restart', async () => {
+  await withTempDir(async dir => {
+    const path = join(dir, 'bindings.json');
+    const original = binding({ taskId: TASK_ID, state: 'exited', cursor: 'c9' });
+    const store = new FileRequestStore(path);
+    await store.write(original);
+    await store.close();
+
+    const transport = submissionTransport().on('submit', () => submitAck(REQUEST_ID));
+    const client = clientWith(transport, new FileRequestStore(path));
+    for (const change of [{ workerId: 'd'.repeat(64) }, { inputDigest: 'e'.repeat(64) }]) {
+      await assert.rejects(client.submit({ ...submission, ...change }), { code: 'client_invalid_input' });
+    }
+    assert.deepEqual(transport.calls, []);
+    assert.deepEqual(await client.store.read(REQUEST_ID), original);
+    await client.close();
+  });
+});
+
+test('a lost retry reply leaves the previously accepted task intact', async () => {
+  const store = new MemoryRequestStore();
+  const original = binding({ taskId: TASK_ID, state: 'unknown', cursor: 'c8' });
+  await store.write(original);
+  const transport = submissionTransport().on('submit', async () => {
+    assert.deepEqual(await store.read(REQUEST_ID), original);
+    throw new Error('reply lost');
+  });
+  const client = clientWith(transport, store);
+  await assert.rejects(client.submit(submission), /reply lost/);
+  assert.deepEqual(await store.read(REQUEST_ID), original);
+});
+
+test('a matching replay preserves terminal state, cursor, cancellation and artifacts', async () => {
+  const store = new MemoryRequestStore();
+  const original = binding({
+    taskId: TASK_ID, state: 'cancelled', cursor: 'c9',
+    cancellation: { requested: true, requestedAt: 1, acknowledged: true, terminalConfirmed: true },
+    artifacts: [{ artifactId: 'report', offset: 42, digest: INPUT_DIGEST }],
+  });
+  await store.write(original);
+  const transport = submissionTransport().on('submit', () => submitAck(REQUEST_ID));
+  const result = await clientWith(transport, store).submit(submission);
+  assert.deepEqual(transport.calls, ['negotiate', 'submit']);
+  assert.equal(result.cursor, original.cursor);
+  assert.deepEqual(result.binding, original);
+  assert.deepEqual(await store.read(REQUEST_ID), original);
+});
+
+test('a retry cannot replace the accepted task in the local record', async () => {
+  const store = new MemoryRequestStore();
+  const original = binding({ taskId: TASK_ID, state: 'exited' });
+  await store.write(original);
+  const transport = submissionTransport().on('submit', () => ({
+    ...submitAck(REQUEST_ID), taskId: '87654321-1234-1234-1234-123456789abc',
+  }));
+  await assert.rejects(clientWith(transport, store).submit(submission), { code: 'client_protocol_violation' });
+  assert.deepEqual(await store.read(REQUEST_ID), original);
+});
+
+test('concurrent first submissions reserve the request for one input before sending', async () => {
+  const store = new MemoryRequestStore();
+  const transport = submissionTransport().on('submit', () => submitAck(REQUEST_ID));
+  const client = clientWith(transport, store);
+  await client.negotiate();
+  const results = await Promise.allSettled([
+    client.submit(submission),
+    client.submit({ ...submission, inputDigest: 'e'.repeat(64) }),
+  ]);
+  const accepted = results.find(result => result.status === 'fulfilled');
+  const rejected = results.find(result => result.status === 'rejected');
+  assert.ok(accepted && rejected);
+  assert.equal(rejected.reason.code, 'client_invalid_input');
+  assert.deepEqual(transport.calls, ['negotiate', 'submit']);
+  assert.deepEqual(await store.read(REQUEST_ID), accepted.value.binding);
+});
+
+test('a late submission acknowledgement cannot rewind a recovered exit', async () => {
+  const store = new MemoryRequestStore();
+  const transport = submissionTransport().on('lookup_receipt', () => ({
+    receipt: formatLookupOutput(REQUESTER, { state: 'exited', taskId: TASK_ID, exitCode: 0 }),
+  }));
+  const client = clientWith(transport, store);
+  transport.on('submit', async () => {
+    await client.recover(REQUEST_ID);
+    return submitAck(REQUEST_ID);
+  });
+  const result = await client.submit(submission);
+  assert.deepEqual(result.binding, binding({ state: 'exited', taskId: TASK_ID, cursor: 'c0' }));
+  assert.deepEqual(await store.read(REQUEST_ID), result.binding);
+});
+
+test('a reply cannot recreate a removed binding or replace a different input', async () => {
+  for (const replacement of [null, binding({ inputDigest: 'd'.repeat(64) })]) {
+    const store = new MemoryRequestStore();
+    const transport = submissionTransport().on('submit', async () => {
+      if (replacement) await store.write(replacement);
+      else await store.remove(REQUEST_ID);
+      return submitAck(REQUEST_ID);
+    });
+    await assert.rejects(clientWith(transport, store).submit(submission), { code: 'client_protocol_violation' });
+    assert.deepEqual(await store.read(REQUEST_ID), replacement);
+  }
+});
+
+test('matching retries can finish a pending request after the first reply is lost', async () => {
+  const store = new MemoryRequestStore();
+  const transport = submissionTransport().on('submit', () => { throw new Error('reply lost'); });
+  const client = clientWith(transport, store);
+  await assert.rejects(client.submit(submission), /reply lost/);
+  transport.on('submit', () => submitAck(REQUEST_ID));
+  const result = await client.submit(submission);
+  assert.deepEqual(result.binding, binding({ taskId: TASK_ID, cursor: 'c0' }));
+  assert.deepEqual(await store.read(REQUEST_ID), result.binding);
+});
+
 test('a capability the peer never negotiated is refused before anything is stored', async () => {
   const store = new MemoryRequestStore();
   const transport = new ScriptedTransport();
@@ -274,7 +398,89 @@ test('recover returns the original receipt for a persisted request identity', as
   const recovered = await client.recover(REQUEST_ID);
   assert.ok(recovered);
   assert.equal(recovered.receipt.state, 'running');
+  assert.equal(recovered.binding.taskId, TASK_ID);
   assert.equal(recovered.binding.cursor, 'c2');
+});
+
+test('recovery binds the accepted task after a lost submission reply and a file-store restart', async () => {
+  await withTempDir(async dir => {
+    const path = join(dir, 'bindings.json');
+    const transport = new ScriptedTransport();
+    transport.on('negotiate', () => negotiationAck([...DEFAULT_CAPABILITIES, 'fixture.report']));
+    transport.on('submit', () => { throw new Error('reply lost'); });
+    const original = clientWith(transport, new FileRequestStore(path));
+    await assert.rejects(original.submit({
+      requestId: REQUEST_ID, workerId: WORKER_ID, inputDigest: INPUT_DIGEST, capability: 'fixture.report',
+    }), /reply lost/);
+    await original.close();
+
+    const restarted = clientWith(transport, new FileRequestStore(path));
+    transport.on('lookup_receipt', () => ({
+      receipt: formatLookupOutput(REQUESTER, { state: 'outcome_unknown', taskId: TASK_ID }),
+    }));
+    const recovered = await restarted.recover(REQUEST_ID);
+    assert.deepEqual(recovered?.binding, binding({ state: 'unknown', taskId: TASK_ID }));
+    await restarted.close();
+
+    const reopened = clientWith(transport, new FileRequestStore(path));
+    transport.on('lookup_receipt', () => ({
+      receipt: formatLookupOutput(REQUESTER, { state: 'exited', taskId: OTHER_TASK_ID, exitCode: 0 }),
+    }));
+    await assert.rejects(reopened.recover(REQUEST_ID), { code: 'client_protocol_violation' });
+    assert.deepEqual(await reopened.store.read(REQUEST_ID), recovered.binding);
+    assert.equal(transport.calls.filter(op => op === 'submit').length, 1);
+    await reopened.close();
+  });
+});
+
+test('recovery rejects a different task accepted while the receipt was in flight', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding({ state: 'pending' }));
+  const accepted = binding({ taskId: TASK_ID, cursor: 'c3' });
+  const transport = new ScriptedTransport();
+  transport.on('negotiate', () => negotiationAck());
+  transport.on('lookup_receipt', async () => {
+    await store.write(accepted);
+    return { receipt: formatLookupOutput(REQUESTER, { state: 'exited', taskId: OTHER_TASK_ID, exitCode: 0 }) };
+  });
+  await assert.rejects(clientWith(transport, store).recover(REQUEST_ID), { code: 'client_protocol_violation' });
+  assert.deepEqual(await store.read(REQUEST_ID), accepted);
+});
+
+test('recovery cannot apply a receipt to a replacement worker or input', async () => {
+  for (const replacement of [binding({ workerId: '1'.repeat(64) }), binding({ inputDigest: '2'.repeat(64) })]) {
+    const store = new MemoryRequestStore();
+    await store.write(binding({ state: 'pending' }));
+    const transport = new ScriptedTransport();
+    transport.on('negotiate', () => negotiationAck());
+    transport.on('lookup_receipt', async () => {
+      await store.write(replacement);
+      return { receipt: formatLookupOutput(REQUESTER, { state: 'running', taskId: TASK_ID }) };
+    });
+    await assert.rejects(clientWith(transport, store).recover(REQUEST_ID), { code: 'client_protocol_violation' });
+    assert.deepEqual(await store.read(REQUEST_ID), replacement);
+  }
+});
+
+test('concurrent recovery pins only the first accepted task for a request', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding({ state: 'pending' }));
+  const transport = new ScriptedTransport();
+  transport.on('negotiate', () => negotiationAck());
+  const client = clientWith(transport, store);
+  let first = true;
+  transport.on('lookup_receipt', () => {
+    const taskId = first ? TASK_ID : OTHER_TASK_ID;
+    first = false;
+    return { receipt: formatLookupOutput(REQUESTER, { state: 'running', taskId }) };
+  });
+  const results = await Promise.allSettled([client.recover(REQUEST_ID), client.recover(REQUEST_ID)]);
+  const accepted = results.filter(result => result.status === 'fulfilled');
+  const rejected = results.filter(result => result.status === 'rejected');
+  assert.equal(accepted.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0]?.reason.code, 'client_protocol_violation');
+  assert.deepEqual(await store.read(REQUEST_ID), binding({ taskId: TASK_ID }));
 });
 
 test('recovery retains a cancellation recorded during the receipt lookup', async () => {
@@ -446,14 +652,15 @@ test('recover persists the canonical state and never resubmits', async () => {
     assert.ok(recovered);
     assert.deepEqual(recovered.receipt, receipt);
     assert.equal(recovered.binding.state, expectedState);
-    assert.equal((await store.read(REQUEST_ID))?.state, expectedState);
+    assert.equal(recovered.binding.taskId, receipt.state === 'not_found' ? undefined : TASK_ID);
+    assert.deepEqual(await store.read(REQUEST_ID), recovered.binding);
     assert.equal(transport.calls.includes('submit'), false, 'recovery must never submit a new request');
   }
 });
 
 test('recover keeps a not_found binding readable for a later lookup', async () => {
   const store = new MemoryRequestStore();
-  await store.write(binding({ cursor: 'c4' }));
+  await store.write(binding({ taskId: TASK_ID, cursor: 'c4' }));
   const transport = new ScriptedTransport();
   transport.on('negotiate', () => negotiationAck());
   transport.on('lookup_receipt', () => ({ receipt: formatLookupOutput(REQUESTER, { state: 'not_found' }) }));
@@ -464,6 +671,7 @@ test('recover keeps a not_found binding readable for a later lookup', async () =
   const second = await client.recover(REQUEST_ID);
   assert.equal(second?.receipt.state, 'not_found');
   assert.equal(second?.binding.state, 'unknown');
+  assert.equal(second?.binding.taskId, TASK_ID);
   assert.equal(second?.binding.cursor, 'c4', 'a lost receipt does not erase local progress');
   assert.equal(transport.calls.filter((op) => op === 'submit').length, 0);
 });
