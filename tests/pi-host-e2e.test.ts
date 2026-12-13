@@ -974,7 +974,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
     new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore()));
   const state = await panel.state();
   const sessionId = (state.sessions as Record_[])[0]!.sessionId;
-  const initial = await panel.action({ type: 'open', sessionId }) as Record_;
+  const initial = await panel.action({ type: 'open', sessionId, sessionRoute: state.sessionRoute }) as Record_;
   assert.equal(initial.view.revision, 2);
   assert.ok(JSON.stringify(initial.view.rows).includes(marker));
   const described = await call('host.describe', {}, {});
@@ -983,6 +983,8 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   assert.equal((await call('catalog.search', h, { query: 'absent-' + randomUUID() })).sessions.length, 0);
   const open = await call('session.bind', h, { mode: 'continue', native_handle: catalog.sessions[0].native_handle });
   const { session_id, binding_id } = open.binding;
+  assert.equal(initial.submissionSessionId, session_id);
+  assert.equal(initial.summary.sessionId, catalog.sessions[0].native_handle);
   const bound = { session_id, binding_id };
   const createTarget = { ...h, workspace_id: WS };
   await assert.rejects(call('session.create', createTarget, { profile: { preset: 'unknown' } }),
