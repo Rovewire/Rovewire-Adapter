@@ -43,3 +43,8 @@ jobs:
 
       - name: Test
         run: npm test
+
+      - name: Verify dialog consumption in the installed Pi CLI
+        env:
+          PI_ROVEWIRE_REAL: '1'
+        run: node --test .test-dist/tests/real-dialogs.test.js
