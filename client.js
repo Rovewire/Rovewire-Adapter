@@ -322,6 +322,9 @@ window.__ModuleLoader__.load({
       var listeners = new Set();
       var shadowDisposers = [];
       var activeBinding = null;
+      // A setup transition invalidates pending work even when the same
+      // Gateway returns with the same token (or a legacy route has none).
+      var setupGeneration = 0;
       var dshMutation = createDshMutationSender(action, function () { return window.localStorage; });
       function emit() { listeners.forEach(function (listener) { listener(); }); }
       function update(patch) { state = Object.assign({}, state, patch); emit(); }
@@ -356,10 +359,25 @@ window.__ModuleLoader__.load({
         activeBinding = null;
       }
 
+      function showGatewaySetup() {
+        setupGeneration++;
+        localSessionSelected();
+        device = null;
+        update({
+          sessionRoute: undefined, creating: false, notice: '', saveState: '',
+          gateway: 'unconfigured', pi: 'unavailable', statusLoaded: true, attach: 'none',
+          checking: false, loading: false, canStart: false, command: null, error: '', launchNotice: '',
+          sessions: [], settings: null, settingsOpen: false, presets: [], device: null,
+          dshSessions: false, hostSessions: false, hostStatus: null,
+        });
+      }
+
       function refresh() {
         if (state.checking) return Promise.resolve(undefined);
+        var generation = setupGeneration;
         update({ loading: true, error: '', checking: true, launchNotice: '' });
         function fetchState(retries) {
+          if (generation !== setupGeneration) return Promise.resolve(undefined);
           return fetch(ROUTE + '/state').then(function (reply) {
             return reply.json().then(function (data) {
               if (!reply.ok) throw Object.assign(new Error(data.message || 'Rovewire state is unavailable'), { code: data.code });
@@ -372,6 +390,11 @@ window.__ModuleLoader__.load({
           });
         }
         function accept(data) {
+          if (generation !== setupGeneration) return;
+          if (data.gateway === 'unconfigured') {
+            showGatewaySetup();
+            return data;
+          }
           if (data.stateDetail === 'pending') {
             update({ loading: false, checking: false, error: '会话列表暂未就绪，请查看状态后重试。' });
             return data;
@@ -399,16 +422,18 @@ window.__ModuleLoader__.load({
           return data;
         }
         return fetchState(3).then(accept).then(function (data) {
-          if (data && data.gateway === 'ready' && data.linked !== true && data.attach === 'required') {
+          if (generation === setupGeneration && data && data.gateway === 'ready' && data.linked !== true && data.attach === 'required') {
             return attachThenRefresh();
           }
           return data;
         }).catch(function (error) {
+          if (generation !== setupGeneration) return;
           update({ checking: false, loading: false });
           if (isAccessFailure(error)) { loseAccess(error); return; }
           // The first panel mount can race the host route registration; retry once.
           setTimeout(function () {
             fetchState(3).then(accept).catch(function (retry) {
+              if (generation !== setupGeneration) return;
               update({ checking: false });
               loseAccess(retry);
             });
@@ -422,8 +447,10 @@ window.__ModuleLoader__.load({
        * cannot turn the first panel load into an empty list.
        */
       function attachThenRefresh() {
+        var generation = setupGeneration;
         update({ loading: true, attach: 'working' });
         return action('attach', {}).then(function (result) {
+          if (generation !== setupGeneration) return;
           if (result && result.attached === true) {
             update({ attach: 'ready', loading: false });
             return refresh();
@@ -431,6 +458,7 @@ window.__ModuleLoader__.load({
           update({ attach: 'failed', loading: false, error: result && result.message ? result.message : '无法连接本机 Gateway' });
           return result;
         }).catch(function (error) {
+          if (generation !== setupGeneration) return;
           update({ attach: 'failed', loading: false, error: error.message });
           throw error;
         });
@@ -442,8 +470,10 @@ window.__ModuleLoader__.load({
        * answers `canStart: false` plus the exact command; never run a shell here.
        */
       function startGateway() {
+        var generation = setupGeneration;
         update({ error: '', launchNotice: '' });
         return action('launch', {}).then(function (result) {
+          if (generation !== setupGeneration) return;
           var patch = { gateway: result.gateway === 'ready' ? 'ready' : 'stopped',
             pi: result.pi === 'connected' || result.pi === 'disabled' ? result.pi : 'unavailable',
             command: typeof result.command === 'string' ? result.command : state.command,
@@ -456,15 +486,24 @@ window.__ModuleLoader__.load({
           update(patch);
           if (patch.gateway === 'ready') return refresh();
           return result;
-        }).catch(function (error) { update({ error: error.message }); throw error; });
+        }).catch(function (error) {
+          if (generation === setupGeneration) update({ error: error.message });
+          throw error;
+        });
       }
 
       /** Re-check Gateway and adapter only. Never starts a process. */
       function checkStatus(silent) {
+        var generation = setupGeneration;
         if (silent !== true) update({ error: '', launchNotice: '' });
         return fetch(ROUTE + '/check-status', { cache: 'no-store' }).then(function (reply) {
           return reply.json();
         }).then(function (data) {
+          if (generation !== setupGeneration) return;
+          if (data.gateway === 'unconfigured') {
+            showGatewaySetup();
+            return data;
+          }
           var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
           var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
           var projectionMayHaveChanged = gateway === 'ready' && data.linked === true
@@ -486,6 +525,7 @@ window.__ModuleLoader__.load({
           if (projectionMayHaveChanged) return refresh().then(function () { return data; });
           return data;
         }).catch(function (error) {
+          if (generation !== setupGeneration) return;
           update({ checking: false, loading: false });
           if (silent !== true) update({ error: error.message });
           throw error;
@@ -522,10 +562,12 @@ window.__ModuleLoader__.load({
       }
 
       function open(sessionId) {
+        if (state.gateway === 'unconfigured') return Promise.reject(new Error('请先配置 Gateway。'));
+        var generation = setupGeneration;
         update({ activeSessionId: sessionId, view: undefined, error: '', permission: state.permission, hostDraft: [], hostRunningTools: [] });
         var route = state.sessionRoute;
         return action('open', { sessionId: sessionId, sessionRoute: route }).then(function (result) {
-          if (state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
+          if (generation !== setupGeneration || state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
@@ -536,18 +578,24 @@ window.__ModuleLoader__.load({
           installShadows();
           ctx.layout.selectPanel(REMOTE_PANEL);
           if (state.dshSessions || state.hostSessions) return result;
-          return action('sync', { sessionId: sessionId }).then(function (synced) {
-            if (synced.status === 'ok') project(activeBinding, synced, true);
+          var opened = activeBinding;
+          return action('sync', { sessionId: sessionId, sessionRoute: route }).then(function (synced) {
+            if (activeBinding === opened && synced.status === 'ok') project(opened, synced, true);
             return synced;
           }, function () { return undefined; });
-        }).catch(function (error) { update({ error: error.message }); throw error; });
+        }).catch(function (error) {
+          if (generation === setupGeneration) update({ error: error.message });
+          throw error;
+        });
       }
 
       function create(selection, confirmed) {
+        if (state.gateway === 'unconfigured') return Promise.reject(new Error('请先配置 Gateway。'));
+        var generation = setupGeneration;
         update({ creating: true, error: '' });
         var route = state.sessionRoute;
         return action('create', { selection: selection, confirmed: confirmed === true, sessionRoute: route }).then(function (result) {
-          if (state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
+          if (generation !== setupGeneration || state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
           if (result.status === 'confirmation_required') { update({ creating: false }); return result; }
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
@@ -560,7 +608,10 @@ window.__ModuleLoader__.load({
           installShadows();
           ctx.layout.selectPanel(REMOTE_PANEL);
           return result;
-        }).catch(function (error) { update({ creating: false, error: error.message }); throw error; });
+        }).catch(function (error) {
+          if (generation === setupGeneration) update({ creating: false, error: error.message });
+          throw error;
+        });
       }
 
       function submit(prompt) {
@@ -571,38 +622,50 @@ window.__ModuleLoader__.load({
 
       function selectPermission(presetId, confirmed) {
         if (!state.activeSessionId) return Promise.resolve({ status: 'error', message: 'No active session' });
+        var generation = setupGeneration;
         return action('set-permission', { sessionId: state.activeSessionId, presetId: presetId, confirmed: confirmed === true })
           .then(function (result) {
-            if (result.status === 'ok') update({ permission: result.permission, notice: '权限已更新' });
+            if (generation === setupGeneration && result.status === 'ok') update({ permission: result.permission, notice: '权限已更新' });
             return result;
           });
       }
 
       function saveSettings(patch, confirmed) {
+        var generation = setupGeneration;
         update({ saveState: 'saving', error: '' });
         return action('update-settings', { settings: patch, confirmed: confirmed === true }).then(function (result) {
+          if (generation !== setupGeneration) return;
           if (result.status === 'confirmation_required') { update({ saveState: '' }); return result; }
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot save settings');
           update({ settings: result.settings, saveState: 'saved', notice: '设置已保存' });
           return result;
-        }).catch(function (error) { update({ saveState: '', error: error.message }); throw error; });
+        }).catch(function (error) {
+          if (generation === setupGeneration) update({ saveState: '', error: error.message });
+          throw error;
+        });
       }
 
       function addDirectory() {
+        var generation = setupGeneration;
         update({ error: '' });
         return ctx.uiWorkspace.pickDirectory().then(function (directory) {
-          if (directory === null) return { status: 'cancelled' };
+          if (generation !== setupGeneration || directory === null) return { status: 'cancelled' };
           return action('add-directory', { directory: directory }).then(function (result) {
+            if (generation !== setupGeneration) return;
             if (result.status === 'ok') update({ settings: result.settings, notice: '目录已加入暴露列表' });
             else if (result.message) update({ error: result.message });
             return result;
           });
-        }).catch(function (error) { update({ error: error.message }); return { status: 'error', message: error.message }; });
+        }).catch(function (error) {
+          if (generation === setupGeneration) update({ error: error.message });
+          return { status: 'error', message: error.message };
+        });
       }
 
       function removeDirectory(id) {
+        var generation = setupGeneration;
         return action('remove-directory', { id: id }).then(function (result) {
-          if (result.status === 'ok') update({ settings: result.settings });
+          if (generation === setupGeneration && result.status === 'ok') update({ settings: result.settings });
           return result;
         });
       }
@@ -1501,14 +1564,28 @@ window.__ModuleLoader__.load({
       var snapshot = useStoreValue();
       var [creating, setCreating] = useState(false);
       var [workspacePath, setWorkspacePath] = useState('');
-      // One initial read; while the panel stays mounted a slow status poll
-      // reflects a Gateway stop or recovery without a manual refresh. It is a
-      // read-only check: it never starts anything.
+      useEffect(function () { store.refresh(); }, []);
+      // A stdio profile has no Gateway to monitor. Reopening the panel reads
+      // the profile again after a configuration change.
+      var needsSetup = snapshot.gateway === 'unconfigured';
+      var waiting = !snapshot.statusLoaded && !snapshot.error;
+      var pollStatus = !needsSetup && !waiting;
       useEffect(function () {
-        store.refresh();
+        if (!pollStatus) return;
         var timer = setInterval(function () { store.checkStatus().catch(function () {}); }, 3000);
         return function () { clearInterval(timer); };
-      }, []);
+      }, [pollStatus]);
+      if (waiting) {
+        return h('div', { role: 'status', style: tokenStyle({ padding: 16 }) }, '正在读取连接配置…');
+      }
+      if (needsSetup) {
+        return h('div', { 'data-gateway-setup': '', style: tokenStyle({ padding: 16, lineHeight: 1.6, overflow: 'auto' }) },
+          h('div', { style: { fontSize: 14, fontWeight: 600, marginBottom: 6 } }, '尚未配置 Gateway'),
+          h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } },
+            '当前插件使用 stdio 模式。要访问远端会话，请在 DSH 的插件配置中将 ',
+            h('code', null, 'transport'), ' 设为 ', h('code', null, 'gateway'),
+            '，配置网关连接后重新加载插件。'));
+      }
       var settings = snapshot.settings;
       var settingsOpen = snapshot.settingsOpen;
       // Stopped Gateway: explanation plus exactly「启动」「查看状态」; no stale

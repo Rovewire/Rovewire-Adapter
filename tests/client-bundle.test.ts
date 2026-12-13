@@ -195,6 +195,54 @@ test('the remote main panel keeps an embedded management column and releases loc
   assert.doesNotMatch(packaged, /rovewire-debug/);
 });
 
+test('an unconfigured Gateway shows setup instructions without polling or launch controls', async () => {
+  const bundle = await text('client.js');
+  const factory = bundle.slice(bundle.indexOf('    function createRemoteStore('), bundle.indexOf('    function isAccessFailure('));
+  const panel = bundle.slice(bundle.indexOf('    function RemotePanel('), bundle.indexOf('    function RemotePermissionControl('));
+  const requests: string[] = [];
+  let gateway = 'unconfigured';
+  const store = runInNewContext(factory + '\ncreateRemoteStore({})', {
+    ROUTE: '/rovewire-connect', device: null, createDshMutationSender: () => ({}),
+    action() { assert.fail('unexpected action'); },
+    async fetch(path: string) {
+      requests.push(path);
+      return { ok: true, json: async () => ({ gateway, linked: gateway === 'ready', device: { id: 'worker' } }) };
+    },
+  });
+  let intervals = 0;
+  const render = runInNewContext(panel + '\nRemotePanel', {
+    store: { refresh() {} },
+    useStoreValue: store.getSnapshot, useState: (value: unknown) => [value],
+    useEffect: (effect: () => void) => effect(),
+    setInterval: () => ++intervals,
+    tokenStyle: (style: unknown) => style,
+    h: (tag: string, props: unknown, ...children: unknown[]) => ({ tag, props, children }),
+    GatewayStoppedView: 'stopped',
+  });
+  assert.doesNotMatch(JSON.stringify(render()), /stopped|button/);
+  await store.refresh();
+  assert.equal(store.getSnapshot().gateway, 'unconfigured');
+  const view = JSON.stringify(render());
+  assert.match(view, /transport/);
+  assert.match(view, /gateway/);
+  assert.doesNotMatch(view, /stopped|button/);
+  assert.equal(intervals, 0);
+  gateway = 'stopped';
+  await store.refresh();
+  assert.equal(render().tag, 'stopped');
+  assert.equal(intervals, 1);
+  gateway = 'ready';
+  await store.refresh();
+  assert.equal(store.getSnapshot().device.id, 'worker');
+  gateway = 'unconfigured';
+  await store.checkStatus();
+  assert.equal(store.getSnapshot().gateway, 'unconfigured');
+  assert.equal(store.getSnapshot().device, null);
+  assert.equal(store.getSnapshot().attach, 'none');
+  assert.deepEqual(requests, ['/rovewire-connect/state', '/rovewire-connect/state',
+    '/rovewire-connect/state', '/rovewire-connect/check-status']);
+});
+
 test('the stopped Gateway view keeps only the explanation and the two actions', async () => {
   const packaged = await text('client.js');
   assert.match(packaged, /data-gateway-stopped/);
@@ -322,4 +370,93 @@ test('Pi sources select scoped commands and serialize real reference identities'
     assert.equal(await source.codec.serialize(insert.ref), token);
   }
   assert.equal(requests.length, 3);
+});
+
+for (const op of ['open', 'create'] as const) {
+  test(`Gateway setup invalidates an in-flight ${op}, even if the same route returns`, async () => {
+    const bundle = await text('client.js');
+    const factory = bundle.slice(bundle.indexOf('    function createRemoteStore('), bundle.indexOf('    function isAccessFailure('));
+    for (const route of ['r2/worker', undefined]) {
+      const panels: (string | null)[] = [];
+      const calls: string[] = [];
+      let gateway = 'ready';
+      let finish!: () => void;
+      const held = new Promise<void>(resolve => { finish = resolve; });
+      const ctx = {
+        layout: { selectPanel: (id: string | null) => panels.push(id) },
+        slots: { inject: () => () => {} },
+      };
+      const store = runInNewContext(factory + '\ncreateRemoteStore(ctx)', {
+        ctx, ROUTE: '/rovewire-connect', REMOTE_PANEL: 'remote', device: null,
+        createDshMutationSender: () => () => ({}), createBinding: () => ({ project() {}, release() {} }),
+        async fetch() {
+          const data = gateway === 'ready'
+            ? { gateway, linked: true, sessionRoute: route, device: { id: 'worker' }, hostSessions: true }
+            : { gateway };
+          return { ok: true, json: async () => data };
+        },
+        async action(type: string, body: { sessionRoute?: string }) {
+          calls.push(type);
+          assert.equal(body.sessionRoute, route);
+          const stale = calls.length === 1;
+          if (stale) await held;
+          return { status: 'ok', summary: { sessionId: stale ? 'old' : 'fresh' }, view: { kind: 'host' } };
+        },
+      });
+      await store.refresh();
+      const pending = op === 'open' ? store.open('old') : store.create({});
+      gateway = 'unconfigured';
+      if (op === 'open') await store.checkStatus();
+      else await store.refresh();
+      assert.equal(store.getSnapshot().sessionRoute, undefined);
+      assert.equal(store.getSnapshot().creating, false);
+      assert.equal(store.getSnapshot().activeSessionId, undefined);
+      assert.equal(store.binding, null);
+      await assert.rejects(store.submit('stale'), /Open a remote session/);
+      if (route === undefined || op === 'create') {
+        gateway = 'ready';
+        await store.refresh();
+      }
+      finish();
+      await assert.rejects(pending, /连接已变化/);
+      assert.equal(store.getSnapshot().sessions.length, 0);
+      assert.equal(store.getSnapshot().view, undefined);
+      assert.equal(store.getSnapshot().error, '');
+      assert.equal(store.binding, null);
+      assert.equal(panels.includes('remote'), false);
+      gateway = 'ready';
+      await store.refresh();
+      await store.open('fresh');
+      assert.equal(store.getSnapshot().activeSessionId, 'fresh');
+      assert.equal(panels.at(-1), 'remote');
+      assert.deepEqual(calls, [op, 'open']);
+    }
+  });
+}
+
+test('a late catalog refresh cannot restore the previous Gateway after setup', async () => {
+  const bundle = await text('client.js');
+  const factory = bundle.slice(bundle.indexOf('    function createRemoteStore('), bundle.indexOf('    function isAccessFailure('));
+  let finish!: () => void;
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const store = runInNewContext(factory + '\ncreateRemoteStore({})', {
+    ROUTE: '/rovewire-connect', device: null, createDshMutationSender: () => ({}),
+    action() { assert.fail('setup must not dispatch actions'); },
+    async fetch(path: string) {
+      if (path.endsWith('/check-status')) return { ok: true, json: async () => ({ gateway: 'unconfigured' }) };
+      await held;
+      return { ok: true, json: async () => ({
+        gateway: 'ready', linked: true, sessionRoute: 'old', sessions: [{ sessionId: 'old' }],
+      }) };
+    },
+  });
+  const stale = store.refresh();
+  await store.checkStatus();
+  finish();
+  await stale;
+  assert.equal(store.getSnapshot().gateway, 'unconfigured');
+  assert.equal(store.getSnapshot().sessionRoute, undefined);
+  assert.equal(store.getSnapshot().sessions.length, 0);
+  await assert.rejects(store.open('old'), /Gateway/);
+  await assert.rejects(store.create({}), /Gateway/);
 });
