@@ -128,9 +128,6 @@ export class LiveWindow {
   private incomplete = false;
   private blocks = new Map<string, PreviewBlock>();
   private blockBytes = 0;
-  private lastRead = Date.now();
-
-  get expired(): boolean { return Date.now() - this.lastRead >= 60000; }
 
   private capture(event: string, block: string | undefined, payload: Row): void {
     if (event === 'stream.started' || event === 'stream.ended') {
@@ -200,7 +197,6 @@ export class LiveWindow {
   }
 
   baseline(): Row {
-    this.lastRead = Date.now();
     if (this.incomplete) throw new Rejection('stale_cursor');
     const active = this.active ? [{ stream_id: this.stream, message_id: this.stream, next_index: this.index,
       blocks: [...this.blocks.values()].map(block => ({ ...block.value })) }] : [];
@@ -210,7 +206,6 @@ export class LiveWindow {
   }
 
   pull(body: Row): Row {
-    this.lastRead = Date.now();
     if (typeof body.after !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(body.after)) throw new Rejection('invalid_request');
     const after = Number(body.after);
     if (body.epoch !== this.epoch || !Number.isSafeInteger(after) || after < this.revision - this.frames.length ||
