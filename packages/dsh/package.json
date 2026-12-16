@@ -1,0 +1,87 @@
+{
+  "name": "@rovewire-labs/dsh-rovewire",
+  "version": "0.0.1",
+  "description": "DSH Mobile plugin for Rovewire",
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rovewire/dsh-Rovewire.git"
+  },
+  "homepage": "https://github.com/Rovewire/dsh-Rovewire#readme",
+  "bugs": {
+    "url": "https://github.com/Rovewire/dsh-Rovewire/issues"
+  },
+  "keywords": [
+    "rovewire",
+    "dsh",
+    "cordis",
+    "plugin"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./client.js",
+    "./dsh-host": "./dist/dsh-host.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-input-trigger",
+        "@deepseek-ai/dsh-client-file-upload",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-api-session-controller"
+      ]
+    }
+  },
+  "files": [
+    "cordis.patch.yml",
+    "client.js",
+    "dist",
+    "bin",
+    "scripts/verify-package-inputs.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => { for (const dir of ['dist', '.test-dist']) fs.rmSync(dir, { recursive: true, force: true }); })\"",
+    "typecheck": "tsc --noEmit",
+    "license:check": "node scripts/check-licenses.mjs",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/**/*.test.js",
+    "prepack": "node scripts/verify-package-inputs.mjs",
+    "pack:desktop": "node scripts/pack-desktop.mjs",
+    "prepublishOnly": "npm run clean && npm run typecheck && npm run license:check && npm test && npm run build"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
+  }
+}
