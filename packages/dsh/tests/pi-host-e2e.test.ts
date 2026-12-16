@@ -58,7 +58,7 @@ interface Record_ { [key: string]: any }
 function adapterSource(): string | undefined {
   const candidate = process.env.PI_ROVEWIRE_DIR
     ? process.env.PI_ROVEWIRE_DIR
-    : join(repositoryRoot(), '..', 'pi-Rovewire');
+    : join(repositoryRoot(), '..', 'pi');
   const cli = join(candidate, 'dist', 'cli.js');
   const piCli = join(candidate, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js');
   const piPkg = join(candidate, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js');

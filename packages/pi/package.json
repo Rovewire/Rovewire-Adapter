@@ -3,6 +3,15 @@
   "version": "0.0.1",
   "description": "Portable Rovewire host adapter for Pi Agent",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rovewire/Rovewire-Adapter.git",
+    "directory": "packages/pi"
+  },
+  "homepage": "https://github.com/Rovewire/Rovewire-Adapter/tree/main/packages/pi#readme",
+  "bugs": {
+    "url": "https://github.com/Rovewire/Rovewire-Adapter/issues"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

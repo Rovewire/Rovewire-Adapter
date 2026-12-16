@@ -109,7 +109,7 @@ processes use separate stdin/stdout pipes. Gateway stdout carries readiness
 only, and Gateway stdin carries the shutdown EOF.
 
 For a disposable loopback configuration, run the following from the plugin
-worktree in WSL.
+directory (`packages/dsh`) in WSL.
 
 ```sh
 bash native/owned-gateway/build.sh

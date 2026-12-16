@@ -1,5 +1,7 @@
 # pi-rovewire
 
+Run package commands from `packages/pi` in [Rovewire-Adapter](https://github.com/Rovewire/Rovewire-Adapter).
+
 `@rovewire-labs/pi-rovewire` is a local host adapter that binds Rovewire session
 semantics to [Pi Agent](https://github.com/earendil-works/pi) native sessions. It
 discovers existing Pi sessions, opens them by native session ID, projects Pi
@@ -67,8 +69,8 @@ Implementation coverage in this tree:
 
 The opt-in real tests are the only paths that spawn actual Pi RPC processes, and
 they drive them against a local mock provider. Everything else uses a fake
-runtime, a synthetic session file, or in-process projection. No DSH or Gateway
-end-to-end test exists.
+runtime, a synthetic session file, or in-process projection. The paired Gateway suite lives in
+[packages/dsh](https://github.com/Rovewire/Rovewire-Adapter/tree/main/packages/dsh), not in this package.
 
 ## What this package does not do
 
@@ -78,7 +80,7 @@ end-to-end test exists.
 - It does not own Core binding, canonical cursors or history-import
   deduplication. Those are implemented in the Rust Gateway/Core.
 - It does not provide a DSH UI. The DSH requester and sidebar are in
-  `dsh-Rovewire`; a Windows-native real-stack run is not recorded.
+  `packages/dsh`; a Windows-native real-stack run is not recorded.
 - No cross-host session migration.
 - No token-level durable streaming: see [Security boundaries](#security-boundaries).
 - No remote peer authentication; the loopback service trusts the configured token
@@ -100,8 +102,8 @@ repository in the Rovewire `dsh2pi` design workspace
 | Pi package | `@earendil-works/pi-coding-agent@1.8.0` (optional peer). Needed for session discovery. Install it or point `piPackageEntry` at its `dist/index.js`. |
 | CLI | `pi-rovewire serve` from `dist/cli.js` after `npm run build`. |
 
-Windows is the only runtime verified so far. CI covers type-check, build, and the
-non-real tests on Linux; macOS has not been run.
+CI covers the Linux package and installed Pi CLI with a local provider.
+A paired Gateway test and a Windows-native run require separate evidence.
 
 ## Build and verify
 
@@ -369,10 +371,10 @@ implementation.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pull requests and pushes to `main` for Node
-`22.19.0` and `24`: `npm ci`, `npm run typecheck`, `npm run build`, `npm test`.
-The opt-in real Pi test is not run in CI because it requires an installed Pi
-1.8.0 and is Windows-verified only.
+The repository's [Pi workflow](https://github.com/Rovewire/Rovewire-Adapter/blob/main/.github/workflows/pi.yml)
+runs for relevant pull requests and pushes to `main` on Node `22.19.0` and
+`24`. It checks types, builds, runs the standard suite and installed Pi tests
+with a local provider, and verifies the packaged CLI and exports.
 
 ## License
 

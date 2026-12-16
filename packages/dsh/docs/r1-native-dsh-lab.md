@@ -99,7 +99,9 @@ client entry is `scripts/local-lab/client.js`. On Windows, the
 Electron-managed `desktop` profile is never touched; use the isolated Web
 profile because it needs the disposable Controller overlay.
 
-Build the worktree in WSL:
+Build from `packages/dsh` in WSL. For the owned Pi modes also install and build
+`packages/pi` in the same checkout (or set `PI_ROVEWIRE_DIR` to an explicit
+built Pi adapter directory).
 
 ```sh
 npm ci

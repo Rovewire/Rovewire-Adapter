@@ -1,4 +1,6 @@
-# dsh-Rovewire
+# DSH adapter
+
+Run package commands from `packages/dsh` in [Rovewire-Adapter](https://github.com/Rovewire/Rovewire-Adapter).
 
 First-party DSH Mobile plugin (`@rovewire-labs/dsh-rovewire`) for [Rovewire](https://github.com/Rovewire/Rovewire).
 
@@ -9,7 +11,7 @@ First-party DSH Mobile plugin (`@rovewire-labs/dsh-rovewire`) for [Rovewire](htt
 | R0 project tests | The default transport is `stdio`. The Android development path uses the native `x86_64` relay probe and `adb reverse`. See [the R0 probe guide](docs/r0-probe-bridge.md). |
 | R1-A remote New Session | Select `transport: gateway`. Owned mode needs a separately supplied Gateway bridge; attached mode needs an authenticated host attachment. [GatewayTransport](docs/r1-gateway-transport.md), the persistent Session Replica, and the three-column UI are on main. See [configuration](docs/r1-minimal-ui.md#configuration) and the [isolated DSH rc.3 Web lab](docs/r1-native-dsh-lab.md). |
 
-The Web lab uses a simulated Gateway. It does not qualify the real Electron Desktop application, the user's real `desktop` profile, or a real cross-device Gateway. See the [verification split](docs/r1-native-dsh-lab.md#verification-split). For actual npm availability, see the [release status](NPM_RELEASE_NOTES.md).
+The Web lab uses a simulated Gateway. It does not qualify the real Electron Desktop application, the user's real `desktop` profile, or a real cross-device Gateway. See the [verification split](docs/r1-native-dsh-lab.md#verification-split). See the [distribution status](NPM_RELEASE_NOTES.md) before choosing an archive.
 
 ## R0 connection and receipt APIs
 
@@ -124,8 +126,8 @@ Configuration: `command` (defaults to the packaged Android x86_64 probe), `args`
 - [R1 transport and Replica](docs/r1-gateway-transport.md) — Native API, persistent replay, and recovery
 - [R1 New Session configuration](docs/r1-minimal-ui.md) and [three-column Web lab](docs/r1-native-dsh-lab.md) — Host wiring and verification limits
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow, branching, Conventional Commits, and DCO sign-off
-- [RELEASING.md](RELEASING.md) — npm Organization bootstrap, OIDC Trusted Publishing, and Staged Publishing + 2FA workflow
-- [NPM_RELEASE_NOTES.md](NPM_RELEASE_NOTES.md) — Current setup status, pending bootstrap steps, and release pitfalls checklist
+- [RELEASING.md](RELEASING.md) — Desktop and Android archive preparation and verification
+- [NPM_RELEASE_NOTES.md](NPM_RELEASE_NOTES.md) — Distribution policy and historical registry status
 
 ## License
 
@@ -147,7 +149,7 @@ The executor needs a matching Gateway with the DSH bridge enabled. The local hos
 
 The optional Gateway `ROVEWIRE_R2_CONTROL_GRANTS` setting grants named actions for one exact peer, host and workspace. Leave unset by default. The binding determines the `features` returned by panel open. Explicit `controls` and `interactions` actions read the corresponding session projections using the current submission scope. Only request interactions while able to answer them. This takes a short exclusive lease in DSH. Submit `type="control"` with `sessionId`, `submissionScope`, an advertised `operation`, its typed `input` and the same `requestId` across retries. Supported controls cover archive, clone, retry, interaction response, agents, jobs, plan updates and Pi statistics. Cancellation uses `type="cancel"` with `attemptId`. The panel API does not add a visual widget for every action.
 
-Run `npm run typecheck`, `npm test` and `npm run build`. Build the owned fixture from the matching runtime revision. Set `ROVEWIRE_PI_HOST_GATEWAY_TARGET` to the binary directory. For the paired Pi test set `PI_ROVEWIRE_DIR` to the built Pi checkout and `ROVEWIRE_R2_E2E=1`. Set `ROVEWIRE_R2_PI_DIST` to a second Pi distribution directory to test its CLI and public entry together. For the DSH stream controller test set `ROVEWIRE_TEST_DSH_CONTROLLER` to the installed controller's `lib/types` directory. Run `node --test --test-name-pattern "R2 paired" .test-dist/tests/pi-host-e2e.test.js`. Also run `node --test .test-dist/tests/dsh-native-controls.test.js`. These tests load installed Cordis, Session and controller implementations. Paired tests use isolated state, synthetic DSH storage and agent effects, and a local Pi model fixture.
+Run `npm run typecheck`, `npm test` and `npm run build`. Build the owned fixture from the matching runtime revision. Set `ROVEWIRE_PI_HOST_GATEWAY_TARGET` to the binary directory. For the paired Pi test build the adjacent `packages/pi` and set `ROVEWIRE_R2_E2E=1`. Override `PI_ROVEWIRE_DIR` only to select another built adapter. Set `ROVEWIRE_R2_PI_DIST` to a second Pi distribution directory to test its CLI and public entry together. For the DSH stream controller test set `ROVEWIRE_TEST_DSH_CONTROLLER` to the installed controller's `lib/types` directory. Run `node --test --test-name-pattern "R2 paired" .test-dist/tests/pi-host-e2e.test.js`. Also run `node --test .test-dist/tests/dsh-native-controls.test.js`. These tests load installed Cordis, Session and controller implementations. Paired tests use isolated state, synthetic DSH storage and agent effects, and a local Pi model fixture.
 
 With `ROVEWIRE_TEST_DSH_CONTROLLER` pointing to the installed
 `@deepseek-ai/dsh-api-session-controller/lib/types` directory, run the

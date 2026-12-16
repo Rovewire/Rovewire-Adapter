@@ -1,99 +1,47 @@
-# Releasing `@rovewire-labs/dsh-rovewire`
+# Packaging `@rovewire-labs/dsh-rovewire`
 
-This repository follows Rovewire's release policy:
+Run these commands inside `packages/dsh`. Work from a clean checkout for
+each target. The repository validates tarballs locally and in CI. It does
+not stage, approve or publish packages. A registry login is not required.
 
-- **Identity**: `rovewire-labs` npm Organization (`@rovewire-labs/dsh-rovewire`)
-- **Authentication**: OIDC Trusted Publishing (no long-lived `NPM_TOKEN` secrets)
-- **Approval**: npm Staged Publishing + maintainer 2FA
-- **Attestation**: npm Provenance (`--provenance`)
-- **Release cadence**: Explicit release decision only (never auto-published on `main` merge)
+## Desktop
 
-Pack the Android distribution with Linux npm (including WSL). The extracted archive must contain an executable `package/bin/relay-probe` with mode `0755`. Native Windows npm can emit mode `0644`, which prevents Android from starting the probe.
-
-For a Windows desktop package that does not ship the Android probe, pack with the explicit desktop target:
-
-```bash
+```sh
+npm ci
+npm run typecheck
+npm run license:check
+npm test
 npm run pack:desktop
 ```
 
-It builds `dist/index.js`, runs the desktop manifest checks only (no ELF or executable-mode assertions), and writes the tarball into `dist/`. A plain `npm pack` keeps the Android release path and still fails on Windows by design; do not work around that with `--ignore-scripts`.
+Use `dist/rovewire-labs-dsh-rovewire-<version>.tgz`. The desktop script
+builds the entry and selects the explicit desktop prepack target. It
+does **not** clean an existing `bin/relay-probe`. Never pack a desktop
+artifact from a dirty Android build. In Linux/WSL CI, run
+`bash ../../scripts/check-pack.sh dsh-desktop` instead of the final command
+to exercise isolated installs with Cordis 4.1.0 and 4.2.0.
 
-## One-Time Setup
+## Android development probe
 
-### 1. Log in to npm locally (WSL)
+The existing R0 artifact is **x86_64 only**. Use Linux npm (including WSL)
+with Rust and Android NDK r27+; set `ANDROID_NDK_HOME` to the NDK root.
+The [probe guide](docs/r0-probe-bridge.md) documents its ABI and transport.
+Use a separate clean checkout so no desktop tarball remains in `dist/`.
 
-Requires Node.js `>=22.14.0` and npm `>=11.15.0` (verified on Node `24` / npm `11.17`).
-
-```bash
-npm login
-npm whoami
-npm profile get
-```
-
-Ensure 2FA (`auth-and-writes`) is enabled on your npm account and that maintainers are members of the `rovewire-labs` organization (`https://www.npmjs.com/org/rovewire-labs`).
-
-### 2. Bootstrap the package under `rovewire-labs`
-
-From a clean checkout of the reviewed release commit on Linux or WSL, prepare
-and inspect the candidate before touching the registry. The chosen version
-must already be in `package.json` and the lockfile; do not re-run `npm version`
-with that same version. The native build requires the Android NDK and the Rust
-target documented in the [probe build guide](docs/r0-probe-bridge.md#build).
-
-```bash
-set -e
+```sh
 npm ci
 npm run prepublishOnly
+cargo test --locked --manifest-path native/relay-probe/Cargo.toml
 rustup target add x86_64-linux-android
 mkdir -p bin
 sh native/relay-probe/build.sh bin/relay-probe
-archive=$(npm pack --silent)
-tar -tvf "$archive" package/bin/relay-probe
-tar -tf "$archive" package/dist/index.js package/cordis.patch.yml
+bash ../../scripts/check-pack.sh dsh-android
+ROVEWIRE_PACK_TARGET=android npm pack
 ```
 
-Check that the probe has mode `0755` in the archive. A maintainer with
-organization publishing access can then stage the first candidate for review:
-
-```bash
-npm stage publish --access public --tag next
-```
-
-Per [npm's staged publishing guide](https://docs.npmjs.com/staged-publishing/),
-staging a new package can create a public `0.0.0-stage` placeholder. The staged
-candidate is not live until a maintainer reviews it and approves with 2FA.
-Verify the package's ownership and latest public versions before moving on.
-If the package already exists, skip first-package bootstrap and review the
-existing publisher binding rather than creating a placeholder again.
-
-### 3. Configure Trusted Publisher and Staged Publishing on npmjs.com
-
-Open `https://www.npmjs.com/package/@rovewire-labs/dsh-rovewire/access` (Package **Settings**):
-
-1. Under **Trusted Publisher**, select **GitHub Actions** and bind:
-   - **Repository owner**: `Rovewire`
-   - **Repository name**: `dsh-Rovewire`
-   - **Workflow filename**: `release.yml`
-   - **Environment**: `npm-publish`
-   - Restrict publisher permissions to **Stage-only** and require **2FA** / **Staged Publishing** on the package.
-2. Do **not** create or store any long-lived `NPM_TOKEN` in GitHub Secrets.
-
-### 4. GitHub Environment protection
-
-The `npm-publish` Environment on `Rovewire/dsh-Rovewire` requires maintainer review (`kelai141` or `MCMR-JIM`) and restricts deployments to protected branches (`main`).
-
-## Release Workflow
-
-1. **Trigger CI staging**:
-   - Either publish a GitHub Release (prereleases stage under `next`; full releases stage under `latest`), or run **Actions -> Release -> Run workflow** (`dist_tag`: `next` or `latest`, `dry_run`: `false`).
-   - GitHub Actions authenticates via OIDC and runs `npm stage publish --provenance --tag <dist_tag> --access public`.
-2. **Review and approve with 2FA**:
-   - Staged versions are not publicly installable until approved.
-   - Inspect and approve in npmjs.com (**Staged Packages**) or from your local WSL terminal:
-
-```bash
-npm stage list @rovewire-labs/dsh-rovewire
-npm stage view <stage-id>
-npm stage download <stage-id>   # optional tarball inspection
-npm stage approve <stage-id>    # prompts for maintainer 2FA
-```
+Here `prepublishOnly` is the existing local clean, typecheck, license,
+test and build script; it never contacts a publisher. Keep prepack
+validation enabled. The executable must be ELF64 x86_64, use
+`/system/bin/linker64` and have mode `0755` in the archive. Windows
+npm cannot reliably preserve that mode. Inspect the generated archive
+before use; do not label it as ARM64 or as an APK.

@@ -1,0 +1,68 @@
+name: Pi adapter
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packages/pi/**'
+      - '.github/workflows/pi.yml'
+      - 'scripts/check-pack.sh'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/pi/**'
+      - '.github/workflows/pi.yml'
+      - 'scripts/check-pack.sh'
+
+defaults:
+  run:
+    working-directory: packages/pi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-pi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22.19.0', '24']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: packages/pi/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Exercise the installed Pi CLI with a local model fixture
+        env:
+          PI_ROVEWIRE_REAL: '1'
+        run: npm run test:real
+
+      - name: Install the archive and smoke-test the bin and public exports
+        run: bash ../../scripts/check-pack.sh pi

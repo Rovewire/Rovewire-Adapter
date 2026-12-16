@@ -1,4 +1,4 @@
-# Contributing to dsh-Rovewire
+# Contributing to the DSH adapter
 
 ## Engineering Conventions
 
@@ -10,7 +10,7 @@
 
 ## Local Verification
 
-Requirements: Node.js `>=22.14.0` and npm `>=11.15.0` for staged releases.
+Run the following from `packages/dsh` with Node.js `>=22.14.0` and npm.
 
 ```bash
 npm ci
@@ -19,4 +19,4 @@ npm test
 npm run build
 ```
 
-Package inspection also needs Linux or WSL and a built Android probe. Follow the preparation steps in [RELEASING.md](RELEASING.md#2-bootstrap-the-package-under-rovewire-labs) before running `npm pack --dry-run`.
+Use [the packaging guide](RELEASING.md) to check the desktop and Android targets separately. Only the Android target requires the NDK and a built probe.

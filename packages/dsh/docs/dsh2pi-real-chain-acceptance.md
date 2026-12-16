@@ -50,6 +50,9 @@ revision.
 
 ## Command
 
+For a current rerun, run the following from `packages/dsh` after building
+[the adjacent Pi package and matching Gateway](../../../docs/acceptance.md#paired-stack-linux-or-wsl).
+
 ```bash
 # Windows: compile the TypeScript tests (the linux-x64 tsc package is absent)
 node node_modules/typescript/bin/tsc -p tsconfig.test.json

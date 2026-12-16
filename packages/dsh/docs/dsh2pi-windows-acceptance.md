@@ -58,7 +58,7 @@ data and never reads a real Pi agent/session directory.
 
 ## 2. Build and baseline regression
 
-Run from the worktree root:
+For a current rerun, use `packages/dsh` as the worktree root:
 
 ```powershell
 npm ci

@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { repositoryRoot } from './support/paths.js';
 
 type PiHostHelpers = {
+  piAdapterDirectory: (override?: string) => string;
   adapterCacheStamp: (adapterDir: string) => string;
   assertShippedAdapter: (hostJsText: string) => void;
 };
@@ -21,6 +22,13 @@ async function helpers(): Promise<PiHostHelpers> {
   const url = pathToFileURL(join(repositoryRoot(), 'scripts', 'local-lab', 'pi-host.mjs')).href;
   return (await import(url)) as PiHostHelpers;
 }
+
+test('the lab uses the adjacent Pi package unless a different build is selected', async () => {
+  const { piAdapterDirectory } = await helpers();
+  assert.equal(piAdapterDirectory(''), join(repositoryRoot(), '..', 'pi'));
+  const other = join(tmpdir(), 'external-pi-adapter');
+  assert.equal(piAdapterDirectory(other), other);
+});
 
 test('adapterCacheStamp folds in the adapter dist build so a rebuild invalidates the cache', async () => {
   const { adapterCacheStamp } = await helpers();

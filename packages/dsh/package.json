@@ -8,11 +8,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Rovewire/dsh-Rovewire.git"
+    "url": "git+https://github.com/Rovewire/Rovewire-Adapter.git",
+    "directory": "packages/dsh"
   },
-  "homepage": "https://github.com/Rovewire/dsh-Rovewire#readme",
+  "homepage": "https://github.com/Rovewire/Rovewire-Adapter/tree/main/packages/dsh#readme",
   "bugs": {
-    "url": "https://github.com/Rovewire/dsh-Rovewire/issues"
+    "url": "https://github.com/Rovewire/Rovewire-Adapter/issues"
   },
   "keywords": [
     "rovewire",

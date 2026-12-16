@@ -14,14 +14,18 @@ import { execFileSync, spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, connect } from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const here = join(fileURLToPath(import.meta.url), '..');
 const repo = join(here, '..', '..');
-const adapterDir = join(repo, '..', 'pi-Rovewire');
+// The two adapters have separate dependencies, but live in the same checkout.
+export function piAdapterDirectory(override = process.env.PI_ROVEWIRE_DIR) {
+  return override ? resolve(override) : join(repo, '..', 'pi');
+}
+const adapterDir = piAdapterDirectory();
 const target = join(repo, '.test-dist', 'rust-gateway-target', 'debug');
 const bridge = join(target, 'rovewire-gateway-bridge');
 const fixture = join(target, 'rovewire-gateway-fixture');
