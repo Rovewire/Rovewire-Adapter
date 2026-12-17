@@ -31,7 +31,9 @@ import { registerRemoteUiRoutes, type RemoteUiWebServer } from '../src/web-host.
 import type { RemoteUiBridge, RemoteUiSettingsController } from '../src/index.js';
 import { READ_ONLY_PRESET, type RemoteSessionSummary } from '../src/index.js';
 
-const COUNTER = fileURLToPath(new URL('./fixtures/spawn-counter-gateway.js', import.meta.url));
+import { FAKE_IDENTITY } from './fixtures/fake-gateway.js';
+
+const BRIDGE = fileURLToPath(new URL('./fixtures/fake-gateway.js', import.meta.url));
 
 const STOPPED: GatewayStatusView = { gateway: 'stopped', pi: 'unavailable', command: 'gateway-bridge --config gateway.json', canStart: true };
 
@@ -114,31 +116,35 @@ test('check-status returns structured layers within one second and never spawns'
   const counter = join(directory, 'spawns.log');
   const transport = createGatewayTransport({
     gatewayCommand: process.execPath,
-    gatewayArgs: [COUNTER],
+    gatewayArgs: [BRIDGE],
     env: { SPAWN_COUNTER_FILE: counter },
-    connectTimeoutMs: 500,
-    shutdownTimeoutMs: 300,
+    identity: FAKE_IDENTITY,
+    // The one-second budget applies to the read, not the cold Node handshake.
+    connectTimeoutMs: 15_000,
   });
   try {
     const checker = new GatewayStatusChecker({
       transport,
       gatewayMode: 'owned',
       gatewayCommand: process.execPath,
-      gatewayArgs: [COUNTER],
+      gatewayArgs: [BRIDGE],
       hostSessions: true,
       registryPath: join(directory, 'missing-status.json'),
-      probe: async () => ({ gateway: 'stopped', pi: 'unavailable' }),
-    }, async () => { await transport.connect().catch(() => undefined); });
+      probe: async () => ({ gateway: transport.running ? 'ready' : 'stopped', pi: 'unavailable' }),
+    }, async () => { await transport.connect(); });
     const started = Date.now();
     const status = await checker.check();
     assert.ok(Date.now() - started < 1_000, 'a status check must answer inside the 1 s budget');
     assert.deepEqual({ gateway: status.gateway, pi: status.pi, canStart: status.canStart }, {
       gateway: 'stopped', pi: 'unavailable', canStart: true,
     });
-    assert.match(status.command ?? '', /spawn-counter-gateway/);
+    assert.match(status.command ?? '', /fake-gateway/);
     assert.equal(existsSync(counter), false, 'a read-only status check must not spawn the configured command');
     assert.equal(transport.pid, undefined, 'the transport still owns no child after a status check');
     // A real launch through the same configured entry point does spawn once.
+    const launched = await checker.start();
+    assert.equal(launched.gateway, 'ready');
+    assert.equal(transport.running, true);
     await checker.start();
     assert.equal(existsSync(counter), true, 'the configured command is the one the launch path uses');
     assert.equal(readFileSync(counter, 'utf8').trim().split('\n').length, 1);
@@ -335,21 +341,25 @@ test('a ready attach-only Gateway reports attach required and never opens the li
 
 test('concurrent attach requests share one bridge connect', async () => {
   let calls = 0;
-  let release: (() => void) | undefined;
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
   const checker = new GatewayStatusChecker({
     gatewayMode: 'owned', gatewayCommand: 'gateway.exe', gatewayArgs: ['bridge'], attachOnReady: true,
     transport: { running: false, state: 'idle' },
     probe: async () => ({ gateway: 'ready', pi: 'unavailable' }),
   }, async () => {}, false, async () => {
     calls += 1;
-    await new Promise<void>((resolve) => { release = resolve; });
+    entered();
+    await pending;
   });
   const one = checker.attach();
   const two = checker.attach();
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(calls, 1, 'a second panel request joins the in-flight attach');
-  release?.();
+  await started;
+  release();
   await Promise.all([one, two]);
+  assert.equal(calls, 1, 'a second panel request joins the in-flight attach');
 });
 
 test('a control probe proving the instance dead overrides a stale live link', async () => {

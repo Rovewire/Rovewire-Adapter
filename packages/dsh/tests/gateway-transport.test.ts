@@ -332,7 +332,7 @@ test('a dropped link fails the pending call with disconnected and cancels nothin
 });
 
 test('bounded in-flight calls return backpressure instead of queueing forever', async () => {
-  const core = new FakeCore({ delayMs: { lookup: 60 } });
+  const core = new FakeCore({ holdLookup: true });
   const transport = attachTransport(core, { maxPendingCalls: 1 });
   try {
     await transport.connect();
@@ -342,7 +342,9 @@ test('bounded in-flight calls return backpressure instead of queueing forever', 
       assert.equal(error.code, 'backpressure');
       return true;
     });
+    core.releaseLookup();
     await first;
+    assert.equal(core.calls.filter(call => call.method === 'lookup').length, 1);
   } finally {
     await transport.close();
   }
@@ -364,15 +366,23 @@ test('an owned Gateway announces readiness and is reaped on dispose', async () =
 });
 
 test('a dying owned Gateway fails its pending call explicitly', async () => {
-  const transport = ownedTransport({ env: { FAKE_GATEWAY_LOOKUP_DELAY_MS: '4000' } });
+  let observed = false;
+  const transport = ownedTransport({
+    env: { FAKE_GATEWAY_HOLD_LOOKUP: '1' },
+    onDiagnostic(line) {
+      if (line === 'lookup pending') {
+        observed = true;
+        process.kill(transport.pid!, 'SIGKILL');
+      }
+    },
+  });
   try {
     await transport.connect();
     const pid = transport.pid;
     assert.ok(pid !== undefined);
     const pending = transport.lookup({ requestId: 'slow-1' });
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    process.kill(pid, 'SIGKILL');
     await assert.rejects(pending, (error: unknown) => {
+      assert.ok(observed, 'the child must receive the lookup before it dies');
       assert.ok(isGatewayError(error));
       assert.equal(error.code, 'disconnected');
       return true;
@@ -516,7 +526,7 @@ test('a cancel recorded during a lookup keeps its intent and never cancels the t
       payload: { session_id: FAKE_SESSION_ID, prompt: 'Inspect.' },
     });
     const recovering = client.recover(submitted.requestId);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await Promise.race([core.lookupStarted, recovering.then(() => assert.fail('lookup was not held'))]);
     await assert.rejects(client.cancel(submitted.requestId), (error: unknown) => {
       assert.ok(isGatewayError(error));
       assert.equal(error.code, 'unsupported_capability');

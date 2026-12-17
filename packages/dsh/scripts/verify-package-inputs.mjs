@@ -3,14 +3,12 @@
  *
  * Android (`ROVEWIRE_PACK_TARGET=android`, the default) ships the ELF64 relay
  * probe with mode 0755, so it is only valid when packed from Linux/WSL. The
- * desktop target ships the built entry point and the manifest only; it checks
- * neither the Android probe nor its executable mode.
+ * desktop target rejects any leftover Android probe.
  *
- * The switch is explicit: `ROVEWIRE_PACK_TARGET=desktop` or `--desktop`. Any
- * other value (including no value) keeps the Android release path and its
- * assertions exactly as CI expects them.
+ * The switch is explicit: `ROVEWIRE_PACK_TARGET=desktop` or `--desktop`. An
+ * unset target selects Android. Unknown explicit values are rejected.
  */
-import { access, readFile } from 'node:fs/promises';
+import { access, readFile, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 
 /** Explicit desktop target; absent means the Android release path. */
@@ -28,11 +26,19 @@ function assertKnownTarget() {
 }
 
 async function verifyEntry() {
-  await access(new URL('../dist/index.js', import.meta.url));
+  for (const file of ['dist/index.js', 'dist/index.d.ts', 'client.js', 'cordis.patch.yml']) {
+    await access(new URL('../' + file, import.meta.url));
+  }
 }
 
 /** Desktop: built entry plus the manifest's required publish inputs. */
 async function verifyDesktop() {
+  try {
+    await access(new URL('../bin/relay-probe', import.meta.url));
+    throw new Error('Desktop packages must not include an Android relay probe');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   await verifyEntry();
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   if (manifest.main !== './dist/index.js') throw new Error('package.json main must point at ./dist/index.js');
@@ -49,6 +55,7 @@ async function verifyAndroid() {
 
   const probe = new URL('../bin/relay-probe', import.meta.url);
   await access(probe, constants.X_OK);
+  if (((await stat(probe)).mode & 0o7777) !== 0o755) throw new Error('Expected probe mode 0755');
   const image = await readFile(probe);
   const elf64LittleEndian = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
   if (image.length < 64 || !image.subarray(0, 6).equals(elf64LittleEndian)

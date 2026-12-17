@@ -212,7 +212,8 @@ test('an old Gateway that sends no lifecycle messages behaves as before', async 
   assert.equal(again.host_ref, described.host_ref);
 });
 
-test('a handshaking link times out back to offline instead of reporting online', async () => {
+test('a handshaking link times out back to offline instead of reporting online', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const monitor = new GatewayLinkMonitor({ handshakeTimeoutMs: 10 });
   monitor.observe({
     token: TOKEN,
@@ -225,7 +226,9 @@ test('a handshaking link times out back to offline instead of reporting online',
     }
   });
   assert.equal(monitor.status().state, 'handshaking');
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  t.mock.timers.tick(9);
+  assert.equal(monitor.status().state, 'handshaking');
+  t.mock.timers.tick(1);
   assert.equal(monitor.status().state, 'offline');
   // An idle adapter stays reachable: a late token-authenticated exchange still
   // completes the handshake instead of being refused forever.

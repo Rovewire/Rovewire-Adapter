@@ -13,7 +13,7 @@ On Linux or WSL, from the repository root:
 
 ```sh
 bash scripts/verify-import.sh
-PI_ROVEWIRE_REAL=1 npm --prefix packages/pi run test:real
+npm --prefix packages/pi run test:real
 bash scripts/check-pack.sh pi
 bash scripts/check-pack.sh dsh-desktop
 ```
@@ -26,12 +26,15 @@ that checkout. For the optional Android target, follow the
 then run `bash scripts/check-pack.sh dsh-android` from the root. A package
 check is not a device run.
 
-On Windows PowerShell use `$env:PI_ROVEWIRE_REAL='1'` before
-`npm --prefix packages/pi run test:real`; remove the environment override
-afterwards. Run `npm run pack:desktop` inside a clean `packages/dsh`.
+The explicit Pi command enables its real CLI tests on both Linux and Windows. Run `npm run pack:desktop` inside a clean `packages/dsh`.
 Do not reuse Windows-installed node_modules from a Linux or WSL checkout.
 
 ## Paired stack (Linux or WSL)
+
+For a manual DSH workflow run, enter a full reviewed runtime commit SHA in
+`gateway_revision`. This requires anonymous read access to that runtime commit.
+Leaving it empty skips the paired job. The installed DSH controller remains
+a separate host check.
 
 Use an independent checkout on a native Linux filesystem. Build both adapters
 with the same Node version. From `packages/dsh`, set
@@ -48,7 +51,7 @@ ROVEWIRE_RUN_PI_HOST_E2E=1 ROVEWIRE_PI_HOST_STRICT_ARTIFACT=1 \
 ```
 
 This uses the built sibling Pi package by default, not the old checkout.
-The strict flag prevents the legacy compatibility shim. For **separate**
+All runs stage fresh binaries and unmodified adapter code. The strict flag remains a supported alias for enabling the Pi stack. For **separate**
 experimental coverage, explicitly set `ROVEWIRE_R2_E2E=1` and point
 `ROVEWIRE_TEST_DSH_CONTROLLER` at the installed session controller's
 `lib/types` directory. Follow the [paired R2 and controller checks](../packages/dsh/README.md#experimental-session-revision-2).

@@ -69,10 +69,11 @@
     "typecheck": "tsc --noEmit",
     "license:check": "node scripts/check-licenses.mjs",
     "build": "tsc -p tsconfig.build.json",
-    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/**/*.test.js",
+    "test": "npm run compile:tests && node --test \".test-dist/tests/**/*.test.js\"",
     "prepack": "node scripts/verify-package-inputs.mjs",
     "pack:desktop": "node scripts/pack-desktop.mjs",
-    "prepublishOnly": "npm run clean && npm run typecheck && npm run license:check && npm test && npm run build"
+    "prepublishOnly": "npm run clean && npm run typecheck && npm run license:check && npm test && npm run build",
+    "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0"

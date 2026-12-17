@@ -15,6 +15,7 @@
  * lookups, injected wire errors, silent streams, and a process that dies with
  * a call in flight.
  */
+import { appendFileSync } from 'node:fs';
 import { PassThrough, Writable } from 'node:stream';
 import {
   REPLY_FRAME_LIMIT,
@@ -95,6 +96,8 @@ export class FakeCore {
   #dropAck: boolean;
   #releaseLookup: (() => void) | undefined;
   #lookupGate: Promise<void> | undefined;
+  #signalLookup!: () => void;
+  readonly lookupStarted = new Promise<void>(resolve => { this.#signalLookup = resolve; });
   #taskSequence = 0;
   readonly #snapshotPageEntries: number;
   acks = 0;
@@ -191,7 +194,10 @@ export class FakeCore {
     this.calls.push({ method, body: request });
     const delay = this.#delays[method];
     if (delay !== undefined) await new Promise((resolve) => setTimeout(resolve, delay));
-    if (method === 'lookup' && this.#lookupGate !== undefined) await this.#lookupGate;
+    if (method === 'lookup' && this.#lookupGate !== undefined) {
+      this.#signalLookup();
+      await this.#lookupGate;
+    }
     if (this.#silent.has(method)) {
       this.#silent.delete(method);
       return null;
@@ -486,8 +492,10 @@ function isMain(): boolean {
  * an owned Gateway.
  */
 function runBridge(): void {
-  const lookupDelay = Number(process.env.FAKE_GATEWAY_LOOKUP_DELAY_MS ?? '0');
-  const core = new FakeCore(lookupDelay > 0 ? { delayMs: { lookup: lookupDelay } } : {});
+  const counter = process.env.SPAWN_COUNTER_FILE;
+  if (counter) appendFileSync(counter, 'spawn\n');
+  const core = new FakeCore({ holdLookup: process.env.FAKE_GATEWAY_HOLD_LOOKUP === '1' });
+  void core.lookupStarted.then(() => process.stderr.write('lookup pending\n'));
   const decoder = new FrameDecoder(REQUEST_FRAME_LIMIT);
   const readiness = JSON.stringify({
     address: process.env.FAKE_GATEWAY_ENDPOINT ?? 'fake://gateway/' + String(process.pid),

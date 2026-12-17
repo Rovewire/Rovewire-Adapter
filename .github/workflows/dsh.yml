@@ -2,6 +2,11 @@ name: DSH adapter
 
 on:
   workflow_dispatch:
+    inputs:
+      gateway_revision:
+        description: 'Optional full Rovewire commit SHA for Linux Gateway and Pi acceptance'
+        type: string
+        required: false
   pull_request:
     paths:
       - 'packages/dsh/**'
@@ -55,10 +60,8 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Build package
-        run: npm run build
-
       - name: Test relay probe lifecycle
+        if: matrix.node-version == '24'
         run: cargo test --locked --manifest-path native/relay-probe/Cargo.toml
 
       - name: Check desktop archive without an Android probe
@@ -72,3 +75,35 @@ jobs:
 
       - name: Verify Android archive and isolated Cordis installs
         run: bash ../../scripts/check-pack.sh dsh-android
+
+  paired:
+    if: github.event_name == 'workflow_dispatch' && inputs.gateway_revision != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ROVEWIRE_OWNED_REVISION: ${{ inputs.gateway_revision }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Build reviewed Gateway and bridge
+        run: |
+          [[ "$ROVEWIRE_OWNED_REVISION" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          bash native/owned-gateway/build.sh
+      - name: Build sibling Pi adapter
+        working-directory: packages/pi
+        run: |
+          npm ci
+          npm run build
+      - name: Run owned Gateway and paired Pi tests
+        env:
+          ROVEWIRE_RUN_OWNED_E2E: '1'
+          ROVEWIRE_RUN_PI_HOST_E2E: '1'
+          ROVEWIRE_R2_E2E: '1'
+        run: |
+          npm ci
+          npm run compile:tests
+          node --test .test-dist/tests/owned-gateway-e2e.test.js .test-dist/tests/pi-host-e2e.test.js

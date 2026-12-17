@@ -56,13 +56,10 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Test
-        run: npm test
-
-      - name: Exercise the installed Pi CLI with a local model fixture
+      - name: Test contracts and installed Pi CLI with a loopback model
         env:
           PI_ROVEWIRE_REAL: '1'
-        run: npm run test:real
+        run: npm test
 
       - name: Install the archive and smoke-test the bin and public exports
         run: bash ../../scripts/check-pack.sh pi

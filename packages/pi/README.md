@@ -120,7 +120,7 @@ For a reproducible install from the lockfile, use `npm ci` instead of
 The opt-in real Pi integration test:
 
 ```sh
-PI_ROVEWIRE_REAL=1 npm run test:real
+npm run test:real
 ```
 
 It expects Pi 1.8.0 to be installed. By default the test resolves the package
@@ -128,7 +128,6 @@ through the local install; set the CLI and package explicitly if it is installed
 somewhere Node cannot resolve:
 
 ```sh
-PI_ROVEWIRE_REAL=1 \
 PI_ROVEWIRE_CLI=/path/to/pi/dist/bundle/cli.js \
 PI_ROVEWIRE_PACKAGE=/path/to/pi/dist/index.js \
 npm run test:real
@@ -389,4 +388,4 @@ Use the matching Node Core Gateway with the Pi bridge explicitly enabled. Keep t
 
 Use a discovered command ID and text arguments for explicit command invocation. Streaming text guidance and follow-up requests require the current attempt ID. A queued acknowledgment does not establish delivery. Manual compaction reads back the native boundary and returns scoped identifiers. Unsupported ranges and busy sessions are refused. A provider timeout can leave the result unknown.
 
-Run `npm run typecheck`, `npm test` and `npm run build`. Set `PI_ROVEWIRE_REAL=1` for `npm run test:real` with the isolated provider. To test another compatible installation, set both `PI_ROVEWIRE_CLI` and `PI_ROVEWIRE_PACKAGE`. Discovery can resolve the original SessionManager module directly for the checked 1.8.0 and 1.10.0 package layouts. Other distributions retain their public entry.
+Run `npm run typecheck`, `npm test` and `npm run build`. Run `npm run test:real` to enable the isolated provider automatically. To test another compatible installation, set both `PI_ROVEWIRE_CLI` and `PI_ROVEWIRE_PACKAGE`. Discovery can resolve the original SessionManager module directly for the checked 1.8.0 and 1.10.0 package layouts. Other distributions retain their public entry.
