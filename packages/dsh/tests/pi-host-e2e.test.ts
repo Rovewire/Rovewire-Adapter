@@ -11,10 +11,8 @@
  *
  *   ROVEWIRE_RUN_PI_HOST_E2E=1 node --test .test-dist/tests/pi-host-e2e.test.js
  *
- * The adapter build and the Pi package are copied to a native Linux path under
- * /tmp (drvfs `/mnt/d` import of the Pi bundle takes ~90s, far over the Gateway
- * RPC timeout). No real Pi/DSH profile or credential is touched: every state
- * directory is an isolated temp dir and the model provider is a local mock.
+ * Use a native Linux checkout. Each case runs a fresh, unmodified copy of
+ * the built adapter and Gateway with the installed Pi and a local model.
  */
 import assert from 'node:assert/strict';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
@@ -47,7 +45,6 @@ const WS = 'ws';
 const NATIVE = 'native-e2e';
 const STRICT = process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1';
 const TEMP_ROOT = process.env.ROVEWIRE_PI_HOST_TEMP_ROOT ?? process.env.ROVEWIRE_PI_HOST_SCRATCH ?? process.env.TMPDIR ?? '/tmp';
-const CACHE = join(TEMP_ROOT, 'dsh2pi-e2e-cache');
 
 const target = process.env.ROVEWIRE_PI_HOST_GATEWAY_TARGET ?? join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
 const bridge = join(target, 'rovewire-gateway-bridge');
@@ -68,30 +65,7 @@ function adapterSource(): string | undefined {
 const source = adapterSource();
 const skip = !RUN && !STRICT && 'set ROVEWIRE_RUN_PI_HOST_E2E=1 (Linux/WSL) to run the real Pi host stack';
 
-/**
- * Wire-compat shim (ephemeral /tmp copy only; the pi-RoveWire repo and its dist
- * are untouched). The shipped adapter's dist/host.js serializes each live
- * frame's `native_checkpoint` as the raw integer, but the Gateway's
- * HostLiveFrame requires a string and the adapter's own checkpoints.ts
- * documents "checkpoints are strings on the wire" (encodeCheckpoint). This
- * two-line restoration emits encodeCheckpoint(frame.checkpoint) and derives
- * next_live_checkpoint from the raw page checkpoint. Set
- * ROVEWIRE_PI_HOST_STRICT_ARTIFACT=1 to skip it and reproduce the upstream
- * deserialization failure ("adapter returned an unusable live frame").
- */
-function applyCheckpointShim(hostJs: string): void {
-  if (STRICT) return;
-  if (!existsSync(hostJs)) return;
-  const before = readFileSync(hostJs, 'utf8');
-  const patched = before
-    .replace('native_checkpoint: frame.checkpoint,', 'native_checkpoint: encodeCheckpoint(frame.checkpoint),')
-    .replace('next_live_checkpoint: encodeCheckpoint(frames.at(-1)?.native_checkpoint ?? after)',
-      'next_live_checkpoint: encodeCheckpoint(page.at(-1)?.checkpoint ?? after)');
-  if (patched !== before) writeFileSync(hostJs, patched);
-}
-
-/** Copy the adapter build and Pi package to a native Linux path, cached. */
-function ensureCache(from: string, t: { diagnostic(message: string): void; after(fn: () => void): void }) {
+function stageArtifacts(from: string, t: { diagnostic(message: string): void; after(fn: () => void): void }) {
   // Include the executed adapter build, requester build, and Gateway binaries
   // in the identity. Strict runs always copy fresh, even for identical inputs.
   const digest = createHash('sha256');
@@ -105,46 +79,26 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
       digest.update(createHash('sha256').update(readFileSync(path)).digest());
     }
   }
-  let directory = CACHE;
-  if (STRICT) {
-    for (const artifact of [bridge, fixture, join(repositoryRoot(), '.test-dist', 'src'), join(from, 'dist'),
-      join(from, 'package-lock.json'), join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')]) {
-      hash(artifact);
-    }
-    const artifactDigest = digest.digest('hex');
-    directory = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-strict-' + artifactDigest + '-'));
-    const cleanup = directory;
-    t.after(() => rmSync(cleanup, { recursive: true, force: true }));
-    cpSync(bridge, join(directory, 'rovewire-gateway-bridge'));
-    cpSync(fixture, join(directory, 'rovewire-gateway-fixture'));
-    t.diagnostic('strict artifact sha256=' + artifactDigest + ' directory=' + directory);
+  for (const artifact of [bridge, fixture, join(repositoryRoot(), '.test-dist', 'src'), join(from, 'dist'),
+    join(from, 'package.json'), join(from, 'package-lock.json'), join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')]) {
+    hash(artifact);
   }
-  const piVersion = JSON.parse(
-    readFileSync(join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json'), 'utf8'),
-  ).version as string;
-  const marker = join(directory, 'marker');
-  const stamp = String(statSync(join(from, 'dist', 'cli.js')).mtimeMs) + ':' + piVersion;
-  if (!existsSync(marker) || readFileSync(marker, 'utf8') !== stamp) {
-    if (!STRICT) rmSync(directory, { recursive: true, force: true });
-    const adapter = join(directory, 'adapter');
-    mkdirSync(join(adapter, 'dist'), { recursive: true });
-    cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
-    cpSync(join(from, 'package.json'), join(adapter, 'package.json'));
-    const pirun = join(directory, 'pirun', 'node_modules');
-    if (STRICT) {
-      mkdirSync(join(directory, 'pirun'), { recursive: true });
-      symlinkSync(join(from, 'node_modules'), pirun, 'dir');
-    } else {
-      mkdirSync(pirun, { recursive: true });
-      cpSync(join(from, 'node_modules'), pirun, { recursive: true });
-    }
-    writeFileSync(marker, stamp);
-  }
-  applyCheckpointShim(join(directory, 'adapter', 'dist', 'host.js'));
+  const artifactDigest = digest.digest('hex');
+  const directory = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-strict-' + artifactDigest + '-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  cpSync(bridge, join(directory, 'rovewire-gateway-bridge'));
+  cpSync(fixture, join(directory, 'rovewire-gateway-fixture'));
+  t.diagnostic('strict artifact sha256=' + artifactDigest + ' directory=' + directory);
+  const adapter = join(directory, 'adapter');
+  mkdirSync(adapter);
+  cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
+  cpSync(join(from, 'package.json'), join(adapter, 'package.json'));
+  mkdirSync(join(directory, 'pirun'));
+  symlinkSync(join(from, 'node_modules'), join(directory, 'pirun', 'node_modules'), 'dir');
   return {
     directory,
-    bridge: STRICT ? join(directory, 'rovewire-gateway-bridge') : bridge,
-    fixture: STRICT ? join(directory, 'rovewire-gateway-fixture') : fixture,
+    bridge: join(directory, 'rovewire-gateway-bridge'),
+    fixture: join(directory, 'rovewire-gateway-fixture'),
     adapterCli: join(directory, 'adapter', 'dist', 'cli.js'),
     piCli: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
     piPackage: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
@@ -368,7 +322,7 @@ interface Stack {
 }
 
 async function createStackOptions(
-  ctx: { mockBaseUrl: string; cache: ReturnType<typeof ensureCache>; marker: string },
+  ctx: { mockBaseUrl: string; cache: ReturnType<typeof stageArtifacts>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
   r2 = false,
 ): Promise<Stack> {
@@ -522,7 +476,7 @@ async function openSidebar(requester: HostSessionRequester, settings: RemoteUiSe
 test('real attachment chain: DSH requester -> Rust Gateway -> Pi 1.8.0', { skip, timeout: 300_000 }, async (t) => {
   assert.equal(process.platform, 'linux');
   assert.ok(source && existsSync(bridge) && existsSync(fixture), 'build the Pi adapter and Gateway first');
-  const cache = ensureCache(source, t);
+  const cache = stageArtifacts(source, t);
   const mock = await startMock();
   const stack = await createStackOptions({ mockBaseUrl: mock.baseUrl, cache, marker: 'ATTACHMENT_HISTORY' }, 'enabled');
   try {
@@ -571,7 +525,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
   assert.equal(process.platform, 'linux', 'the real Pi host stack requires Linux/WSL');
   assert.ok(source, 'build the adapter and install Pi in PI_ROVEWIRE_DIR before running');
   assert.ok(existsSync(bridge) && existsSync(fixture), 'build the Gateway bridge and fixture before running');
-  const cache = ensureCache(source, t);
+  const cache = stageArtifacts(source, t);
   t.diagnostic('Gateway bridge=' + cache.bridge + ' fixture=' + cache.fixture + ' adapter=' + cache.adapterCli + ' Pi=' + cache.piCli);
   const mock = await startMock();
   const marker = 'HISTORY-MARKER-' + randomUUID().slice(0, 8);
@@ -857,7 +811,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
 test('remote Pi input: slash and references run through the real stack', { skip, timeout: 180_000 }, async (t) => {
   assert.ok(source, 'build the adapter and install Pi in PI_ROVEWIRE_DIR before running');
   assert.ok(existsSync(bridge) && existsSync(fixture), 'build the Gateway bridge and fixture before running');
-  const cache = ensureCache(source, t);
+  const cache = stageArtifacts(source, t);
   const mock = await startMock();
   t.after(() => mock.close());
   const enabled = await createStackOptions({ mockBaseUrl: mock.baseUrl, cache, marker: 'composer target' }, 'enabled');

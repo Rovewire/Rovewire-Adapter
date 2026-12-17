@@ -338,7 +338,7 @@ test('the spawned bin serves without writing stdout and stops on SIGTERM', async
   child.kill('SIGTERM');
   const result = await Promise.race([
     exited,
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000))
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000).unref())
   ]);
   assert.ok(result, `CLI did not exit after SIGTERM; stderr: ${stderr}`);
   assert.equal(stdout, '', `CLI wrote to stdout during shutdown: ${stdout}`);

@@ -96,7 +96,7 @@ class ScriptedTransport implements ReplicaTransport {
   readonly calls: string[] = [];
   readonly acks: number[] = [];
   failAckOnce = false;
-  delayMs = 0;
+  eventsGate?: Promise<void>;
   nextBatch: EventBatch | undefined;
   detailContent: string;
   latestOverride: number | undefined;
@@ -119,7 +119,7 @@ class ScriptedTransport implements ReplicaTransport {
   }
 
   async eventsAfter(input: { sessionId: string; savedCursor: number; maxEntries?: number }): Promise<EventBatch> {
-    if (this.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.delayMs));
+    if (this.eventsGate) await this.eventsGate;
     const max = input.maxEntries ?? 256;
     this.calls.push('events:' + String(input.savedCursor) + ':' + String(max));
     const override = this.nextBatch;
@@ -729,7 +729,8 @@ test('a snapshot cannot move the confirmed cursor backwards', async () => {
 test('only one pull per session may be in flight', async () => {
   const fixture = await loadFixture();
   const transport = new ScriptedTransport(fixture);
-  transport.delayMs = 30;
+  let release!: () => void;
+  transport.eventsGate = new Promise<void>(resolve => { release = resolve; });
   const replica = replicaFor(transport);
   const first = replica.pull(fixture.session.session_id, { maxEntries: 2 });
   await assert.rejects(replica.pull(fixture.session.session_id, { maxEntries: 2 }), (error: unknown) => {
@@ -737,7 +738,9 @@ test('only one pull per session may be in flight', async () => {
     assert.equal(error.code, 'busy');
     return true;
   });
+  release();
   await first;
+  assert.equal(transport.calls.filter(call => call.startsWith('events:')).length, 1);
 });
 
 test('snapshot plus paginated suffix leaves no gap and no duplicate', async () => {

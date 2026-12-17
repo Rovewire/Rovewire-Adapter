@@ -429,6 +429,12 @@ export interface PiPackageDetection {
 }
 
 export async function detectPiPackageEntry(): Promise<PiPackageDetection> {
+  if (process.env.PI_ROVEWIRE_REAL === '1' && !process.env.PI_PACKAGE_ENTRY && !process.env.PI_ROVEWIRE_PACKAGE) {
+    // In CI a missing pinned devDependency must not silently disable the host suites.
+    const entry = join(process.cwd(), 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js');
+    if (!(await exists(entry))) throw new Error('Missing installed Pi runtime. Run npm ci in packages/pi.');
+    return { entry, reason: undefined };
+  }
   const explicit = process.env.PI_PACKAGE_ENTRY;
   if (explicit && (await exists(explicit))) return { entry: explicit, reason: undefined };
   try {

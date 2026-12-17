@@ -32,10 +32,11 @@ function expressionAllowed(expression) {
       return value;
     }
     const identifier = take();
-    if (!identifier) throw new Error(`Empty license expression: ${expression}`);
+    if (!identifier || ['AND', 'OR', 'WITH', ')'].includes(identifier)) {
+      throw new Error('Missing license identifier in ' + expression);
+    }
     if (peek() === 'WITH') {
-      take();
-      take();
+      throw new Error('Unreviewed license exception in ' + expression);
     }
     return allowed.has(identifier);
   }
@@ -66,6 +67,7 @@ function expressionAllowed(expression) {
 }
 
 const packages = Object.entries(lock.packages ?? {}).filter(([path, entry]) => path && !entry.link);
+if (!packages.length) throw new Error('No dependencies found in package-lock.json');
 const violations = [];
 for (const [path, entry] of packages) {
   if (typeof entry.license !== 'string' || entry.license.length === 0) {
