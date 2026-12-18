@@ -125,20 +125,24 @@ export class LocalHostServer {
         return;
       }
       const frame = parsed as LocalFrame;
-      if (!frame || typeof frame.token !== 'string' || typeof frame.peer !== 'string' || !frame.request) {
+      if (!frame || typeof frame.token !== 'string' || typeof frame.peer !== 'string' || frame.revision !== 2 || !frame.command) {
         throw new HostError('invalid_request', 'local request is missing token, peer or request');
       }
       if (!equalToken(frame.token, this.options.token)) {
         this.links.authenticationFailed();
         throw new HostError('authentication', 'local adapter token mismatch');
       }
+      if (frame.command.op === 'hello') {
+        this.write(socket, { ok: true, data: { capability: 'host_session_v1_r2', revision: 2 } });
+        return;
+      }
       // `status` is a read-only diagnostic: it stays readable while the link is
       // offline and never changes the link state. Every other operation is the
       // handshake, so it is refused on a link that received `gateway_stopped`.
-      if (frame.request.op !== 'status' && !this.links.admit(frame.peer)) {
+      if (frame.command.op !== 'status' && !this.links.admit(frame.peer)) {
         throw new HostError('gateway_unavailable', 'the Gateway link is offline');
       }
-      const data = await this.dispatch(frame.peer, frame.request);
+      const data = await this.dispatch(frame.peer, frame.command);
       this.write(socket, { ok: true, data } satisfies HostSessionResponse);
     } catch (error) {
       const host = asHostError(error);
@@ -208,13 +212,7 @@ export class LocalHostServer {
         return this.create(peer, request);
       case 'read':
         return this.read(peer, request);
-      case 'submit_attached':
-        if (!Array.isArray(request.attachments) || request.attachments.length === 0) {
-          throw new HostError('invalid_request', 'An attachment manifest is required');
-        }
-        return this.submit(peer, request);
       case 'submit':
-        if ('attachments' in request) throw new HostError('invalid_request', 'Use submit_attached for attachments');
         return this.submit(peer, request);
       case 'live':
         return this.live(peer, request);
@@ -289,14 +287,14 @@ export class LocalHostServer {
     };
   }
 
-  private async submit(peer: string, request: Extract<HostSessionRequest, { op: 'submit' | 'submit_attached' }>): Promise<import('./protocol.js').HostSessionResponseMap['submit']> {
+  private async submit(peer: string, request: Extract<HostSessionRequest, { op: 'submit' }>): Promise<import('./protocol.js').HostSessionResponseMap['submit']> {
     const result = await this.options.host.submit(
       peer,
       request.session_id,
       request.request_id,
       request.prompt,
       request.op === 'submit' ? request.profile_json : undefined,
-      request.op === 'submit_attached' ? request.attachments : undefined
+      request.attachments
     );
     return {
       state: result.state,
