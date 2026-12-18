@@ -1318,3 +1318,25 @@ test('submit uses the Gateway attempt id as the adapter attempt id', { skip: nee
   const record = await host.lookup('alice', sessionId, attemptId);
   assert.equal(record?.attempt_id, attemptId);
 });
+
+test('sync.pull observes first JSONL created during runtime state RPC', { skip: needsPi }, async t => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory();
+  const host = hostFor(env, factory);
+  t.after(async () => { await host.close(); await rm(env.root, { recursive: true, force: true }); });
+  const created = await host.create('alice', { workspace_id: 'ws-a', request_id: 'race-history' });
+  const runtime = factory.lastRuntime!;
+  const info = await runtime.state();
+  runtime.state = async () => {
+    await writeSessionFixture(info.session_file!, info.session_id, factory.calls[0]!.workspace,
+      [userEntry('first', 'first persisted question')]);
+    return { ...info, message_count: 1 };
+  };
+  const result = await host.exchange('alice', {
+    method: 'host_exchange', revision: 2, op: 'sync.pull',
+    request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
+    target: { session_id: created.session_id, binding_id: 'race', workspace_id: 'ws-a' },
+    body: { after: '0', limit: 256 }
+  });
+  assert.match(JSON.stringify(result), /first persisted question/);
+});

@@ -941,22 +941,38 @@ export class PiHostService {
       const key = JSON.stringify([peer, session, binding.native_session_id, binding.workspace_path, binding.session_file]);
       // The SDK creates the JSONL lazily. An absent file is an empty history
       // only for a fresh live creation with no native messages.
-      const current = await stamp().catch(async error => {
-        if (error.code === 'ENOENT' && binding.create_fingerprint &&
-            (await this.runtimes.get(session)?.state())?.message_count === 0) return undefined;
-        throw error;
+      let current = await stamp().catch(async error => {
+        if (error.code !== 'ENOENT' || !binding.create_fingerprint) throw error;
+        const runtime = this.runtimes.get(session);
+        const info = await runtime?.state();
+        if (!info || runtime !== this.runtimes.get(session) || info.session_id !== binding.native_session_id) {
+          throw new Rejection('stale_binding');
+        }
+        // The first append can land while get_state is in flight. Never throw
+        // the stale ENOENT or infer a missing history from the RPC alone.
+        return stamp().catch(second => {
+          if (second.code !== 'ENOENT') throw second;
+          if (info.message_count === 0) return undefined;
+          throw new Rejection('stale_cursor');
+        });
       });
       if (!current) return page(x, [], () => []);
       let cached = this.historyCache.get(key);
       this.historyCache.delete(key);
-      if (cached?.stamp !== current.key) {
+      for (let scan = 0; cached?.stamp !== current.key; scan++) {
+        if (scan === 4) throw new Rejection('backpressure');
         const file = await readSessionFile(binding.session_file);
         if (file.header.id !== binding.native_session_id || !samePath(file.header.cwd, binding.workspace_path)) {
           throw new Rejection('grant_denied');
         }
-        if ((await stamp()).key !== current.key) throw new Rejection('stale_cursor');
+        const end = await stamp();
+        if (end.key !== current.key) {
+          current = end;
+          continue;
+        }
         cached = { stamp: current.key, entries: selectActiveBranch(file.entries), bytes: current.bytes };
       }
+      if (!cached) throw new Rejection('stale_cursor');
       if (cached.bytes <= 16 * 1024 * 1024) {
         this.historyCache.set(key, cached);
         let bytes = [...this.historyCache.values()].reduce((n, v) => n + v.bytes, 0);
