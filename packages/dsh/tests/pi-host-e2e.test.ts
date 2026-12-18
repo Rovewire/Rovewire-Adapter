@@ -521,9 +521,9 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   assert.equal((await call('catalog.search', h, { query: 'absent-' + randomUUID() })).sessions.length, 0);
   assert.equal(catalog.sessions[0].read_only, true);
   await assert.rejects(call('session.bind', h, { mode: 'continue', native_handle: externalId }), { code: 'grant_denied' });
-  const read = await call('session.bind', h, { mode: 'read', native_handle: externalId });
-  assert.equal(history.submissionSessionId, read.binding.session_id);
-  const external = { session_id: read.binding.session_id, binding_id: read.binding.binding_id };
+  const foreignBinding = await call('session.bind', h, { mode: 'read', native_handle: externalId });
+  assert.equal(history.submissionSessionId, foreignBinding.binding.session_id);
+  const external = { session_id: foreignBinding.binding.session_id, binding_id: foreignBinding.binding.binding_id };
   const archive = await call('sync.snapshot', external, {});
   assert.ok(JSON.stringify(archive).includes(marker));
   assert.ok(JSON.stringify((await call('history.page', external, { through: archive.snapshot_cursor })).records).includes(marker));
@@ -663,7 +663,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   const stats = { namespace: 'rovewire.pi.stats', version: 1, action: 'read', value: {} };
   await assert.rejects(call('extension.invoke', bound, { ...stats, action: 'unknown' }), { code: 'unsupported_semantics' });
   const counters = await call('extension.invoke', bound, stats);
-  assert.ok(Number(counters.value.user_messages) >= 2);
+  assert.equal(Number(counters.value.user_messages), 1); // The foreign marker belongs to the read-only session.
   const panelStats = { type: 'control', sessionId, submissionScope: initial.submissionScope,
     requestId: randomUUID(), operation: 'extension.invoke', input: stats };
   assert.ok(initial.features.includes('extension.invoke'));

@@ -936,7 +936,14 @@ export class PiHostService {
         return { key: [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join('/'), bytes: Number(info.size) };
       };
       const key = JSON.stringify([peer, session, binding.native_session_id, binding.workspace_path, binding.session_file]);
-      const current = await stamp();
+      // The SDK creates the JSONL lazily. An absent file is an empty history
+      // only for a fresh live creation with no native messages.
+      const current = await stamp().catch(async error => {
+        if (error.code === 'ENOENT' && binding.create_fingerprint &&
+            (await this.runtimes.get(session)?.state())?.message_count === 0) return undefined;
+        throw error;
+      });
+      if (!current) return page(x, [], () => []);
       let cached = this.historyCache.get(key);
       this.historyCache.delete(key);
       if (cached?.stamp !== current.key) {
