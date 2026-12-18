@@ -873,8 +873,18 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
     },
     follow: web.follow.bind(web)
   };
+  let selected = { provider: 'provider', model: 'previous' };
+  Object.assign(agent, { model: { current: () => selected } });
+  ctx.sessionController.selectModel = async ({ provider, model }: Record_) => ({ selected: selected = { provider, model } });
+  const contributed = 'plugin-' + randomUUID();
+  const calls: string[] = [];
+  ctx.commands = { list: () => [{ name: contributed, description: 'demo' }],
+    execute: async (_: unknown, line: string) => { calls.push(line); return { result: { kind: 'success' } }; } };
+  let mode = 'baseline';
+  ctx.permissionPresets = { current: () => mode, catalog: () => ({ options: [{ value: contributed, name: 'Plugin' }] }),
+    setPreset: ({ preset }: Record_) => ({ currentValue: mode = preset }) };
   const cordis = new Context();
-  for (const key of [...plugin.inject, 'agents', 'workspaceController', 'jobController', 'subagents']) {
+  for (const key of [...plugin.inject, 'commands', 'permissionPresets', 'agents', 'workspaceController', 'jobController', 'subagents']) {
     cordis.provide(key, ctx[key]);
   }
   const fiber = await cordis.plugin(plugin, { tokenFile, port });
@@ -883,7 +893,7 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
     gatewayCommand: bridge + suffix,
     gatewayArgs: [fixture + suffix, join(state, 'gateway.json'), join(state, 'requester.json')],
     env: { ROVEWIRE_R2_CONTROL_GRANTS: JSON.stringify([{ peer: identity,
-      workspace: WS, host: 'dsh:local', operations: ['session.archive','session.clone','agent.list','agent.start',
+      workspace: WS, host: 'dsh:local', operations: ['model.select','command.invoke','extension.invoke','session.archive','session.clone','agent.list','agent.start',
         'agent.send','agent.interrupt','job.list','job.cancel','plan.update','interaction.respond','attempt.retry','attempt.cancel'] }]),
       ROVEWIRE_TEST_DSH_ADDRESS: '127.0.0.1:' + port },
     identity, requestTimeoutMs: 30000, connectTimeoutMs: 30000,
@@ -972,7 +982,7 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   const choices = await call('model.list', bound, {});
   assert.equal(choices.models[0].efforts[0].id, 'high');
   await assert.rejects(call('model.select', bound, { model: choices.models[0], scope: 'session' }),
-    { code: 'unsupported_capability' });
+    { code: 'unsupported_semantics' });
   const initial = await call('live.baseline', bound, {});
   let revision = 0;
   function emit(frame: Record_) {
@@ -1092,7 +1102,24 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   await assert.rejects(call('state.read', readerTarget, { keys: ['session.interactions'] }), { code: 'grant_denied' });
   await assert.rejects(call('session.archive', readerTarget, { archived: true }), { code: 'grant_denied' });
   assert.equal(archived.size, 0);
-  coverage('dsh', 35, join(base, '../../package.json'));
+  agent.status = 'idle';
+  const selection = { model: { provider: 'provider', model_id: 'm' }, scope: 'session_and_host_default' };
+  assert.equal((await call('model.select', bound, selection)).receipt.scope_effect, selection.scope);
+  const permission = { namespace: 'rovewire.permissions', version: 1, action: 'catalog', value: {} };
+  const options = (await call('extension.invoke', bound, permission)).value.items;
+  assert.equal(options.find((i: Record_) => i.id === mode).selectable, false);
+  const select = { ...permission, action: 'select', value: { id: contributed } };
+  await assert.rejects(call('extension.invoke', readerTarget, select), { code: 'grant_denied' });
+  assert.equal((await call('extension.invoke', bound, select)).value.current, contributed);
+  const list = await call('input.candidates', bound, { kind: 'command', query: 'plugin-' });
+  assert.equal(list.candidates[0].id, contributed);
+  const invoke = { command_id: contributed, arguments: 'arg' };
+  await assert.rejects(call('command.invoke', bound, { ...invoke, command_id: 'missing' }), { code: 'unsupported_semantics' });
+  const commandRequest = randomUUID();
+  for (let i = 0; i < 2; i++) assert.equal((await call('command.invoke', bound, invoke, commandRequest)).state, 'completed');
+  assert.deepEqual(calls, ['/' + contributed + ' arg']);
+  agent.status = 'running';
+  coverage('dsh', 39, join(base, '../../package.json'));
   append('turn/start', { turn: 8 });
   await assert.rejects(call('attempt.cancel', bound, { attempt_id: (await controls()).active_attempt_id }),
     { code: 'outcome_unknown' });

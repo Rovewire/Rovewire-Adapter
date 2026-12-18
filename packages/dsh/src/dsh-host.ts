@@ -1,3 +1,4 @@
+import { directory } from './dsh-directory.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
@@ -263,6 +264,10 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             if (child.sessionId === sessionId || !SESSION_ID.test(child.sessionId)) throw new Rejection('outcome_unknown');
             return { native_session_id: child.sessionId };
           }
+          if (['model.select', 'extension.invoke', 'input.candidates', 'command.invoke'].includes(x.op)) {
+            const current = await host.sessionController.state({ sessionId }, signal);
+            return await directory(host, sessionId, observation.events).invoke(x, signal, current.running);
+          }
           if (x.op === 'model.list') {
             const readCatalog = host.sessionController.modelCatalog?.bind(host.sessionController) ?? controls.localCatalog;
             if (!readCatalog) throw new Rejection('unsupported_capability');
@@ -280,7 +285,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             return { models: models.slice(start, start + 64), has_more: more, ...(more ? { next: String(start + 64) } : {}),
               failures: catalog.failures.map(f => ({ provider: f.id, code: 'unavailable' })) };
           }
-          if (x.op === 'sync.pull') return page(x, observation.events, event => projectDsh(x.target.binding_id, event));
+          if (x.op === 'sync.pull') return page(x, observation.events, event =>
+            projectDsh(x.target.binding_id, event, x.body.tool_details === true));
           if (x.op === 'live.pull' || x.op === 'live.baseline') {
             const key = JSON.stringify([peer, sessionId, x.target.binding_id]);
             const previous = windows.get(key);
@@ -346,7 +352,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             }, signal) : undefined;
             const current = waited?.state ?? await host.sessionController.state({ sessionId }, signal);
             const keys = x.body.keys;
-            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue', 'session.interactions', 'session.controls'].includes(key))) {
+            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue', 'session.model', 'session.permissions', 'session.interactions', 'session.controls'].includes(key))) {
               throw new Rejection('unsupported_capability');
             }
             const requested = (key: string) => !Array.isArray(keys) || keys.includes(key);
@@ -361,6 +367,9 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               const currentControls = await controlState(services(host), x, observation.events, signal);
               result.controls = currentControls.active_attempt_id
                 ? { ...currentControls, source: controls.origins.source(sessionId, observation.events) } : currentControls;
+            }
+            if (requested('session.model') || requested('session.permissions')) {
+              Object.assign(result, directory(host, sessionId, observation.events).status());
             }
             const projections = result.projections as object[];
             if (!requested('session.state')) projections.length = 0;
