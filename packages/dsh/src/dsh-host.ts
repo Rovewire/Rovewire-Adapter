@@ -264,6 +264,14 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               throw error;
             }
           }
+          if (x.op === 'request.lookup') {
+            const { original_request_id: id, intent_digest, mode, client_message_id } = x.body;
+            if (typeof id !== 'string' || typeof intent_digest !== 'string') throw new Rejection('invalid_request');
+            const evidence = await journal.lookup(peer, id.replaceAll('-', ''), sessionId,
+              { binding: x.target.binding_id, intent_digest, mode, client_message_id });
+            if (!evidence.accepted) throw new Rejection('outcome_unknown');
+            return { state: 'queued', mode, receipt_id: id, client_message_id };
+          }
           if (x.op === 'message.submit') {
             const mode = x.body.mode;
             if ((mode !== 'queue' && mode !== 'steer') || !Array.isArray(x.body.content) || !x.body.content.length) throw new Rejection('unsupported_capability');
@@ -278,7 +286,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const zone = typeof clientTimeZone === 'string' ? { clientTimeZone } : {};
             const request = x.request_id.replaceAll('-', '');
             const promptId = scopedId(peer, request);
-            const fingerprint = { mode, content, zone };
+            const fingerprint = x.body.intent_digest === undefined ? { mode, content, zone } :
+              { binding: x.target.binding_id, intent_digest: x.body.intent_digest, mode, client_message_id: x.body.client_message_id };
             const accepted = await journal.submit(peer, request, sessionId, fingerprint, () =>
               host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal));
             if (!accepted.accepted) throw new Rejection('unsupported_capability');

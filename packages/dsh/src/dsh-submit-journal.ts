@@ -34,6 +34,10 @@ export class DshSubmitJournal {
     await syncDirectory(dirname(this.directory));
   }
 
+  async lookup(peer: string, requestId: string, sessionId: string, intent: string | Record<string, unknown>): Promise<Admission> {
+    return this.replay(join(this.directory, digest([peer, requestId])), digest([sessionId, intent]));
+  }
+
   async submit(
     peer: string,
     requestId: string,

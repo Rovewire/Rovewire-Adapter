@@ -20,6 +20,9 @@ test('a lost reply and adapter restart do not re-admit the same DSH turn', async
   await first.submit('device', 'request-1', 'session', 'same text', admit); // Caller loses the reply.
   const restarted = new DshSubmitJournal(dir);
   await restarted.init();
+  assert.deepEqual(await restarted.lookup('device', 'request-1', 'session', 'same text'), { accepted: true });
+  await assert.rejects(restarted.lookup('device', 'request-1', 'other', 'same text'), { code: 'conflict' });
+  await assert.rejects(restarted.lookup('other', 'request-1', 'session', 'same text'), { code: 'gateway_unavailable' });
   assert.deepEqual(await restarted.submit('device', 'request-1', 'session', 'same text', admit), { accepted: true });
   assert.equal(admitted, 1);
   await assert.rejects(restarted.submit('device', 'request-1', 'session', 'different text', admit), { code: 'conflict' });
