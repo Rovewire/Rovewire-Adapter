@@ -1,3 +1,4 @@
+import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
 import { alias, exchange, page, respond, row, state, Rejection } from './session-exchange.js';
 import { projectPi } from './pi-exchange.js';
@@ -211,6 +212,7 @@ export class PiHostService {
   private readonly lease: SessionLease;
   private readonly outbox: Outbox;
   private readonly factory: RuntimeFactory;
+  private readonly queues = new WeakMap<PiRuntime, PiQueue>();
   private readonly dialogs = new WeakMap<PiRuntime, PiDialogs>();
   private readonly managing = new Set<string>();
   private readonly activeAttempts = new Map<string, string>();
@@ -757,6 +759,12 @@ export class PiHostService {
     };
   }
 
+  private observed(runtime: PiRuntime, info: PiSessionState) {
+    return { ...this.queues.get(runtime)?.view(info.pending_message_count),
+      model: info.model ? { provider: info.provider, model_id: info.model, source: 'effective' } : null,
+      thinking_level: info.thinking_level };
+  }
+
   async exchange(peer: string, input: unknown): Promise<object> {
     const x = exchange(input);
     return respond(x, async () => {
@@ -798,7 +806,7 @@ export class PiHostService {
         const attempt = this.activeAttempts.get(session);
         if (x.op === 'state.read') {
           if (!Array.isArray(x.body.control_grants) || !x.body.control_grants.includes('interaction.respond') ||
-              !Array.isArray(x.body.keys) || x.body.keys.some(k => !['session.state','session.interactions'].includes(k))) {
+              !Array.isArray(x.body.keys) || x.body.keys.some(k => !['session.state','session.interactions','session.queue','session.model'].includes(k))) {
             throw new Rejection('unsupported_semantics');
           }
           const result: Record<string, unknown> = { projections: [], truncated: false };
@@ -806,7 +814,7 @@ export class PiHostService {
             const info = await runtime.state();
             Object.assign(result, state({ ...x, body: {} }, info.is_streaming, String(info.message_count ?? 0)));
           }
-          return { ...result, pending: dialogs.list(scope, this.activeAttempts.get(session)) };
+          return { ...result, ...this.observed(runtime, current), pending: dialogs.list(scope, this.activeAttempts.get(session)) };
         }
         const input = dialogs.take(scope, attempt, x);
         try { await runtime.answer(input); } catch { throw new Rejection('outcome_unknown'); }
@@ -835,7 +843,10 @@ export class PiHostService {
         if (!row(result) || (result.disposition !== 'queued' && result.disposition !== 'handled')) {
           throw new Rejection('outcome_unknown');
         }
-        return { receipt_id: x.request_id, client_message_id: x.body.client_message_id, mode,
+        const pending = this.queues.get(runtime)?.view(0);
+        const item = pending?.queue.slice().reverse().find(i => i.placement === (mode === 'steer' ? 'next_step' : 'follow_up'));
+        return { queue_epoch: pending?.queue_epoch, queue_id: item?.queue_id,
+          receipt_id: x.request_id, client_message_id: x.body.client_message_id, mode,
           target_attempt_id: attempt, disposition: result.disposition, state: result.disposition === 'queued' ? 'queued' : 'completed' };
       }
       if (x.op === 'live.baseline' || x.op === 'live.pull') {
@@ -930,8 +941,18 @@ export class PiHostService {
             ...(current.model ? { model: { provider: current.provider, model_id: current.model, source: 'effective' } } : {}) } };
       }
       if (x.op === 'state.read') {
-        const info = await this.runtimes.get(session)?.state();
-        return state(x, info?.is_streaming, String(info?.message_count ?? 0));
+        const runtime = this.runtimes.get(session);
+        const info = await runtime?.state();
+        if (info && (info.session_id !== binding.native_session_id || runtime !== this.runtimes.get(session))) {
+          throw new Rejection('stale_binding');
+        }
+        const keys = x.body.keys;
+        const base = state({ ...x, body: { ...x.body, ...(Array.isArray(keys) ?
+          { keys: keys.filter(k => k !== 'session.model' && k !== 'session.queue') } : {}) } },
+          info?.is_streaming, String(info?.message_count ?? 0));
+        const writable = binding.write_peer === peer && this.canContinue(peer, this.workspaceById(binding.workspace_id));
+        return { ...base, ...(runtime && info && writable ? this.observed(runtime, info) :
+          { queue: [], queue_status: writable ? 'inactive' : 'restricted' }) };
       }
       if (x.op !== 'sync.pull') throw new Rejection('unsupported_capability');
       const stamp = async () => {
@@ -1749,9 +1770,12 @@ export class PiHostService {
     this.liveFrames.set(sessionId, []);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
     const dialogs = new PiDialogs();
+    const queue = new PiQueue();
+    this.queues.set(runtime, queue);
     this.dialogs.set(runtime, dialogs);
     const unsubscribe = runtime.onEvent((record) => {
       if (this.runtimes.get(sessionId) !== runtime) return;
+      queue.capture(record);
       dialogs.capture(record, this.activeAttempts.get(sessionId));
       this.windows.current(sessionId)?.push(record, this.config.publishReasoning === true);
       const event = projectLive(record);
