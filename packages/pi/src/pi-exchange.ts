@@ -154,17 +154,17 @@ export class LiveWindow {
       this.incomplete = true;
     } else this.blocks.set(block, next);
   }
-  private frames: { value: Row; bytes: number }[] = [];
+  private frames: { value: Row; bytes: number; toolId: string | undefined }[] = [];
 
   push(record: PiRpcRecord, allowThinking: boolean): void {
     if (['tool_execution_start','tool_execution_update','tool_execution_end'].includes(record.type) &&
-        typeof record.toolCallId === 'string') {
+        typeof record.toolCallId === 'string' && record.toolCallId.length <= 1024) {
       const end = record.type === 'tool_execution_end';
       const stream = alias(this.epoch, record.toolCallId);
       this.append({ epoch: this.epoch, revision: String(++this.revision), stream_id: stream, message_id: stream,
         index: 0, kind: 'tool.execution', payload: { call_id: stream, name: String(record.toolName).slice(0, 256),
           phase: record.type, status: !end ? 'running' : record.isError ? 'failed' : 'completed',
-          ...(Number.isSafeInteger(record.durationMs) ? { duration_ms: record.durationMs } : {}) } });
+          ...(Number.isSafeInteger(record.durationMs) ? { duration_ms: record.durationMs } : {}) } }, undefined, record.toolCallId);
       return;
     }
     const u = assistantUpdate(record);
@@ -201,7 +201,7 @@ export class LiveWindow {
     this.append(value, block);
   }
 
-  private append(value: Row, block?: string) {
+  private append(value: Row, block?: string, toolId?: string) {
     let bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
     if (bytes > 250000) {
       this.incomplete = true;
@@ -210,7 +210,7 @@ export class LiveWindow {
       bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
     }
     if (value.kind !== 'stream.gap') this.capture(String(value.kind), block, value.payload as Row);
-    this.frames.push({ value, bytes });
+    this.frames.push({ value, bytes, toolId });
     this.bytes += bytes;
     while (this.bytes > 1048576 || this.frames.length > 1024) this.bytes -= this.frames.shift()!.bytes;
   }
@@ -224,7 +224,7 @@ export class LiveWindow {
     return result;
   }
 
-  pull(body: Row): Row {
+  pull(body: Row, binding?: string): Row {
     if (typeof body.after !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(body.after)) throw new Rejection('invalid_request');
     const after = Number(body.after);
     if (body.epoch !== this.epoch || !Number.isSafeInteger(after) || after < this.revision - this.frames.length ||
@@ -239,7 +239,11 @@ export class LiveWindow {
         if (!frames.length) throw new Rejection('payload_too_large');
         break;
       }
-      frames.push(f.value);
+      // History aliases tool IDs per binding. Scope live IDs the same way
+      // at read time, without mutating the window shared by other bindings.
+      if (binding && f.toolId && row(f.value.payload)) {
+        frames.push({ ...f.value, payload: { ...f.value.payload, call_id: alias(binding, 'tool', f.toolId) } });
+      } else frames.push(f.value);
     }
     return { epoch: this.epoch, frames, next: String(after + frames.length), has_more: after + frames.length < this.revision };
   }

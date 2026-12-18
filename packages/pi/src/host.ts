@@ -851,7 +851,7 @@ export class PiHostService {
       }
       if (x.op === 'live.baseline' || x.op === 'live.pull') {
         const live = this.windows.acquire(session);
-        return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body);
+        return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body, x.target.binding_id);
       }
       if (['session.resume', 'session.rename', 'model.list', 'model.select', 'context.compact'].includes(x.op)) {
         const workspace = this.workspaceById(binding.workspace_id);

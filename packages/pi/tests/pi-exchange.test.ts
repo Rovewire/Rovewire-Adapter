@@ -210,6 +210,10 @@ test('Pi system, redaction, edit and tool execution do not leak native envelopes
   for (const phase of ['start','update','end']) win.push({ type: 'tool_execution_' + phase,
     toolName: 'plugin', toolCallId: 'c', durationMs: 5, args: 'private' }, false);
   const wire = JSON.stringify(win.pull({ epoch: win.baseline().epoch, after: '0' }));
+  const live = (binding: string) => JSON.stringify(win.pull({ epoch: win.baseline().epoch, after: '0' }, binding));
+  const call = String((projectPi('s', result, false, true)[0]!.payload as Record<string,unknown>).call_id);
+  assert.equal(live('s').split(call).length, 4);
+  assert.ok(!live('other').includes(call));
   assert.match(wire, /start.*update.*end.*duration_ms/);
   assert.doesNotMatch(wire, /private/);
 });
