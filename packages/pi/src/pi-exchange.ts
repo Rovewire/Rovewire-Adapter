@@ -1,7 +1,7 @@
 import { sanitizeTitle } from './pi/discovery.js';
 import { projectedUserPrompt } from './attachments.js';
 import { randomUUID } from 'node:crypto';
-import { alias, gap, record, row, usage, Rejection, type Row } from './session-exchange.js';
+import { toolArguments, toolOutput, alias, gap, record, row, usage, Rejection, type Row } from './session-exchange.js';
 import type { PiSessionEntry, PiRpcRecord } from './types.js';
 
 function accounting(key: string, native: Row, time: number, scope: string): Row {
@@ -15,14 +15,14 @@ function accounting(key: string, native: Row, time: number, scope: string): Row 
   return record(id, 'usage.reported', id, sample, time);
 }
 
-export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boolean): Row[] {
+export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boolean, details = false): Row[] {
   const key = alias(scope, entry.id);
   const m = entry.message;
   const time = m?.timestamp ?? Date.parse(entry.timestamp ?? '');
   if (entry.type !== 'message' || !m) {
     if (entry.type === 'model_change' || entry.type === 'thinking_level_change') {
       const value = entry.type === 'model_change' ? { model_id: entry.modelId, provider: entry.provider } : { effort: entry.thinkingLevel };
-      return [record(key, 'projection.changed', key, { key: 'model', revision: '1', freshness: 'cached', value }, time)];
+      return [record(key, 'projection.changed', key, { key: entry.type === 'model_change' ? 'model' : 'thinking_level', revision: '1', freshness: 'cached', value }, time)];
     }
     const meta = (value: Row) => record(key, 'projection.changed', key, {
       key: entry.type, revision: '1', freshness: 'cached', value: { id: key, ...value }
@@ -63,6 +63,7 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
       default: return [gap(key, '', 'unresolved')];
     }
   }
+  if (m.role === 'system') return []; // private instructions, not conversation content
   if (!['user', 'assistant', 'toolResult'].includes(m.role)) return [gap(key, '/message')];
   const rows: Row[] = [];
   const content: Row[] = [];
@@ -72,7 +73,7 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
     if (p.type === 'text' && typeof p.text === 'string') {
       content.push({ id, type: 'text', text: m.role === 'user' ? projectedUserPrompt(p.text) : p.text });
     } else if (p.type === 'thinking') {
-      content.push({ id, type: 'reasoning', ...(reasoning && typeof p.thinking === 'string' ?
+      content.push({ id, type: 'reasoning', ...(reasoning && !p.redacted && typeof p.thinking === 'string' ?
         { text: p.thinking } : { availability: ['restricted'] }) });
     } else if (p.type === 'image') {
       const resource_id = alias(id, 'image');
@@ -82,13 +83,15 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
     } else if (p.type === 'toolCall' && typeof p.id === 'string' && typeof p.name === 'string') {
       const call_id = alias(scope, 'tool', p.id);
       content.push({ id, type: 'tool_call', call_id });
-      rows.push(record(id, 'tool.changed', call_id, { call_id, name: p.name, status: 'proposed', arguments_state: 'withheld' }, time));
+      rows.push(record(id, 'tool.changed', call_id, { call_id, name: p.name, status: 'proposed', ...toolArguments(p.arguments, details) }, time));
     } else rows.push(gap(id, '/content/' + i));
   });
   if (m.role === 'toolResult') {
     if (!m.toolCallId) return [gap(key, '/call_id', 'unresolved')];
     rows.push(record(key, 'tool.result', key, { result_id: key, call_id: alias(scope, 'tool', m.toolCallId),
-      status: m.isError ? 'failed' : 'completed', content }, time));
+      status: m.isError ? 'failed' : 'completed',
+      ...toolOutput(content, m.details, undefined, details),
+      ...(Number.isSafeInteger(m.durationMs) ? { duration_ms: m.durationMs } : {}) }, time));
     return rows;
   }
   const message: Row = { message_id: key, revision: '1', role: m.role, source: { kind: m.role === 'user' ? 'user' : 'model' },
@@ -154,6 +157,16 @@ export class LiveWindow {
   private frames: { value: Row; bytes: number }[] = [];
 
   push(record: PiRpcRecord, allowThinking: boolean): void {
+    if (['tool_execution_start','tool_execution_update','tool_execution_end'].includes(record.type) &&
+        typeof record.toolCallId === 'string') {
+      const end = record.type === 'tool_execution_end';
+      const stream = alias(this.epoch, record.toolCallId);
+      this.append({ epoch: this.epoch, revision: String(++this.revision), stream_id: stream, message_id: stream,
+        index: 0, kind: 'tool.execution', payload: { call_id: stream, name: String(record.toolName).slice(0, 256),
+          phase: record.type, status: !end ? 'running' : record.isError ? 'failed' : 'completed',
+          ...(Number.isSafeInteger(record.durationMs) ? { duration_ms: record.durationMs } : {}) } });
+      return;
+    }
     const u = assistantUpdate(record);
     if (!u) return;
     const kind = String(u.type);
@@ -172,17 +185,23 @@ export class LiveWindow {
       if (!match || !Number.isSafeInteger(u.contentIndex)) return;
       block = alias(this.stream, u.contentIndex);
       const type = match[1] === 'thinking' ? 'reasoning' : match[1] === 'toolcall' ? 'tool_call' : 'text';
-      if (type === 'reasoning' && !allowThinking) return;
+
       event = match[2] === 'start' ? 'content.started' : match[2] === 'end' ? 'content.completed' : 'content.delta';
       payload = { type };
-      if (type === 'tool_call') {
-        payload.arguments_state = 'withheld';
+      if (type === 'reasoning' && (!allowThinking || u.redacted === true)) {
+        payload.availability = ['restricted'];
+      } else if (type === 'tool_call') {
+        payload.arguments_state = 'restricted';
         if (row(u.toolCall) && typeof u.toolCall.name === 'string') payload.name = u.toolCall.name;
       } else if (typeof u.delta === 'string') payload.text = u.delta;
       else if (typeof u.content === 'string') payload.text = u.content;
     }
     const value: Row = { epoch: this.epoch, revision: String(++this.revision), stream_id: this.stream,
       message_id: this.stream, index: this.index++, kind: event, payload, ...(block ? { block_id: block } : {}) };
+    this.append(value, block);
+  }
+
+  private append(value: Row, block?: string) {
     let bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
     if (bytes > 250000) {
       this.incomplete = true;
@@ -190,7 +209,7 @@ export class LiveWindow {
       value.payload = { reason: 'payload_too_large' };
       bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
     }
-    if (value.kind !== 'stream.gap') this.capture(event, block, payload);
+    if (value.kind !== 'stream.gap') this.capture(String(value.kind), block, value.payload as Row);
     this.frames.push({ value, bytes });
     this.bytes += bytes;
     while (this.bytes > 1048576 || this.frames.length > 1024) this.bytes -= this.frames.shift()!.bytes;

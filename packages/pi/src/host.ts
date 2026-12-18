@@ -1004,7 +1004,8 @@ export class PiHostService {
         }
       }
       return page(x, cached.entries, entry =>
-        projectPi(x.target.binding_id, entry, this.config.publishReasoning === true));
+        projectPi(x.target.binding_id, entry, this.config.publishReasoning === true,
+          x.body.tool_details === true && binding.write_peer === peer));
     });
   }
 

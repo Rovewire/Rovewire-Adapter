@@ -144,6 +144,8 @@ export interface PiEntryMessage {
   toolCallId?: string;
   toolName?: string;
   isError?: boolean;
+  details?: unknown;
+  durationMs?: number;
   stopReason?: string;
   timestamp?: number;
   command?: string;

@@ -105,3 +105,34 @@ export function state(x: LocalExchange, busy: boolean | undefined, watermark: st
     value: busy === undefined ? 'unknown' : busy ? 'busy' : 'idle', freshness: busy === undefined ? 'unknown' : 'authoritative' }],
     pending: [], truncated: true };
 }
+
+// Only explicit presentation fields cross the connector. Never serialize
+// provider metadata, signatures, arbitrary extension details or binary blobs.
+function bounded(value: unknown, allowed: boolean) {
+  if (value == null) return 'not_recorded';
+  if (!allowed) return 'restricted';
+  const encoded = JSON.stringify(value);
+  if (Buffer.byteLength(encoded) > 32768 ||
+      /(?:authorization|api[_-]?key|access[_-]?token|password|secret)[^a-z0-9]{0,5}[:=]|bearer\s+\S+|sk-[a-z0-9_-]{16,}/i.test(encoded)) return 'restricted';
+  return 'available';
+}
+
+export function toolArguments(value: unknown, allowed: boolean) {
+  const arguments_state = bounded(value, allowed);
+  return { arguments_state, ...(arguments_state === 'available' ? { arguments: value } : {}) };
+}
+
+export function toolOutput(parts: unknown, details: unknown, failure: unknown, allowed: boolean) {
+  const content = (Array.isArray(parts) ? parts : []).flatMap(p =>
+    row(p) && p.type === 'text' && typeof p.text === 'string' ? [{ type: 'text', text: p.text }] : []);
+  const data = row(details) ? Object.fromEntries(Object.entries(details)
+    .filter(([k]) => ['diff', 'patch', 'firstChangedLine'].includes(k))) : {};
+  const error = row(failure) ? Object.fromEntries(Object.entries(failure)
+    .filter(([k,v]) => ['name','code','reason'].includes(k) && ['string','number'].includes(typeof v))) : {};
+  const result = { content, ...(Object.keys(data).length ? { details: data } : {}),
+    ...(Object.keys(error).length ? { error } : {}) };
+  const availability = !content.length && !result.details && !result.error
+    ? (Array.isArray(parts) && parts.length || details != null ? 'restricted' : 'not_recorded')
+    : bounded(result, allowed);
+  return { availability, ...(availability === 'available' ? result : { content: [] }) };
+}

@@ -110,11 +110,14 @@ export class DshWindow {
       if (c.index !== undefined) block = alias(stream, index(c.index));
       this.next++;
       switch (c.type) {
-        case 'block-start': kind = 'content.started'; payload.type = type(c.blockType); break;
+        case 'block-start': kind = 'content.started'; payload.type = type(c.blockType);
+          if (payload.type === 'reasoning') payload.availability = ['restricted'];
+          break;
         case 'block-end': {
           if (!row(c.block)) return stale();
           kind = 'content.completed';
           payload.type = type(c.block.type);
+          if (payload.type === 'reasoning') payload.availability = ['restricted'];
           if (payload.type === 'text' && typeof c.block.text === 'string') payload.text = c.block.text;
           break;
         }
