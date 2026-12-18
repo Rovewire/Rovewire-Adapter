@@ -13,6 +13,13 @@ export async function apply(ctx) {
   const provider = 'rw-local';
   await adapter.apply(ctx, {
     port: 17862, tokenFile: root + '/dsh-auth',
+    registerDisable(disable) {
+      process.on('message', msg => {
+        if (msg?.action !== 'disable') return;
+        disable();
+        process.send?.({ action: 'disabled' });
+      });
+    },
     async localCatalog() {
       const models = await ctx.llm.listModels(provider);
       return {

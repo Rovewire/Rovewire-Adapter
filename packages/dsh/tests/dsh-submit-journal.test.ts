@@ -109,3 +109,26 @@ test('the authenticated DSH adapter replays a stored admission on the original I
   assert.match(JSON.stringify(await restarted.submit('dd112233-4455-4677-8899-aabbccddeeff')), /queued/);
   assert.equal(calls.length, 2);
 });
+
+test('disabling a connector only cancels its own current native turn', async () => {
+  const { TurnOrigins } = await import('../src/dsh-host.js');
+  const origins = new TurnOrigins();
+  const event = (type: string, rpcId = '') => ({ type, seq: 0, data: { source: { kind: 'user', rpcId } } });
+  const turns = {
+    mine: [event('turn/start'), event('user/message', 'panel')],
+    terminal: [event('turn/start'), event('user/message', 'panel'), event('turn/end'),
+      event('turn/start'), event('user/message', 'native'), event('user/message', 'panel')],
+    missing: [event('turn/start')],
+  };
+  const stopped: string[] = [];
+  for (const id of Object.keys(turns)) origins.register(id, 'panel');
+  const services = {
+    agents: { get(id: keyof typeof turns) {
+      return { status: 'running', session: { id, seq: turns[id].length, snapshotEvents: () => turns[id] } };
+    } },
+    sessionController: { cancel({sessionId}: {sessionId: string}) { stopped.push(sessionId); } },
+  };
+  origins.stopOwned(services as unknown as Parameters<typeof origins.stopOwned>[0]);
+  assert.deepEqual(stopped, ['mine']);
+  assert.equal(origins.source('terminal', turns.terminal), 'native');
+});

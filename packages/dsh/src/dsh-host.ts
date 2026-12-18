@@ -22,6 +22,7 @@ type PromptPart = { type: 'text'; text: string } | { type: 'image'; mediaType: s
 type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
 type Config = {
   port: number;
+  registerDisable?: (disable: () => void) => void;
   tokenFile: string;
   /** Isolated profiles can expose a single provider on hosts without a controller catalog. */
   localCatalog?: Host['sessionController']['modelCatalog'];
@@ -76,7 +77,43 @@ function services(host: Host): Services {
     workspaceController: ctx.get('workspaceController'),
   } as Services;
 }
-type Controls = { localCatalog?: Config['localCatalog']; dialogs: DshInteractions; stop: AbortController };
+// A response or a steer does not transfer the running turn. Only its first
+// native user input can establish ownership. Missing evidence never stops it.
+export class TurnOrigins {
+  private readonly prompts = new Map<string, Set<string>>();
+
+  register(session: string, rpc: string) {
+    const ids = this.prompts.get(session) ?? new Set<string>();
+    ids.add(rpc);
+    this.prompts.set(session, ids);
+  }
+
+  source(session: string, events: Event[]) {
+    const start = events.findLastIndex(e => e.type === 'turn/start' || e.type === 'turn/end');
+    if (events[start]?.type !== 'turn/start') return 'unknown';
+    for (let i = start + 1; i < events.length; i++) {
+      const e = events[i]!;
+      if (e.type !== 'user/message' || !isRecord(e.data) || !isRecord(e.data.source)) continue;
+      const { kind, rpcId } = e.data.source;
+      if (kind !== 'user' && kind !== 'retry') continue;
+      return typeof rpcId === 'string' && this.prompts.get(session)?.has(rpcId) ? 'panel' : 'native';
+    }
+    return 'unknown';
+  }
+
+  stopOwned(host: Services) {
+    for (const sessionId of this.prompts.keys()) {
+      const agent = host.agents?.get(sessionId);
+      if (agent?.status !== 'running' || agent.session.id !== sessionId) continue;
+      const events = agent.session.snapshotEvents(0);
+      if (events.length === agent.session.seq && this.source(sessionId, events) === 'panel') {
+        host.sessionController.cancel?.({ sessionId });
+      }
+    }
+  }
+}
+
+type Controls = { origins: TurnOrigins; localCatalog?: Config['localCatalog']; dialogs: DshInteractions; stop: AbortController };
 
 /** Install into the executor's DSH profile. The local socket accepts only the Gateway's token. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
@@ -89,7 +126,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const windows = new Map<string, DshWindow>();
   const sockets = new Set<Socket>();
   const dialogs = new DshInteractions(id => services(host).agents?.get(id));
-  const controls = { dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
+  const controls = { origins: new TurnOrigins(), dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
   const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>, prepend?: boolean): () => void };
   const approval = events.on?.('approval/request', dialogs.listen('approval'), true);
   const question = events.on?.('user-questions/request', dialogs.listen('question'), true);
@@ -101,12 +138,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     void respond(socket, host, token, journal, windows, controls);
   });
   server.maxConnections = 32;
-  ctx.fiber.effect(() => () => {
+  const disable = () => {
+    if (controls.stop.signal.aborted) return;
+    controls.origins.stopOwned(services(host));
     approval?.(); question?.(); dialogs.close(); controls.stop.abort();
     for (const window of windows.values()) window.close();
     for (const socket of sockets) socket.destroy();
     server.close();
-  }, 'rovewire:dsh-host');
+  };
+  config.registerDisable?.(disable);
+  ctx.fiber.effect(() => disable, 'rovewire:dsh-host');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, '127.0.0.1', () => {
@@ -189,6 +230,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           const workspace = registered.findLast(w => w.sessionIds.includes(sessionId)) ??
             registered.findLast(w => w.path === observation.header.cwd);
           if ((workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
+          if (controls.stop.signal.aborted) throw new Rejection('grant_denied');
+          if (x.op === 'attempt.retry') controls.origins.register(sessionId, scopedId(peer, x.request_id.replaceAll('-', '')));
           if (x.op === 'interaction.respond') return controls.dialogs.respond(peer, x);
           if (['agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel',
             'attempt.cancel','attempt.retry','session.archive','session.clone','plan.update'].includes(x.op)) {
@@ -288,8 +331,11 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const promptId = scopedId(peer, request);
             const fingerprint = x.body.intent_digest === undefined ? { mode, content, zone } :
               { binding: x.target.binding_id, intent_digest: x.body.intent_digest, mode, client_message_id: x.body.client_message_id };
-            const accepted = await journal.submit(peer, request, sessionId, fingerprint, () =>
-              host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal));
+            const accepted = await journal.submit(peer, request, sessionId, fingerprint, () => {
+              controls.stop.signal.throwIfAborted();
+              controls.origins.register(sessionId, promptId);
+              return host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal);
+            });
             if (!accepted.accepted) throw new Rejection('unsupported_capability');
             return { state: 'queued', mode, receipt_id: x.request_id, client_message_id: x.body.client_message_id };
           }
@@ -312,7 +358,9 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               result.pending = controls.dialogs.read(peer, x);
             }
             if (Array.isArray(keys) && keys.includes('session.controls')) {
-              result.controls = await controlState(services(host), x, observation.events, signal);
+              const currentControls = await controlState(services(host), x, observation.events, signal);
+              result.controls = currentControls.active_attempt_id
+                ? { ...currentControls, source: controls.origins.source(sessionId, observation.events) } : currentControls;
             }
             const projections = result.projections as object[];
             if (!requested('session.state')) projections.length = 0;
