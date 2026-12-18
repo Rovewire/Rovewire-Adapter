@@ -1,5 +1,9 @@
 # J0 development qualification
 
+> Historical record only. These launch, transport and distribution instructions were retired on 2026-12-18. Follow the [current local R2 guide](../README.md) and [paired checks](../../../docs/acceptance.md).
+
+<details><summary>Archived procedure</summary>
+
 Candidate: `e8b663999fef181a2acbbf51aa77c5ed14e7c089`
 
 This record preserves the Windows and Android development evidence collected for
@@ -139,3 +143,5 @@ forwarding. Reconnection must recover by lookup without repeating execution.
   deterministic reconciliation when no terminal outcome was delivered.
 
 No source or test behavior was changed by this qualification record.
+
+</details>

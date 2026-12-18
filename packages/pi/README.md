@@ -8,17 +8,7 @@ discovers existing Pi sessions, opens them by native session ID, projects Pi
 transcript entries into Rovewire events, and submits serial turns through Pi's
 RPC mode.
 
-**Status: connector `0.0.1`, not published.** The adapter runs as a library, a
-loopback TCP service, and a `pi-rovewire serve` process for the Rovewire Gateway
-supervisor. It implements the local subset of the reviewed `host_session_v1`
-contract and the `adapter_lifecycle_v1` Gateway lifecycle messages. The
-Gateway/Core side is implemented in the Rovewire runtime
-([#253](https://github.com/Rovewire/Rovewire/pull/253) through
-[#257](https://github.com/Rovewire/Rovewire/pull/257)). A WSL-hosted real chain
-passed at the recorded run revisions; a current-main rerun and Windows-native
-real-stack acceptance remain open, and the package is unpublished. The loopback
-protocol in `src/protocol.ts` is still adapter-local, not a
-remote Hello contract.
+The local library and `pi-rovewire serve` use an authenticated loopback command envelope with revision 2. The Gateway verifies the R2 connector handshake. The independent `adapter_lifecycle_v1` notifications continue to control link availability.
 
 ## What works locally
 
@@ -334,25 +324,7 @@ point-in-time snapshot. A turn accepts up to five distinct references and
 prompt. Imported conversation history displays the prompt with readable
 references and omits the expanded reference block.
 
-## Contract status
-
-The optional `host_session_v1` contract is approved and implemented. The
-coordinator decisions are recorded in the Rovewire design note and the Gateway
-implementation.
-
-- The capability remains optional in Hello; `required` stays
-  `["native_api","session_pull"]`.
-- The gated operations are `host_describe`, `host_catalog`, `host_bind`,
-  `host_create_session`, `host_live` and `host_cancel`. Busy uses
-  `session_busy`; cancellation requires host abort evidence.
-- The local operations in this package map onto that contract. The loopback
-  envelope is not itself the remote wire.
-- `host_live` is in v1. Durable history remains final-only; transient deltas
-  are attempt-scoped hints and are never replayed.
-- Authorized session readers receive Pi thinking deltas in `host_live`
-  alongside text and tool updates.
-- Old peers that do not select the capability remain compatible; the connector
-  reports the host as unavailable rather than synthesizing an empty catalog.
+The Gateway requires `host_session_v1_r2` and sends session exchanges at revision 2. The private Pi executor receives verified attachments on its normal submit command. It verifies file paths, lengths and SHA-256 before native use.
 
 ## Repository layout
 
@@ -382,9 +354,9 @@ full text.
 
 Copyright the Rovewire project contributors.
 
-## Experimental session revision 2
+## Session revision 2
 
-Use the matching Node Core Gateway with the Pi bridge explicitly enabled. Keep the legacy transport available. The authenticated local `host_exchange` path imports the active branch, serves bounded live previews and handles session management. The Gateway owns public IDs, grants, durable receipts and resume watermarks. Model changes are restricted to the operator selection and require observed state. Commands and reordered media are refused on a plain prompt route. Custom extension payloads, tool arguments and native private state are withheld. The output remains a partial projection.
+Use a matching Gateway. The authenticated connector imports the active branch, serves bounded live previews and handles session management. The Gateway owns public IDs, grants, durable receipts and resume watermarks.
 
 Use a discovered command ID and text arguments for explicit command invocation. Streaming text guidance and follow-up requests require the current attempt ID. A queued acknowledgment does not establish delivery. Manual compaction reads back the native boundary and returns scoped identifiers. Unsupported ranges and busy sessions are refused. A provider timeout can leave the result unknown.
 

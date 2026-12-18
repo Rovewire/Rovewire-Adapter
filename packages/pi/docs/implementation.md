@@ -35,7 +35,7 @@ host-session path is implemented in Rovewire #253–#257.
 
 ## Request flow
 
-The attachment-aware `submit_attached` loopback operation carries a verified
+The local `submit` command can carry a verified
 manifest from the Gateway. The connector resolves the files inside the shared
 `stateDir/turn-attachments` directory and checks their sizes and SHA-256
 digests before submitting. Pi 1.8.0 receives image blocks in
@@ -105,11 +105,7 @@ directory. It does not write into Pi's global configuration.
 
 ### Integration and contract
 
-- The local loopback protocol implements the frozen `host_session_v1` subset:
-  `describe`, `catalog`, `open` (`read`/`continue`), `create`, `read`,
-  `submit`, `live`, `cancel`, `detail`, `lookup`, and the read-only `status`
-  diagnostic. It remains a local contract: the Gateway owns the remote transport
-  and Hello/capability negotiation, then attaches to this loopback service.
+- The Gateway authenticates the revision 2 connector using `command.op=hello`. The private command set supports native execution, status and `host_exchange`. The Gateway owns the network capability selection.
 - The local service accepts `adapter_lifecycle_v1` frames
   (`gateway_stopped`/`gateway_recovered`) before the request dispatch. The
   implementation is in `src/lifecycle.ts`; constants and types are exported

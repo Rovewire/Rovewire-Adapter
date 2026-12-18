@@ -1,5 +1,9 @@
 # P2 DSH Session takeover
 
+> Historical record only. These launch, transport and distribution instructions were retired on 2026-12-18. Follow the [current local R2 guide](../README.md) and [paired checks](../../../docs/acceptance.md).
+
+<details><summary>Archived procedure</summary>
+
 Enable `remoteDshSessions` on the requester with an authenticated Gateway
 transport. The client requires `host_session_v1` and the
 `host_native_session_v1` extension on Gateway revision 1. Deploy the Gateway
@@ -106,3 +110,5 @@ internal user-role sources. Keep sanitized regression evidence with the
 acceptance run. After merge, repeat the device gate using the clean main
 branches of the plugin and Gateway with the pinned host artifacts. That
 combined run is required before P3 starts.
+
+</details>

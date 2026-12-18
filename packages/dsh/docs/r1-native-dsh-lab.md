@@ -1,5 +1,9 @@
 # Native DSH three-column lab
 
+> Historical record only. These launch, transport and distribution instructions were retired on 2026-12-18. Follow the [current local R2 guide](../README.md) and [paired checks](../../../docs/acceptance.md).
+
+<details><summary>Archived procedure</summary>
+
 The lab targets `@deepseek-ai/dsh@0.2.2-rc.3`. It runs an isolated Web
 composition with the production Rovewire Gateway and Replica clients. It uses
 an in-process simulated Gateway by default and accepts an optional Rust
@@ -209,3 +213,5 @@ Session, a stable tool disclosure callback, and a right-sidebar dock that can
 open without a mounted foreground Session. The Windows Electron application
 and real cross-device Gateway remain outside this verification. See
 [host interface requests](host-interface-requests.md).
+
+</details>
