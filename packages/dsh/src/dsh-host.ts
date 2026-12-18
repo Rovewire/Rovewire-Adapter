@@ -90,9 +90,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const sockets = new Set<Socket>();
   const dialogs = new DshInteractions(id => services(host).agents?.get(id));
   const controls = { dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
-  const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>): () => void };
-  const approval = events.on?.('approval/request', dialogs.listen('approval'));
-  const question = events.on?.('user-questions/request', dialogs.listen('question'));
+  const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>, prepend?: boolean): () => void };
+  const approval = events.on?.('approval/request', dialogs.listen('approval'), true);
+  const question = events.on?.('user-questions/request', dialogs.listen('question'), true);
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
