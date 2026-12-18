@@ -293,7 +293,10 @@ export class PiHostService {
             busy = false;
           }
         }
-        sessions.push(toSummary(info, workspace.id, busy));
+        const binding = await this.loadBinding(sessionId);
+        const owned = !!binding?.create_fingerprint && binding.write_peer === peer &&
+          binding.attestation === 'adapter_created' && samePath(binding.workspace_path, workspace.path);
+        sessions.push({ ...toSummary(info, workspace.id, busy), owned });
       }
     }
     return { workspaces, sessions };
