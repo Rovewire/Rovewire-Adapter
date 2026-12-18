@@ -1,0 +1,7 @@
+{
+  "name": "dsh-rovewire-local-status",
+  "type": "module",
+  "private": true,
+  "exports": { ".": "./host.mjs", "./package.json": "./package.json" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

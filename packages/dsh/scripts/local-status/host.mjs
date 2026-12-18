@@ -1,0 +1,14 @@
+import { writeFile } from 'node:fs/promises';
+import * as adapter from '../../dist/dsh-host.js';
+
+export const inject = [...adapter.inject, 'webServer'];
+
+export async function apply(ctx) {
+  const root = process.env.ROVEWIRE_LOCAL_ROOT;
+  if (!root || ctx.webServer.host !== '127.0.0.1') {
+    throw new Error('Local profile required');
+  }
+  const workspace = await ctx.workspaceRegistry.create(root + '/workspace', 'Rovewire');
+  await writeFile(root + '/workspace-id', workspace.id);
+  await adapter.apply(ctx, { port: 17862, tokenFile: root + '/dsh-auth' });
+}
