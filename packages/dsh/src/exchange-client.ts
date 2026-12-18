@@ -6,11 +6,6 @@ import { isRecord, type JsonValue } from './json.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
 
 type Fields = Record<string, JsonValue>;
-interface LegacyPanel {
-  state(): Promise<Record<string, unknown>>;
-  action(body: Record<string, unknown>): Promise<object>;
-  failure(error: unknown): object;
-}
 type Session = { host: string; workspace: string; handle: string; title: string; mode: 'continue' | 'read' };
 type Open = { epoch: string; features: Set<string>; preview?: SessionPreview; live: boolean; scope: string; target: Fields; session: Session; mode: string;
   uploads: Map<string, string>; resources: Map<string, string> };
@@ -84,10 +79,8 @@ export class ExchangePanel {
   readonly #targets = new Map<string, Session>();
   readonly #workspaces = new Map<string, { host: string; workspace: string }>();
   readonly #open = new Map<string, Open>();
-  readonly #legacyOpened = new Set<string>();
-  #route?: { scope: string; r2: boolean; token: string; changed: boolean };
-  constructor(gateway: GatewayTransport, private readonly settings: RemoteUiSettingsController,
-    private readonly legacy?: LegacyPanel) {
+  #route?: { scope: string; token: string; changed: boolean };
+  constructor(gateway: GatewayTransport, private readonly settings: RemoteUiSettingsController) {
     this.#client = new ExchangeClient(gateway);
   }
   // Negotiate before discovery. A route cannot silently change under an
@@ -97,16 +90,15 @@ export class ExchangePanel {
     const scope = dshSubmissionScope(session);
     if (!scope) throw new GatewayError('authentication', 'Missing authenticated endpoint pair');
     const r2 = session.capabilities.includes('host_session_v1_r2');
-    if (!session.capabilities.includes('host_session_v1') || (!r2 && !this.legacy)) {
+    if (!r2) {
       throw new GatewayError('unsupported_capability', 'Session protocol is unavailable');
     }
-    if (this.#route?.scope === scope && this.#route.r2 === r2) return this.#route;
+    if (this.#route?.scope === scope) return this.#route;
     if (this.#route && !discover) throw this.routeChanged();
     this.#targets.clear();
     this.#workspaces.clear();
     this.#open.clear();
-    this.#legacyOpened.clear();
-    this.#route = { scope, r2, token: randomUUID(), changed: !!this.#route };
+    this.#route = { scope, token: randomUUID(), changed: !!this.#route };
     return this.#route;
   }
 
@@ -115,18 +107,12 @@ export class ExchangePanel {
   }
 
   failure(error: unknown): object {
-    if (this.#route?.r2 === false && this.legacy) return this.legacy.failure(error);
     return { status: 'error', code: isRecord(error) ? error.code : 'execution_failed',
       message: error instanceof Error ? error.message : 'Host exchange failed' };
   }
   async state(): Promise<Record<string, unknown>> {
     const route = await this.route(true);
-    const { scope, r2, token: sessionRoute } = route;
-    if (!r2) {
-      const state = await this.legacy!.state();
-      if (this.#route !== route) throw this.routeChanged();
-      return { ...state, sessionRoute };
-    }
+    const { scope, token: sessionRoute } = route;
     const description = await this.#client.call('host.describe', {}, {}, undefined, scope);
     const workspaces = new Map<string, { host: string; workspace: string }>();
     const targets = new Map<string, Session>();
@@ -172,30 +158,18 @@ export class ExchangePanel {
     for (const [k, v] of targets) this.#targets.set(k, v);
     for (const [k, v] of workspaces) this.#workspaces.set(k, v);
     return { sessionRoute, device: { id: scope, label: 'Rovewire', workspaces: groups }, presets: [], settings,
-      hostSessions: true, hostStatus: { kind: 'ready' }, sessions };
+      r2Sessions: true, hostStatus: { kind: 'ready' }, sessions };
   }
 
   async action(body: Record<string, unknown>): Promise<object> {
     const route = await this.route();
-    const { scope, r2 } = route;
+    const { scope } = route;
     // Older callers did not echo a route token. Accept them only until the
     // first route change, never against a newly negotiated reader.
     if (this.#route !== route || ((route.changed || body.sessionRoute !== undefined) && body.sessionRoute !== route.token)) {
       throw this.routeChanged();
     }
     let key = stringOrEmpty(body.sessionId);
-    if (!r2) {
-      // Legacy readers may cache conversations across catalog refreshes.
-      // Only a fresh successful open/create can admit a new binding.
-      const opening = body.type === 'open' || body.type === 'create';
-      if (route.changed && !opening && !this.#legacyOpened.has(key)) throw this.routeChanged();
-      const result = await this.legacy!.action(body);
-      if (this.#route !== route) throw this.routeChanged();
-      if (route.changed && opening && isRecord(result) && result.status === 'ok' && isRecord(result.summary)) {
-        this.#legacyOpened.add(string(result.summary.sessionId));
-      }
-      return result;
-    }
     if (body.type === 'open' || body.type === 'create') {
       let session: Session;
       let opened: Fields;
@@ -267,26 +241,36 @@ export class ExchangePanel {
     if (body.type === 'attachmentChunk') {
       const a = fields(body.attachment);
       const hash = string(a.sha256);
-      const data = string(body.data);
+      const data = typeof body.data === 'string' ? body.data : '';
       const offset = body.offset;
       if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || data.length > 44000) {
         throw new GatewayError('invalid_request', 'Invalid attachment chunk');
       }
       const kind = string(a.media_type).startsWith('image/') ? 'image' : 'file';
-      const tag = JSON.stringify([hash, a.name, a.media_type, a.bytes]);
-      if (!entry.uploads.has(tag) && !offset) {
-        const result = await call('resource.begin', { kind, media_type: string(a.media_type), bytes: String(a.bytes), name: string(a.name), sha256: hash });
+      const tag = JSON.stringify([a.transfer_id, hash, a.name, a.media_type, a.bytes]);
+      const transfer = (op: string, data: Fields) => this.#client.gateway.transfer(op, data, scope);
+      if (entry.resources.has(tag)) return { status: 'ok', nextOffset: offset + Buffer.from(data, 'base64').length };
+      let delivered = false;
+      if (!entry.uploads.has(tag)) {
+        const result = await transfer('begin', { transfer_id: string(a.transfer_id), kind, media_type: string(a.media_type), bytes: String(a.bytes), name: string(a.name), sha256: hash });
+        delivered = result.offset === String(a.bytes);
         entry.uploads.set(tag, string(result.upload_id));
       }
       const upload_id = string(entry.uploads.get(tag));
-      const chunk_sha256 = createHash('sha256').update(Buffer.from(data, 'base64')).digest('hex');
-      const write = await call('resource.write', { upload_id, data, offset: String(offset), chunk_sha256 });
-      const nextOffset = Number(write.next_offset);
-      if (nextOffset === a.bytes) {
-        const finished = await call('resource.finish', { upload_id });
-        entry.resources.set(tag, string(finished.resource_id));
+      const publish = async () => {
         entry.uploads.delete(tag);
+        const finished = await transfer('finish', { upload_id });
+        const resource_id = string(finished.resource_id);
+        await transfer('grant', { ...entry.target, resource_id });
+        entry.resources.set(tag, resource_id);
+      };
+      if (delivered) {
+        await publish();
+        return { status: 'ok', nextOffset: offset + Buffer.from(data, 'base64').length };
       }
+      const chunk_sha256 = createHash('sha256').update(Buffer.from(data, 'base64')).digest('hex');
+      const nextOffset = data ? Number((await transfer('write', { upload_id, data, offset: String(offset), chunk_sha256 })).next_offset) : 0;
+      if (nextOffset === a.bytes) await publish();
       return { status: 'ok', nextOffset };
     }
     const id = string(body.requestId);
@@ -322,7 +306,7 @@ export class ExchangePanel {
       if (entry.mode === 'read') throw new GatewayError('grant_denied', 'Read-only session');
       const content: Fields[] = [{ id: 'text', type: 'text', text: string(body.prompt) }];
       for (const a of records(body.attachments ?? [])) {
-        const tag = JSON.stringify([a.sha256, a.name, a.media_type, a.bytes]);
+        const tag = JSON.stringify([a.transfer_id, a.sha256, a.name, a.media_type, a.bytes]);
         content.push({ id: String(content.length), type: string(a.media_type).startsWith('image/') ? 'image' : 'file',
           resource_id: string(entry.resources.get(tag)) });
       }

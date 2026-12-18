@@ -11,12 +11,9 @@
  * spawn a Gateway. Full panel state is only attached once this process already
  * holds a live link.
  */
-import type { RemoteUiBridge } from './remote-ui.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
-import type { DshRequesterUi } from './dsh-requester.js';
-import type { HostSessionRequesterUi } from './host-session-ui.js';
 import type { ExchangePanel } from './exchange-client.js';
-type Panel = HostSessionRequesterUi | ExchangePanel;
+type Panel = ExchangePanel;
 import { piStateForHostStatus, type GatewayStatusProvider, type GatewayStatusSnapshot } from './gateway-status.js';
 
 /** Minimal structural view of DSH's web server service. */
@@ -100,33 +97,22 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
 }
 
 interface GatewayPanel {
-  readonly bridge: RemoteUiBridge;
   readonly settings: RemoteUiSettingsController;
-  readonly dsh: DshRequesterUi | undefined;
-  readonly hostUi: Panel | undefined;
+  readonly hostUi: Panel;
   readonly status: GatewayStatusProvider | undefined;
 }
 
-/** DSH loads the browser entry even for a profile with only the stdio transport. */
-export function registerStdioUiRoutes(server: RemoteUiWebServer): () => void {
+export function registerSetupRoutes(server: RemoteUiWebServer): () => void {
   return registerPanelRoutes(server, undefined);
 }
 
-/**
- * Register the panel's health/state/check-status/action routes.
- *
- * `status` is the independent read-only checker. It is optional so tests and
- * non-gateway deployments keep the previous bridge-only behavior.
- */
 export function registerRemoteUiRoutes(
   server: RemoteUiWebServer,
-  bridge: RemoteUiBridge,
+  hostUi: Panel,
   settings: RemoteUiSettingsController,
-  dsh?: DshRequesterUi,
-  hostUi?: Panel,
   status?: GatewayStatusProvider,
 ): () => void {
-  return registerPanelRoutes(server, { bridge, settings, dsh, hostUi, status });
+  return registerPanelRoutes(server, { settings, hostUi, status });
 }
 
 function registerPanelRoutes(server: RemoteUiWebServer, panel: GatewayPanel | undefined): () => void {
@@ -153,7 +139,7 @@ function registerPanelRoutes(server: RemoteUiWebServer, panel: GatewayPanel | un
         }
         return;
       }
-      const { bridge, settings, dsh, hostUi, status } = panel;
+      const { settings, hostUi, status } = panel;
       if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/check-status') {
         try {
           const checked = status === undefined ? undefined : await status.check();
@@ -165,7 +151,7 @@ function registerPanelRoutes(server: RemoteUiWebServer, panel: GatewayPanel | un
         return;
       }
       if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/state') {
-        await stateRoute(request, response, bridge, settings, dsh, hostUi, status);
+        await stateRoute(request, response, settings, hostUi, status);
         return;
       }
       if (request.method !== 'POST' || pathname !== REMOTE_UI_ROUTE + '/action') {
@@ -219,12 +205,11 @@ function registerPanelRoutes(server: RemoteUiWebServer, panel: GatewayPanel | un
         return;
       }
       try {
-        const provider = hostUi ?? dsh;
-        const result = await (provider ? provider.action(body) : handle(bridge, settings, body));
+        const result = await handle(settings, body, hostUi);
         json(response, 200, result);
       } catch (error) {
-        const failure = (hostUi ?? dsh)?.failure(error) ?? { status: 'error', code: 'error', message: error instanceof Error ? error.message : String(error) };
-        json(response, 500, failure);
+        const settled = error instanceof Error && 'effect' in error && error.effect === 'none';
+        json(response, settled ? 200 : 500, { ...hostUi.failure(error), settled });
       }
     },
   });
@@ -240,14 +225,11 @@ function registerPanelRoutes(server: RemoteUiWebServer, panel: GatewayPanel | un
 async function stateRoute(
   request: RemoteUiRequest,
   response: RemoteUiResponse,
-  bridge: RemoteUiBridge,
   settings: RemoteUiSettingsController,
-  dsh: DshRequesterUi | undefined,
-  hostUi: Panel | undefined,
+  hostUi: Panel,
   status: GatewayStatusProvider | undefined,
 ): Promise<void> {
   const started = Date.now();
-  const legacy = hostUi && !('revision' in hostUi) ? hostUi : undefined;
   let checked: GatewayStatusSnapshot | undefined;
   if (status !== undefined) {
     try {
@@ -263,7 +245,7 @@ async function stateRoute(
         status: 'ok', gateway: 'stopped', pi: 'unavailable', command: null, canStart: false, linked: false,
         device: null, presets: [], sessions: [],
         ...(emptySettings === undefined ? {} : { settings: emptySettings }),
-        hostSessions: false, dshSessions: false, statusDetail: 'check_failed',
+        r2Sessions: false, statusDetail: 'check_failed',
       });
       return;
     }
@@ -277,7 +259,7 @@ async function stateRoute(
         status: 'ok', ...base,
         device: null, presets: [], sessions: [],
         ...(emptySettings === undefined ? {} : { settings: emptySettings }),
-        hostSessions: false, dshSessions: false,
+        r2Sessions: false,
       });
       return;
     }
@@ -291,50 +273,24 @@ async function stateRoute(
       json(response, 200, {
         status: 'ok', ...base,
         device: null, presets: [], sessions: [],
-        hostSessions: false, dshSessions: false,
+        r2Sessions: false,
       });
       return;
     }
     if (!checked.linked) {
-      const local = await bounded<Record<string, unknown>>(
-        bridge.state() as unknown as Promise<Record<string, unknown>>, STATE_BUDGET_MS - (Date.now() - started));
+      const local = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {
-        status: 'ok', ...base,
-        ...(local === undefined
-          ? { device: null, presets: [], sessions: [] }
-          : { device: local.device ?? null, presets: local.presets ?? [], sessions: local.sessions ?? [],
-              ...(local.settings === undefined ? {} : { settings: local.settings }) }),
-        hostSessions: false, dshSessions: false,
-      });
-      return;
-    }
-    // The Gateway is up, but its own control reply says the Pi adapter is not
-    // connected. Do not spend the read budget on a host projection that is
-    // guaranteed to fail; report the exact missing layer instead of an empty
-    // device list.
-    const requiresPi = legacy !== undefined || (hostUi === undefined && dsh === undefined);
-    const canDiscover = legacy !== undefined && checked.piUnconfirmed === true;
-    if (requiresPi && (checked.pi === 'disabled' || (checked.pi === 'unavailable' && !canDiscover))) {
-      const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
-      json(response, 200, {
-        status: 'ok', ...base,
-        device: null, presets: [], sessions: [],
-        ...(emptySettings === undefined ? {} : { settings: emptySettings }),
-        hostSessions: false, dshSessions: false,
-        piOffline: checked.pi,
+        status: 'ok', ...base, device: null, presets: [], sessions: [], settings: local,
+        r2Sessions: false,
       });
       return;
     }
   }
-  const provider = hostUi ?? dsh;
+  const provider = hostUi;
   const budget = Math.max(1, STATE_BUDGET_MS - (Date.now() - started));
   const projection = await bounded(
     Promise.resolve().then(async () => {
-      if (legacy && checked?.linked) {
-        const state = await legacy.state({ linkedOnly: true });
-        return checked.piUnconfirmed ? { ...state, pi: piStateForHostStatus(state.hostStatus) } : state;
-      }
-      return provider ? await provider.state() : await bridge.state();
+      return await provider.state();
     }).then(
       (state) => ({ state }),
       (error: unknown) => ({ failure: provider?.failure(error) ?? {
@@ -356,38 +312,9 @@ async function stateRoute(
   json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked)), ...projection.state });
 }
 
-async function handle(bridge: RemoteUiBridge, settings: RemoteUiSettingsController, body: Record<string, unknown>): Promise<unknown> {
+async function handle(settings: RemoteUiSettingsController, body: Record<string, unknown>, panel: Panel): Promise<unknown> {
   switch (body.type) {
-    case 'state':
-      return { status: 'ok', ...(await bridge.state(typeof body.activeSessionId === 'string' ? body.activeSessionId : undefined)) };
-    case 'list':
-      return { status: 'ok', sessions: await bridge.listSessions() };
-    case 'create':
-      return await bridge.createSession(body.selection, { confirmed: body.confirmed === true });
-    case 'open':
-      return typeof body.sessionId === 'string'
-        ? await bridge.openSession(body.sessionId)
-        : { status: 'error', code: 'invalid_input', message: 'sessionId is required' };
-    case 'sync':
-      return typeof body.sessionId === 'string'
-        ? await bridge.syncSession(body.sessionId)
-        : { status: 'error', code: 'invalid_input', message: 'sessionId is required' };
-    case 'submit':
-      return typeof body.sessionId === 'string' && typeof body.prompt === 'string'
-        ? await bridge.submit(body.sessionId, body.prompt)
-        : { status: 'error', code: 'invalid_input', message: 'sessionId and prompt are required' };
-    case 'detail':
-      return typeof body.sessionId === 'string' && typeof body.cursor === 'number'
-        ? await bridge.detail(body.sessionId, body.cursor)
-        : { status: 'error', code: 'invalid_input', message: 'sessionId and cursor are required' };
-    case 'permission':
-      return typeof body.sessionId === 'string'
-        ? { status: 'ok', permission: await bridge.permission(body.sessionId) }
-        : { status: 'error', code: 'invalid_input', message: 'sessionId is required' };
-    case 'set-permission':
-      return typeof body.sessionId === 'string' && typeof body.presetId === 'string'
-        ? await bridge.setPermission(body.sessionId, body.presetId, { confirmed: body.confirmed === true })
-        : { status: 'error', code: 'invalid_input', message: 'sessionId and presetId are required' };
+    case 'state': return { status: 'ok', ...await panel.state() };
     case 'settings':
       return { status: 'ok', settings: await settings.read() };
     case 'update-settings':
@@ -399,7 +326,7 @@ async function handle(bridge: RemoteUiBridge, settings: RemoteUiSettingsControll
         ? { status: 'ok', settings: await settings.removeDirectory(body.id) }
         : { status: 'error', code: 'invalid_input', message: 'id is required' };
     default:
-      return { status: 'error', code: 'invalid_input', message: 'Unknown action type' };
+      return await panel.action(body);
   }
 }
 

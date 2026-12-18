@@ -26,7 +26,6 @@ import {
   isSha256,
   mapWireError,
   parseEventBatch,
-  parseHostBind, parseHostCancel, parseHostDescribe, parseHostLive,
   parseLogEntry,
   parseLookup,
   parseSnapshotPage,
@@ -35,20 +34,6 @@ import {
 
 const SESSION = '00000000-0000-4000-8000-000000000010';
 const TASK = '00000000-0000-4000-8000-000000000011';
-
-test('a complete empty Pi import remains readable with either adapter encoding', () => {
-  const bind = { session_id: SESSION, binding_id: 'pi-binding', mode: 'continue',
-    cursor: 0, adaptation_complete: true, gaps: [] };
-  for (const cut of ['', undefined]) {
-    const progress = parseHostBind({ ...bind, import: {
-      cut_native_entry_id: cut, imported_through: 'pos-0', has_more: false,
-    } }).import;
-    assert.deepEqual(progress, { importedThrough: 'pos-0', hasMore: false });
-  }
-  assert.throws(() => parseHostBind({ ...bind, import: {
-    has_more: true, next_import_after: 'page-2',
-  } }), /Incomplete host import page/);
-});
 
 function entry(cursor: number, sessionId = SESSION): Record<string, unknown> {
   return {
@@ -123,33 +108,12 @@ test('the multi-frame decoder keeps the remainder buffered', () => {
   assert.throws(() => partial.finish(), (error: unknown) => isGatewayError(error) && error.code === 'invalid_request');
 });
 
-test('the Hello requires native_api and reports missing capabilities', () => {
-  const hello = encodeHello(['native_api', 'session_pull']);
-  assert.deepEqual(JSON.parse(hello), { revision: '1', required: ['native_api', 'session_pull'], optional: [] });
-  assert.throws(
-    () => encodeHello(['session_pull']),
-    (error: unknown) => isGatewayError(error) && error.code === 'unsupported_capability',
-  );
-  const ack = decodeHelloAck(JSON.stringify({ status: 'ok', body: ['native_api', 'session_pull'] }), [
-    'native_api',
-    'session_pull',
-  ]);
-  assert.deepEqual(ack.capabilities, ['native_api', 'session_pull']);
-  assert.throws(
-    () => decodeHelloAck(JSON.stringify({ status: 'ok', body: ['native_api'] }), ['native_api', 'session_pull']),
-    (error: unknown) => isGatewayError(error) && error.code === 'unsupported_capability',
-  );
-  assert.throws(
-    () => decodeHelloAck(JSON.stringify({ status: 'ok', body: ['native_api', 'session_pull', 'extra'] }), [
-      'native_api',
-      'session_pull',
-    ]),
-    (error: unknown) => isGatewayError(error) && error.code === 'protocol_error',
-  );
-  assert.throws(
-    () => decodeHelloAck(JSON.stringify({ status: 'error', body: { code: 'revoked', message: 'gone' } }), ['native_api']),
-    (error: unknown) => isGatewayError(error) && error.code === 'revoked',
-  );
+test('Hello requires R2 and rejects old peers', () => {
+  const required = ['host_session_v1_r2'];
+  assert.deepEqual(JSON.parse(encodeHello()), { revision: '1', required, optional: [] });
+  assert.throws(() => encodeHello(['native_api', 'session_pull']), /requires/);
+  assert.throws(() => decodeHelloAck(JSON.stringify({status:'ok',body:['native_api']}), required), /Missing R2/);
+  assert.deepEqual(decodeHelloAck(JSON.stringify({status:'ok',body:required}), required).capabilities, required);
 });
 
 test('success and failure envelopes are decoded strictly', () => {
@@ -289,18 +253,4 @@ test('identity helpers reject values the contract never produces', () => {
   assert.equal(isDetailRef(''), false);
   assert.equal(isSha256('2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'), true);
   assert.equal(isSha256('2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824'), false);
-});
-
-test('mixed host versions retain import limits, gaps and cancellation correlation', () => {
-  const parsed = parseHostDescribe({ hosts: [{ host_ref: 'pi', operations: [],
-    constraints: { import: { max_partial_ms: 231 } } }] });
-  assert.equal(parsed.hosts[0]!.constraints.import.maxPartialMs, 231);
-  const reply = parseHostBind({ session_id: SESSION, binding_id: 'pi', mode: 'continue', cursor: 0,
-    adaptation_complete: false, gaps: ['unsupported', { kind: 'missing', native_entry_id: 'n' }] });
-  assert.deepEqual(reply.gaps, [{ kind: 'unsupported' }, { kind: 'missing', nativeEntryId: 'n' }]);
-  assert.equal(parseHostCancel({ cancelled: true, evidence: {
-    agent_settled_aborted: true, attempt_id: TASK } }).evidence.attemptId, TASK);
-  assert.throws(() => parseHostLive({ frames: [{ attempt_id: '', native_checkpoint: '1', kind: 'text' }] }));
-  assert.throws(() => decodeHelloAck(JSON.stringify({ status: 'ok', body: ['native_api', 'host_session_v1_r2'] }),
-    ['native_api'], ['host_session_v1_r2']));
 });

@@ -68,6 +68,8 @@ test('the authenticated DSH adapter replays a stored admission on the original I
     const cleanup: Array<() => void> = [];
     const ctx = {
       fiber: { effect(fn: () => () => void) { cleanup.push(fn()); } },
+      workspaceRegistry: { list: () => [{id:'ws',path:'workspace',sessionIds:['test-session']}] },
+      sessionQuery: { observeSession: async () => ({header:{},events:[],[Symbol.dispose]() {}}) },
       sessionController: { async prompt(input: unknown) { calls.push(input); return { accepted: true }; } },
       logger: () => ({ warn() {} }),
     } as unknown as Context;
@@ -77,8 +79,12 @@ test('the authenticated DSH adapter replays a stored admission on the original I
     return {
       close,
       async submit(requestId: string) {
-        const request = { op: 'submit', session_id: 'test-session', request_id: requestId, prompt: 'same text' };
-        const frame = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64), request }));
+        const command = { op: 'host_exchange', exchange: {
+          method: 'host_exchange', revision: 2, op: 'message.submit', request_id: requestId,
+          target: { session_id: 'test-session', binding_id: 'bound', workspace_id: 'ws' },
+          body: { client_message_id: 'echo', mode: 'queue', content: [{id:'t',type:'text',text:'same text'}] },
+        }};
+        const frame = Buffer.from(JSON.stringify({token, peer:'b'.repeat(64), revision:2, command}));
         const length = Buffer.alloc(4);
         length.writeUInt32BE(frame.length);
         const socket = connect({ port, host: '127.0.0.1' });
@@ -92,11 +98,11 @@ test('the authenticated DSH adapter replays a stored admission on the original I
     };
   }
   const first = await start();
-  await first.submit('c'.repeat(32)); // No reply delivered to the caller's UI.
+  await first.submit('cc112233-4455-4677-8899-aabbccddeeff'); // No reply delivered to the caller's UI.
   first.close();
   const restarted = await start();
-  assert.deepEqual(await restarted.submit('c'.repeat(32)), { status: 'ok', body: { accepted: true } });
+  assert.match(JSON.stringify(await restarted.submit('cc112233-4455-4677-8899-aabbccddeeff')), /queued/);
   assert.equal(calls.length, 1);
-  assert.deepEqual(await restarted.submit('d'.repeat(32)), { status: 'ok', body: { accepted: true } });
+  assert.match(JSON.stringify(await restarted.submit('dd112233-4455-4677-8899-aabbccddeeff')), /queued/);
   assert.equal(calls.length, 2);
 });

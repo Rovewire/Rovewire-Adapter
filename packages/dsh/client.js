@@ -92,25 +92,13 @@ window.__ModuleLoader__.load({
     }
 
     function createDshMutationSender(send, getStorage) {
-      return function (scope, sessionId, host, submissionSessionId, sessionRoute) {
+      return function (scope, sessionId, submissionSessionId, sessionRoute) {
         function roots(family, id) {
           var suffix = '.v1/' + JSON.stringify([scope, id]) + '/';
           return { plain: 'rovewire.' + family + '.pending' + suffix, attached: 'rovewire.' + family + '.attached' + suffix };
         }
-        // Legacy Pi keys are host::native. R2 formerly shared their namespace
-        // but used either a Core UUID (create) or a native digest (open).
-        var nativeDigest = /^[a-f0-9]{64}$/;
-        var coreId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-        var ambiguous = nativeDigest.test(sessionId) || coreId.test(sessionId);
-        var family = !host ? 'dsh' : submissionSessionId ? 'r2' : ambiguous ? 'legacy' : 'pi';
-        var primary = roots(family, submissionSessionId || sessionId);
+        var primary = roots('r2', submissionSessionId || sessionId);
         var locations = [primary];
-        // Reconcile old records only through a bound lookup. Never resubmit a
-        // pre-upgrade intent whose original binding cannot be verified.
-        if (host && submissionSessionId) {
-          if (coreId.test(submissionSessionId)) locations.push(roots('pi', submissionSessionId));
-          if (nativeDigest.test(sessionId)) locations.push(roots('pi', sessionId));
-        }
 
         function find(saved, id) {
           for (var root of locations) {
@@ -118,7 +106,7 @@ window.__ModuleLoader__.load({
             var value = saved.getItem(key);
             if (value !== null) return { key: key, prompt: value, primary: root === primary };
             key = root.attached + id;
-            value = host ? saved.getItem(key) : null;
+            value = saved.getItem(key);
             if (value !== null) {
               var intent = JSON.parse(value);
               return { key: key, prompt: intent.prompt, attachments: intent.attachments, primary: root === primary };
@@ -140,21 +128,10 @@ window.__ModuleLoader__.load({
             result = await send(recover ? 'recoverTurn' : 'submit', body);
             if (recover && resendMissing && result.receiptMissing === true) result = await send('submit', body);
           } catch (error) {
-            throw new Error((host ? 'Remote outcome is unknown. Check the saved submission. ' : 'Remote outcome is unknown. Retry the saved submission. ') + error.message);
+            throw new Error("Remote outcome is unknown. Check the saved submission. " + error.message);
           }
-          if (host) {
-            if (result.settled === true || result.admittedOnly === true) saved.removeItem(key);
-            if (result.status !== 'ok') throw new Error(result.message || 'Host turn status unavailable');
-            return result;
-          }
-          if (result.status === 'error' && result.admission === 'rejected') {
-            saved.removeItem(key);
-            throw new Error(result.message || 'DSH rejected the instruction');
-          }
-          if (result.status !== 'ok' || result.admission !== 'accepted') {
-            throw new Error('Remote outcome is unknown. Retry the saved submission.');
-          }
-          saved.removeItem(key);
+          if (result.settled === true || result.admittedOnly === true) saved.removeItem(key);
+          if (result.status !== 'ok') throw new Error(result.message || 'Host turn status unavailable');
           return result;
         }
 
@@ -166,7 +143,7 @@ window.__ModuleLoader__.load({
               var key = saved.key(i);
               if (!key) continue;
               for (var root of locations) {
-                var prefix = host && key.startsWith(root.attached) ? root.attached : root.plain;
+                var prefix = key.startsWith(root.attached) ? root.attached : root.plain;
                 if (!key.startsWith(prefix)) continue;
                 var id = key.slice(prefix.length);
                 var intent = find(saved, id);
@@ -181,7 +158,7 @@ window.__ModuleLoader__.load({
           },
           submit: async function (prompt, requestId, attachments) {
             var saved = storage();
-            if (host && this.pending().length > 0) throw new Error('Check the pending Pi turn before sending again.');
+            if (this.pending().length > 0) throw new Error('Check the pending turn before sending again.');
             var id = requestId || crypto.randomUUID();
             var key = (attachments ? primary.attached : primary.plain) + id;
             // Persist only the intent and verified attachment references.
@@ -198,7 +175,7 @@ window.__ModuleLoader__.load({
             var saved = storage();
             var intent = find(saved, id);
             if (!intent) throw new Error('This submission is no longer pending.');
-            return dispatch(saved, intent.key, id, intent.prompt, host, intent.primary, intent.attachments);
+            return dispatch(saved, intent.key, id, intent.prompt, true, intent.primary, intent.attachments);
           },
         };
       };
@@ -333,8 +310,8 @@ window.__ModuleLoader__.load({
       var state = {
         sessions: [], settings: null, device: null, presets: [], activeSessionId: undefined,
         view: undefined, permission: null, binding: null, panel: 'devices',
-        settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '', dshSessions: false,
-        hostSessions: false, hostStatus: null, hostDraft: [], hostRunningTools: [],
+        settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '',
+        r2Sessions: false, hostStatus: null, hostDraft: [], hostRunningTools: [],
         // Gateway and Pi layers are independent. `gateway: 'stopped'` selects
         // the dedicated stopped view and suppresses every stale list below.
         gateway: 'stopped', pi: 'unavailable', command: null, canStart: false, checking: false,
@@ -392,7 +369,7 @@ window.__ModuleLoader__.load({
           gateway: 'unconfigured', pi: 'unavailable', statusLoaded: true, attach: 'none',
           checking: false, loading: false, canStart: false, command: null, error: '', launchNotice: '',
           sessions: [], settings: null, settingsOpen: false, presets: [], device: null,
-          dshSessions: false, hostSessions: false, hostStatus: null,
+          r2Sessions: false, hostStatus: null,
         });
       }
 
@@ -435,8 +412,7 @@ window.__ModuleLoader__.load({
             settings: data.settings || state.settings,
             device: device,
             presets: gateway === 'stopped' ? [] : (data.presets || []).map(clone),
-            dshSessions: gateway !== 'stopped' && data.dshSessions === true,
-            hostSessions: gateway !== 'stopped' && data.hostSessions === true,
+            r2Sessions: gateway !== 'stopped' && data.r2Sessions === true,
             hostStatus: gateway === 'stopped' ? null : (data.hostStatus || null),
             // A ready Gateway with an attach-only entry has not opened this
             // process's link yet. The panel performs that explicit step (a
@@ -559,7 +535,7 @@ window.__ModuleLoader__.load({
       function loseAccess(error) {
         localSessionSelected();
         device = null;
-        update({ sessions: [], device: null, presets: [], dshSessions: false, hostSessions: false, hostStatus: null,
+        update({ sessions: [], device: null, presets: [], r2Sessions: false, hostStatus: null,
           loading: false, checking: false, error: error.message });
       }
 
@@ -609,15 +585,15 @@ window.__ModuleLoader__.load({
           if (result.status !== 'ok') throw new Error(result.message || (creating ? 'Cannot create the remote session' : 'Cannot open this session'));
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope,
-              result.summary.sessionId, result.view.kind === 'host', result.submissionSessionId, route) : null, update, route);
+            result.view && result.view.kind === "host" ? dshMutation(result.submissionScope,
+              result.summary.sessionId, result.submissionSessionId, route) : null, update, route);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId, view: result.view, creating: false,
             permission: result.permission || null, hostDraft: [], hostRunningTools: [],
             sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
           ctx.layout.selectPanel(REMOTE_PANEL);
-          if (creating || state.dshSessions || state.hostSessions) return result;
+          if (creating || state.r2Sessions) return result;
           var opened = activeBinding;
           return action('sync', { sessionId: fields.sessionId, sessionRoute: route }).then(function (synced) {
             if (activeBinding === opened && synced.status === 'ok') project(opened, synced, true);
@@ -744,8 +720,6 @@ window.__ModuleLoader__.load({
       var confirmed = 0;
       var busy = false;
       var syncRequest;
-      var dshWatch;
-      var dshCursor = -1;
       var hostWatch;
       var hostSyncing = false;
       var hostSnapshot = view;
@@ -789,8 +763,8 @@ window.__ModuleLoader__.load({
       async function stageFile(data, mediaType, name, signal) {
         if (signal && signal.aborted) throw signal.reason;
         if (data instanceof Uint8Array) data = new Blob([data]);
-        if (!(data instanceof Blob) || data.size < 1 || data.size > ATTACHMENT_FILE_LIMIT) {
-          return { ok: false, error: { code: 'rovewire/attachment-size', message: '附件须为 1 字节至 8 MiB', details: {} } };
+        if (!(data instanceof Blob) || data.size > ATTACHMENT_FILE_LIMIT) {
+          return { ok: false, error: { code: 'rovewire/attachment-size', message: '附件须为 0 字节至 8 MiB', details: {} } };
         }
         var total = data.size;
         for (var [id, item] of stagedFiles) {
@@ -819,7 +793,6 @@ window.__ModuleLoader__.load({
           if (!item || item.expires <= Date.now()) throw new Error('附件草稿已失效，请重新添加');
           return item;
         });
-        if (items.some(function (item) { return item.data.size === 0; })) throw new Error('附件内容为空');
         if (items.reduce(function (total, item) { return total + item.data.size; }, 0) > ATTACHMENT_TOTAL_LIMIT) {
           throw new Error('每轮附件总大小不得超过 16 MiB');
         }
@@ -828,10 +801,11 @@ window.__ModuleLoader__.load({
           signal.throwIfAborted();
           var bytes = new Uint8Array(await item.data.arrayBuffer());
           var digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-          var name = (item.name || 'attachment').split(/[\\\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, '').slice(0, 60) || 'attachment';
+          var name = item.name || 'attachment';
+          item.transferId ||= crypto.randomUUID();
           var ref = { sha256: Array.from(digest, function (byte) { return byte.toString(16).padStart(2, '0'); }).join(''),
-            bytes: bytes.length, media_type: item.mediaType, name: name };
-          for (var offset = 0; offset < bytes.length; offset += ATTACHMENT_CHUNK) {
+            bytes: bytes.length, media_type: item.mediaType, name: name, transfer_id: item.transferId };
+          for (var offset = 0; offset < Math.max(1, bytes.length); offset += ATTACHMENT_CHUNK) {
             var chunk = bytes.subarray(offset, offset + ATTACHMENT_CHUNK);
             var encoded = encodeChunk(chunk);
             for (var attempt = 0; ; attempt++) {
@@ -869,7 +843,7 @@ window.__ModuleLoader__.load({
       }
 
       function retryInput() {
-        if (disposed || !view || view.kind !== 'dsh') return;
+        if (disposed || !isHostBinding) return;
         try {
           var conversation = ctx.get('conversation');
           return conversation && conversation.input.for(scoped.ctx);
@@ -887,10 +861,10 @@ window.__ModuleLoader__.load({
           var result = await sender.retry(id);
           if (disposed) return false;
           applySubmitResult(result, id);
-          if (isHostBinding || sessionState.getSnapshot().remoteSubmissionErrorId === id) {
+          if (sessionState.getSnapshot().remoteSubmissionErrorId === id) {
             update({ remoteSubmissionError: null, remoteSubmissionErrorId: null });
           }
-          return !isHostBinding && result.admission === 'accepted';
+          return result.status === "ok";
         } catch (error) {
           if (!disposed) update({ dshRetryError: error.message });
           return false;
@@ -903,87 +877,9 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function projectedEvents(snapshot) {
-        var entries = [];
-        function append(type, data, surface) {
-          var seq = sequence++;
-          entries.push({ type: 'event', event: Object.assign({ seq: seq, time: Date.now(), type: type, data: data }, surface ? { surfaceOp: 'append' } : {}) });
-        }
-        function boundary() { return { turn: turn, step: step }; }
-        function text(value) { return { type: 'text', text: value }; }
-        function assistant() {
-          var parts = Array.prototype.slice.call(arguments);
-          append('assistant/message', Object.assign({}, boundary(), {
-            message: { id: sessionId + '/assistant/' + sequence, role: 'assistant',
-              source: { kind: 'model', provider: 'rovewire', model: 'remote' }, content: parts }, stream: [],
-          }), true);
-        }
-        var rows = (snapshot.rows || []).filter(function (row) { return row.cursor > confirmed; });
-        rows.forEach(function (row) {
-          switch (row.kind) {
-            case 'user':
-              turn += 1; step = 0; toolId = undefined; reasoning = '';
-              append('turn/start', { turn: turn });
-              append('user/message', { id: sessionId + '/user/' + turn, role: 'user', source: { kind: 'user' }, content: [text(row.text)] }, true);
-              break;
-            case 'reasoning':
-              reasoning += row.text;
-              break;
-            case 'step':
-              if (row.status === 'running') { step += 1; stepOpen = true; append('step/start', boundary()); }
-              else if (stepOpen) { append('step/end', boundary()); stepOpen = false; }
-              break;
-            case 'tool':
-              // The host adapter may emit a tool's terminal state as its
-              // first row. The native renderer needs a matching invocation.
-              if (row.status === 'running' || !toolId) {
-                toolId = sessionId + '/tool/' + row.cursor;
-                var args = JSON.stringify({ operation: row.operation });
-                assistant.apply(null, (reasoning ? [{ type: 'reasoning', text: reasoning }] : []).concat([{ type: 'tool-call', id: toolId, name: row.name, arguments: args }]));
-                reasoning = '';
-                append('tool/call', Object.assign({}, boundary(), { callId: toolId, name: row.name, arguments: args }));
-              }
-              if (row.status !== 'running') {
-                if (row.hasDetail) detailRefs.set(toolId, { cursor: row.cursor, summary: row.summary });
-                append('tool/result', Object.assign({}, boundary(), {
-                  message: { id: sessionId + '/result/' + row.cursor, role: 'tool', source: { kind: 'tool', callId: toolId }, toolCallId: toolId,
-                    content: [text(row.summary)], isError: row.status === 'failed' },
-                }), true);
-                toolId = undefined;
-              }
-              break;
-            case 'agent':
-              if (!stepOpen) { step += 1; append('step/start', boundary()); }
-              assistant.apply(null, (reasoning ? [{ type: 'reasoning', text: reasoning }] : []).concat([text(row.text)]));
-              reasoning = '';
-              if (!stepOpen) append('step/end', boundary());
-              break;
-            case 'task':
-              if (['completed', 'failed', 'cancelled', 'outcome_unknown'].indexOf(row.status) >= 0) {
-                append('turn/end', { turn: turn, reason: { kind: row.status === 'completed' ? 'completed' : 'interrupted' } });
-              }
-              break;
-          }
-        });
-        confirmed = snapshot.confirmedCursor;
-        entries.forEach(function (entry) { eventSource.append(entry); });
-        update({ running: pendingOf(snapshot) });
-      }
-
-      function pendingOf(snapshot) {
-        return (snapshot.tasks || []).some(function (task) {
-          return ['completed', 'failed', 'cancelled', 'outcome_unknown'].indexOf(task.state) < 0;
-        });
-      }
-
       function project(snapshot) {
-        if (snapshot.kind === 'host') { projectHost(snapshot); return; }
-        if (snapshot.kind !== 'dsh') { projectedEvents(snapshot); return; }
-        snapshot.events.forEach(function (event) {
-          if (event.seq > dshCursor) eventSource.append({ type: 'event', event: Object.assign({}, event, { surfaceOp: 'append' }) });
-        });
-        if (typeof snapshot.cursor === 'number') dshCursor = Math.max(dshCursor, snapshot.cursor);
-        update({ running: snapshot.running, lastAgentError: null });
+        if (snapshot.kind !== "host") throw new Error("R2 session required");
+        projectHost(snapshot);
       }
 
       // Reuse the native transcript projection for the local user echo.
@@ -1092,20 +988,12 @@ window.__ModuleLoader__.load({
       // final confirmation. Failures are bounded so a stopped Gateway can
       // never spin "reconnecting" forever.
       var FOLLOW_LIMIT = 5;
-      var followFailures = { host: 0, dsh: 0 };
+      var followFailures = { host: 0 };
 
       function kickHost() {
-        if (!isHostBinding) { kickDsh(); return; }
         followFailures.host = 0;
         if (hostWatch) clearTimeout(hostWatch);
         hostWatch = setTimeout(followHost, 150);
-      }
-
-      function kickDsh() {
-        if (isHostBinding) return;
-        followFailures.dsh = 0;
-        if (dshWatch) clearTimeout(dshWatch);
-        dshWatch = setTimeout(followDsh, 0);
       }
 
       function followHost() {
@@ -1143,25 +1031,6 @@ window.__ModuleLoader__.load({
           update({ lastAgentError: error.message });
           if (followFailures.host < FOLLOW_LIMIT) hostWatch = setTimeout(followHost, 1500);
         }).finally(function () { hostSyncing = false; });
-      }
-
-      function followDsh() {
-        if (disposed) return;
-        if (followFailures.dsh >= FOLLOW_LIMIT) { update({ lastAgentError: '同步已暂停，请手动刷新或重新打开会话' }); return; }
-        action('sync', { sessionRoute: sessionRoute, sessionId: serverId, after: dshCursor }).then(function (result) {
-          if (disposed) return;
-          if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
-          followFailures.dsh = 0;
-          project(result.view);
-          if (result.view && result.view.more) dshWatch = setTimeout(followDsh, 0);
-          else if (result.view && result.view.running) dshWatch = setTimeout(followDsh, 500);
-        }).catch(function (error) {
-          if (disposed) return;
-          if (isAccessFailure(error)) { loseAccess(error); return; }
-          followFailures.dsh += 1;
-          update({ lastAgentError: error.message });
-          if (followFailures.dsh < FOLLOW_LIMIT) dshWatch = setTimeout(followDsh, 1000);
-        });
       }
 
       function expandTool(callId) {
@@ -1304,14 +1173,12 @@ window.__ModuleLoader__.load({
         clearTimeout(reservationTimer);
         if (piFileStagers.get(sessionId) === stageFile) piFileStagers.delete(sessionId);
         stagedFiles.clear();
-        clearTimeout(dshWatch);
         clearTimeout(hostWatch);
         try { remove(); } catch (error) { console.error('[rovewire] binding release failed:', error); }
         detailRefs.clear();
         if (scoped.fiber) void scoped.fiber.dispose();
       }
-      if (view && view.kind === 'dsh') dshWatch = setTimeout(followDsh, 0);
-      else if (view && view.kind === 'host') hostWatch = setTimeout(followHost, 0);
+      if (view && view.kind === 'host') hostWatch = setTimeout(followHost, 0);
       return {
         sessionId: sessionId, serverId: serverId, sessionRoute: sessionRoute, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
@@ -1377,10 +1244,10 @@ window.__ModuleLoader__.load({
             cursor: 'pointer', fontWeight: 500 }),
         }, '设备'),
         h('button', {
-          type: 'button', disabled: !(snapshot.dshSessions || snapshot.hostSessions), onClick: function () { store.setPanel('workspaces'); },
+          type: 'button', disabled: !(snapshot.r2Sessions), onClick: function () { store.setPanel('workspaces'); },
           style: tokenStyle({ padding: '4px 10px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
             background: snapshot.panel === 'workspaces' ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
-            color: 'var(--dsw-alias-label-tertiary)', cursor: (snapshot.dshSessions || snapshot.hostSessions) ? 'pointer' : 'default' }),
+            color: 'var(--dsw-alias-label-tertiary)', cursor: (snapshot.r2Sessions) ? 'pointer' : 'default' }),
         }, '工作空间'),
       );
     }
@@ -1521,7 +1388,7 @@ window.__ModuleLoader__.load({
             workspaces.map(function (item) {
               return h('option', { value: item.id, key: item.id }, item.label || item.id);
             }))),
-        snapshot.dshSessions || snapshot.hostSessions ? null : h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
+        snapshot.r2Sessions ? null : h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
           h('select', { value: preset, onChange: function (event) { setPreset(event.target.value); },
             style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
             snapshot.presets.map(function (item) { return h('option', { value: item.id, key: item.id }, item.label || item.id); }))),
@@ -1541,7 +1408,7 @@ window.__ModuleLoader__.load({
 
     function hostStatusText(status) {
       switch (status.kind) {
-        case 'unavailable': return '主机会话不可用（host_session_v1 未协商）';
+        case 'unavailable': return '主机会话不可用（未协商 R2 会话能力）';
         case 'no_hosts': return '主机会话可用，但未配置主机';
         case 'disabled': return 'Pi 主机已禁用，会话暂不可用';
         case 'unsupported_operation': return 'Pi 主机不支持该操作';
@@ -1648,7 +1515,7 @@ window.__ModuleLoader__.load({
           borderBottom: '0.5px solid var(--dsw-alias-border-l3)', flex: 'none' } },
           h(SectionTabs, { snapshot: snapshot }),
           h('div', { style: { flex: 1 } }),
-          snapshot.dshSessions || snapshot.hostSessions ? null : h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
+          snapshot.r2Sessions ? null : h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
             style: iconButtonStyle(false) }, '⚙')),
         settingsOpen ? h(SettingsCard, { snapshot: snapshot }) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '8px 12px', flex: 'none' } },
@@ -1662,8 +1529,8 @@ window.__ModuleLoader__.load({
         h('div', { role: 'status', 'data-gateway-layer': snapshot.gateway, 'data-pi-layer': snapshot.pi,
             style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',
               border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)' }) },
-            snapshot.dshSessions ? 'Gateway 已就绪 · DSH 主机已连接' : gatewayLayerText(snapshot.gateway, snapshot.pi)),
-        snapshot.hostSessions && snapshot.hostStatus && snapshot.hostStatus.kind !== 'ready'
+            gatewayLayerText(snapshot.gateway, snapshot.pi)),
+        snapshot.r2Sessions && snapshot.hostStatus && snapshot.hostStatus.kind !== 'ready'
           ? h('div', { role: 'status', 'data-host-status': snapshot.hostStatus.kind,
               style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',
                 border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)' }) },
@@ -1687,7 +1554,7 @@ window.__ModuleLoader__.load({
                 h('div', { style: tokenStyle({ padding: '4px 10px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) },
                   workspace.label || workspace.id,
                   workspace.mode === 'unrestricted' ? h('span', { style: { marginLeft: 6, color: 'var(--dsw-alias-state-error-primary)' } }, 'Full Access') : null,
-                  snapshot.hostSessions ? h('span', {
+                  snapshot.r2Sessions ? h('span', {
                     'data-host-can-continue': String(workspace.canContinue !== false),
                     'data-host-can-create': String(workspace.canCreate !== false),
                     style: { marginLeft: 6, color: 'var(--dsw-alias-label-caption)' },
@@ -1862,7 +1729,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: browsing ? 'none' : 'flex', gridColumn: 1, gridRow: 2,
           flexDirection: 'column', minWidth: 0, minHeight: 0 } },
           h(RemoteSubmissionNotice, { binding: binding }),
-          snapshot.hostSessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
+          snapshot.r2Sessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
             ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,
                 padding: '8px 20px', flexShrink: 0, maxHeight: '25%', overflowY: 'auto', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
                 background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }) },

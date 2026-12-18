@@ -3,9 +3,6 @@
   "version": "0.0.1",
   "description": "DSH Mobile plugin for Rovewire",
   "license": "Apache-2.0",
-  "publishConfig": {
-    "access": "public"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Rovewire/Rovewire-Adapter.git",
@@ -56,8 +53,6 @@
     "cordis.patch.yml",
     "client.js",
     "dist",
-    "bin",
-    "scripts/verify-package-inputs.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -70,10 +65,10 @@
     "license:check": "node scripts/check-licenses.mjs",
     "build": "tsc -p tsconfig.build.json",
     "test": "npm run compile:tests && node --test \".test-dist/tests/**/*.test.js\"",
-    "prepack": "node scripts/verify-package-inputs.mjs",
-    "pack:desktop": "node scripts/pack-desktop.mjs",
-    "prepublishOnly": "npm run clean && npm run typecheck && npm run license:check && npm test && npm run build",
-    "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json"
+    "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json",
+    "prebuild": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\"",
+    "pretypecheck": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\"",
+    "precompile:tests": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\""
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0"
@@ -85,5 +80,6 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "3.19.0"
-  }
+  },
+  "private": true
 }

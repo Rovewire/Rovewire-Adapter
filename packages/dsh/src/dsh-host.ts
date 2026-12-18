@@ -126,10 +126,10 @@ async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSu
     if (supplied.length !== token.length || !timingSafeEqual(token, supplied)) {
       throw new RequestError('authentication', 'DSH adapter authentication failed');
     }
-    if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || !isRecord(input.request)) {
+    if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || input.revision !== 2 || !isRecord(input.command)) {
       throw new RequestError('invalid_request', 'Invalid DSH session request');
     }
-    const body = await dispatch(host, input.peer, input.request, controller.signal, journal, windows, controls);
+    const body = await dispatch(host, input.peer, input.command, controller.signal, journal, windows, controls);
     reply = { status: 'ok', body };
   } catch (error) {
     const hostCode = isRecord(error) ? error.code : undefined;
@@ -278,10 +278,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const zone = typeof clientTimeZone === 'string' ? { clientTimeZone } : {};
             const request = x.request_id.replaceAll('-', '');
             const promptId = scopedId(peer, request);
-            // Preserve the legacy plain-text fingerprint across a negotiated route change.
-            const fingerprint = mode === 'steer' ? { mode, content, zone } :
-              content.length === 1 && content[0]?.type === 'text' && clientTimeZone === undefined
-                ? content[0].text : JSON.stringify([content, zone]);
+            const fingerprint = { mode, content, zone };
             const accepted = await journal.submit(peer, request, sessionId, fingerprint, () =>
               host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal));
             if (!accepted.accepted) throw new Rejection('unsupported_capability');
@@ -333,15 +330,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
       if (typeof after !== 'number' || !Number.isSafeInteger(after) || after < -1) throw new RequestError('invalid_request', 'Invalid DSH event cursor');
       return read(host, sessionId, after, signal);
     }
-    case 'submit': {
-      const sessionId = identifier(request.session_id, SESSION_ID);
-      if (typeof request.prompt !== 'string' || !request.prompt.trim()) throw new RequestError('invalid_request', 'Enter a text instruction');
-      const requestId = identifier(request.request_id, REQUEST_ID);
-      const prompt = request.prompt;
-      const promptId = scopedId(peer, requestId);
-      return journal.submit(peer, requestId, sessionId, prompt, () =>
-        host.sessionController.prompt({ sessionId, requestId: promptId, content: [{ type: 'text', text: prompt }], mode: 'queue' }, signal));
-    }
+    case 'hello': return { capability: 'host_session_v1_r2', revision: 2 };
     default: throw new RequestError('invalid_request', 'Unsupported DSH session operation');
   }
 }

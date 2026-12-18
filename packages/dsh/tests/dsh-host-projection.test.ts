@@ -73,7 +73,7 @@ async function startHost(events: FixtureEvent[], prompts: object[] = []) {
   return {
     async read(after?: number, request?: object): Promise<ReadResult> {
       const frame = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64),
-        request: request ?? { op: 'read', session_id: 'test', after } }));
+        revision: 2, command: request ?? { op: 'read', session_id: 'test', after } }));
       const length = Buffer.alloc(4);
       length.writeUInt32BE(frame.length);
       const socket = connect({ port, host: '127.0.0.1' });
@@ -210,7 +210,7 @@ test('R2 DSH links nested tools and exposes only historical approval state', () 
   match(raw, /"shadowed_tokens":"12"/);
 });
 
-test('DSH plain text deduplicates in either route order and separates steering', async t => {
+test('DSH plain text rejects legacy submit, deduplicates replay and separates steering', async t => {
   const prompts: object[] = [];
   const host = await startHost([], prompts);
   t.after(host.close);
@@ -223,8 +223,9 @@ test('DSH plain text deduplicates in either route order and separates steering',
       target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' },
       body: { mode, client_message_id: 'echo', content: [{ id: 't', type: 'text', text: 'same' }] }
     } });
-    equal((await (order ? exchange() : legacy())).status, 'ok');
-    equal((await (order ? legacy() : exchange())).status, 'ok');
+    equal((await legacy()).status, 'error');
+    equal((await exchange()).status, 'ok');
+    equal((await exchange()).status, 'ok');
     match(JSON.stringify(await exchange('steer')), /conflict/);
     equal(prompts.length, order + 1);
   }

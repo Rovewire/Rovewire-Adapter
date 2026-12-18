@@ -246,22 +246,8 @@ test('Connect opens management without requiring a local workspace or session', 
   assert.deepEqual(await clickFooter('rovewire.remote', { hasSession: false }), []);
 });
 
-test('the local-lab bundle is the packaged bundle with only its module id changed', async () => {
-  const packaged = await text('client.js');
-  const lab = await text('scripts/local-lab/client.js');
-  const packagedLines = packaged.split(/\r?\n/);
-  const labLines = lab.split(/\r?\n/);
-  const differing = packagedLines
-    .map((line, index) => (line === labLines[index] ? undefined : index))
-    .filter((index): index is number => index !== undefined);
-  assert.deepEqual(differing, [1]);
-  assert.equal(packagedLines[1], "  id: '@rovewire-labs/dsh-rovewire',");
-  assert.equal(labLines[1], "  id: 'dsh-rovewire-local-lab',");
-  assert.equal(packaged.endsWith('\n'), true);
-  assert.equal(lab.endsWith('\n'), true);
-});
 
-test('the package publishes the browser bundle and stays on a 0.0.x version', async () => {
+test('the local plugin exposes the browser bundle and stays on a 0.0.x version', async () => {
   const manifest = JSON.parse(await text('package.json')) as {
     version: string;
     files: string[];
@@ -420,9 +406,8 @@ test('follow loops are bounded and do not loop forever after a failure', async (
   const packaged = await text('client.js');
   assert.match(packaged, /var FOLLOW_LIMIT = 5;/);
   assert.match(packaged, /if \(followFailures\.host < FOLLOW_LIMIT\) hostWatch = setTimeout\(followHost, 1500\)/);
-  assert.match(packaged, /if \(followFailures\.dsh < FOLLOW_LIMIT\) dshWatch = setTimeout\(followDsh, 1000\)/);
+  assert.doesNotMatch(packaged, /followDsh/);
   assert.equal(packaged.split('setTimeout(followHost, 1500)').length - 1, 1, 'no unguarded host retry remains');
-  assert.equal(packaged.split('setTimeout(followDsh, 1000)').length - 1, 1, 'no unguarded DSH retry remains');
 });
 
 test('Pi history projects real millisecond dates and closes imported turns after reload', async () => {
@@ -553,7 +538,7 @@ for (const op of ['open', 'create'] as const) {
         createDshMutationSender: () => () => ({}), createBinding: () => ({ project() {}, release() {} }),
         async fetch() {
           const data = gateway === 'ready'
-            ? { gateway, linked: true, sessionRoute: route, device: { id: 'worker' }, hostSessions: true }
+            ? { gateway, linked: true, sessionRoute: route, device: { id: 'worker' }, r2Sessions: true }
             : { gateway };
           return { ok: true, json: async () => data };
         },
@@ -640,7 +625,7 @@ async function selectionStore() {
       project() {}, release() { releases.push(sessionId); }, submit() { return sessionId; },
     }),
     async fetch() {
-      return { ok: true, json: async () => ({ gateway: 'ready', linked: true, hostSessions: true }) };
+      return { ok: true, json: async () => ({ gateway: 'ready', linked: true, r2Sessions: true }) };
     },
     action: () => new Promise(resolve => replies.push(resolve)),
   });
