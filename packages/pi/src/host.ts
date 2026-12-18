@@ -35,7 +35,7 @@ import {
 import { PiDialogs } from './pi/dialogs.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
 import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
-import { fileCandidates, resolveReferences } from './pi/references.js';
+import { fileCandidates } from './pi/references.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
 import type {
   AttemptOutcome,
@@ -1153,11 +1153,6 @@ export class PiHostService {
       if (command && !(await runtime.commands?.())?.some((entry) => entry.name === command)) {
         throw new HostError('unsupported_capability', 'Pi does not offer this command in the current session');
       }
-      const resolvedPrompt = await resolveReferences(prompt, {
-        workspace: workspace.path, sessionDir: this.config.sessionDir,
-        nativeSessionId: binding.native_session_id, packageEntry: this.config.piPackageEntry,
-        canRead: this.canRead(peer, workspace)
-      });
       const before = await runtime.entries();
       const baselineEntryId = before.entries.at(-1)?.id;
       const beforeProjection = projectSession(selectActiveBranch(before.entries, before.leafId), {
@@ -1190,7 +1185,7 @@ export class PiHostService {
       this.windows.beginTurn(sessionId);
       promptAttempted = true;
       const accepted = await runtime.prompt(
-        command ? resolvedPrompt.trimStart() : withAttachmentContext(resolvedPrompt, documents), images);
+        command ? prompt.trimStart() : withAttachmentContext(prompt, documents), images);
       if (accepted.disposition === 'handled') {
         if (!command) {
           const unknown = await this.updateJournal(record, { state: 'outcome_unknown' });
@@ -2062,7 +2057,7 @@ function mapOutcome(outcome: AttemptOutcome): RequestRecord['state'] {
 
 function unsupportedInteraction(prompt: string): boolean {
   const trimmed = prompt.trimStart();
-  if (/^@[A-Za-z0-9_.:/-]+(\s|$)/.test(trimmed)) return true;
+  if (trimmed.startsWith('@') || prompt.includes('[rovewire-ref:')) return true;
   if (/\[attachment[:=]|<attachment\b|\[file:/i.test(prompt)) return true;
   return false;
 }

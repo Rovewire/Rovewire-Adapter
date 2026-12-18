@@ -568,6 +568,12 @@ test('R2 paired DSH requester to Pi through real Gateway', {
     { code: 'unsupported_semantics' });
   assert.equal(mock.requests(), 0);
   const id = randomUUID();
+  for (const text of ["@demo.txt read", "  @中文.txt", "[rovewire-ref:file:demo.txt]"]) {
+    const bad = randomUUID();
+    await assert.rejects(call("message.submit", bound, { ...body, content: [{ id: "p", type: "text", text }] }, bad),
+      { code: "unsupported_semantics", effect: "none" });
+    assert.equal((await call("request.lookup", {}, { original_request_id: bad })).found, false);
+  }
   const receipt = await call('message.submit', bound, body, id);
   assert.ok(receipt.task_id);
   assert.deepEqual(await call('message.submit', bound, body, id), receipt);

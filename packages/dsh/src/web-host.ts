@@ -208,7 +208,7 @@ function registerPanelRoutes(server: RemoteUiWebServer, panel: GatewayPanel | un
         const result = await handle(settings, body, hostUi);
         json(response, 200, result);
       } catch (error) {
-        const settled = error instanceof Error && 'effect' in error && error.effect === 'none';
+        const settled = body.type === 'submit' && error instanceof Error && 'effect' in error && error.effect === 'none';
         json(response, settled ? 200 : 500, { ...hostUi.failure(error), settled });
       }
     },

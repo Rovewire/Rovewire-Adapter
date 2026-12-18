@@ -128,6 +128,11 @@ window.__ModuleLoader__.load({
             result = await send(recover ? 'recoverTurn' : 'submit', body);
             if (recover && resendMissing && result.receiptMissing === true) result = await send('submit', body);
           } catch (error) {
+            // A rejected lookup says nothing about the original mutation.
+            if (!recover && error?.effect === 'none') {
+              saved.removeItem(key);
+              throw error;
+            }
             throw new Error("Remote outcome is unknown. Check the saved submission. " + error.message);
           }
           if (result.settled === true || result.admittedOnly === true) saved.removeItem(key);
@@ -300,7 +305,7 @@ window.__ModuleLoader__.load({
           },
           codec: kind === 'command' ? undefined : {
             clipboardText: function (id) { return '@' + id; },
-            serialize: async function (id) { return '[rovewire-ref:' + kind + ':' + encodeURIComponent(id) + ']'; },
+            serialize: async function (id) { return id; },
           },
         });
       });

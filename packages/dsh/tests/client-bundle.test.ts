@@ -508,8 +508,8 @@ test('Pi sources select scoped commands and serialize real reference identities'
   assert.equal((await claim.submit('two words')).kind, 'success');
   assert.deepEqual(prompts, ['/remote-check two words']);
   for (const [source, token] of [
-    [sources[1], '[rovewire-ref:file:docs%2Fa%20b%25.txt]'],
-    [sources[2], '[rovewire-ref:session:native-session]'],
+    [sources[1], 'docs/a b%.txt'],
+    [sources[2], 'native-session'],
   ]) {
     assert.equal(source.trigger, '@');
     const candidates = await source.candidates(session, request);
@@ -707,4 +707,24 @@ test('disposing the store leaves an outstanding open unable to install a panel',
   await assert.rejects(pending, /selection changed/);
   assert.equal(store.binding, null);
   assert.deepEqual(panels, []);
+});
+
+test('explicit rejection releases pending even after rebuilding the sender, unknown lookup does not', async () => {
+  const source = await text('client.js');
+  const start = source.indexOf('function createDshMutationSender(');
+  const factory = runInNewContext(source.slice(start, source.indexOf('/**', start)) + '\ncreateDshMutationSender');
+  const saved = new Map<string, string>();
+  const storage = { get length() { return saved.size; }, key: (i: number) => [...saved.keys()][i],
+    setItem: saved.set.bind(saved), getItem: (k: string) => saved.get(k) ?? null, removeItem: saved.delete.bind(saved) };
+  const sender = () => factory(async (op: string, body: any) => {
+    if (op === 'recoverTurn' || body.prompt === 'bad') throw Object.assign(Error('unsupported_semantics'), { effect: 'none' });
+    if (body.prompt === 'lost') throw Error('disconnect');
+    return { status: 'ok', settled: true };
+  }, () => storage)('scope', 'session');
+  await assert.rejects(sender().submit('bad', 'one', [{ id: 'file' }]), /^Error: unsupported_semantics$/);
+  assert.equal(sender().pending().length, 0);
+  await sender().submit('next', 'two');
+  await assert.rejects(sender().submit('lost', 'three'), /unknown/);
+  await assert.rejects(sender().check('three'), /unknown/);
+  assert.equal(sender().pending()[0].prompt, 'lost');
 });
