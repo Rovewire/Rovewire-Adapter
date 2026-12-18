@@ -33,6 +33,7 @@ export interface PiAgentProfile {
 }
 
 export interface PiSessionSummary {
+  owned?: boolean;
   native_session_id: string;
   workspace_id: string;
   title: string;

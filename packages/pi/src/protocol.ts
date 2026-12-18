@@ -121,6 +121,7 @@ export interface HostSessionResponseMap {
       can_create: boolean;
     }>;
     sessions: Array<{
+      owned: boolean;
       native_session_id: string;
       workspace_id: string;
       title: string;

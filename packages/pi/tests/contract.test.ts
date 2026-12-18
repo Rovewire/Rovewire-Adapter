@@ -862,9 +862,11 @@ test('catalog pins the session timestamp and workspace access shapes', { skip: n
     'message_count',
     'modified_at',
     'native_session_id',
+    'owned',
     'title',
     'workspace_id'
   ]);
+  assert.equal(session.owned, false);
   // The adapter emits ISO-8601 timestamp strings (not epoch numbers), matching the
   // Gateway's `String` fields on HostCatalogSession.
   assert.equal(typeof session.created_at, 'string');

@@ -247,8 +247,8 @@ model.
 - **Lease limitation.** The session lease is an advisory file under `stateDir`.
   It protects against a second adapter using the same state directory, not
   against an external Pi process: Pi has no session-file lock, and the adapter
-  cannot observe external occupancy. Writing to a discovered session requires an
-  explicit `operator_closed` attestation; the adapter does not default to it.
+  cannot observe external occupancy. The R2 catalog marks a session writable only for the creating connector and peer. The low-level local API supports an
+  explicit `operator_closed` attestation. It cannot prove terminal occupancy. Do not use it to claim a running process.
   Takeover is a single-winner rename, and a lease is only taken over when the
   owner is the same service instance or the recorded PID is gone; a stale
   heartbeat with a live PID stays busy. The adapter does not refresh the
@@ -264,7 +264,7 @@ model.
   truth.
 - **Interactive input is implemented.** The connector validates Gateway-staged
   attachments, emits live thinking, text, and tool frames, and serves remote
-  slash commands and file/session references. See
+  slash commands and plain file or session name candidates. See
   [interactive Pi Sessions](https://github.com/Rovewire/Rovewire/blob/main/docs/design/dsh2pi-interaction-and-streaming.md)
   for the cross-repository contract and acceptance scope.
 - **Append-only history.** A later `context_edit` is reported as a
