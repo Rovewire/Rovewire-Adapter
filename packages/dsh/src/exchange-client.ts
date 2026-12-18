@@ -141,7 +141,7 @@ export class ExchangePanel {
           const dirs = available.find(w => w.workspace_id === workspace)?.directions;
           if (!Array.isArray(dirs) || !dirs.includes('read')) continue;
           const title = stringOrEmpty(item.title) || 'Session';
-          targets.set(handle, { host, workspace, handle, title, mode: dirs.includes('continue') ? 'continue' : 'read' });
+          targets.set(handle, { host, workspace, handle, title, mode: !item.read_only && dirs.includes('continue') ? 'continue' : 'read' });
           sessions.push({ sessionId: handle, title, deviceId: host, workspaceId: JSON.stringify([host, workspace]),
             pending: item.state === 'busy' });
         }

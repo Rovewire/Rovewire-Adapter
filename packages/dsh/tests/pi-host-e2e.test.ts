@@ -511,18 +511,35 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   const panel = new ExchangePanel(stack.transport,
     new RemoteUiSettingsController(resolveConfig({gatewayMode:'attached'}), new MemoryRemoteUiSettingsStore()));
   const state = await panel.state();
-  const sessionId = (state.sessions as Record_[])[0]!.sessionId;
-  const initial = await panel.action({ type: 'open', sessionId, sessionRoute: state.sessionRoute }) as Record_;
-  assert.equal(initial.view.revision, 2);
-  assert.ok(JSON.stringify(initial.view.rows).includes(marker));
+  const externalId = (state.sessions as Record_[])[0]!.sessionId;
+  const history = await panel.action({ type: 'open', sessionId: externalId, sessionRoute: state.sessionRoute }) as Record_;
+  assert.equal(history.view.revision, 2);
+  assert.ok(JSON.stringify(history.view.rows).includes(marker));
   const described = await call('host.describe', {}, {});
   const h = { host_ref: described.hosts[0].host_ref };
   const catalog = await call('catalog.list', h, {});
   assert.equal((await call('catalog.search', h, { query: 'absent-' + randomUUID() })).sessions.length, 0);
-  const open = await call('session.bind', h, { mode: 'continue', native_handle: catalog.sessions[0].native_handle });
-  const { session_id, binding_id } = open.binding;
-  assert.equal(initial.submissionSessionId, session_id);
-  assert.equal(initial.summary.sessionId, catalog.sessions[0].native_handle);
+  assert.equal(catalog.sessions[0].read_only, true);
+  await assert.rejects(call('session.bind', h, { mode: 'continue', native_handle: externalId }), { code: 'grant_denied' });
+  const read = await call('session.bind', h, { mode: 'read', native_handle: externalId });
+  assert.equal(history.submissionSessionId, read.binding.session_id);
+  const external = { session_id: read.binding.session_id, binding_id: read.binding.binding_id };
+  const archive = await call('sync.snapshot', external, {});
+  assert.ok(JSON.stringify(archive).includes(marker));
+  assert.ok(JSON.stringify((await call('history.page', external, { through: archive.snapshot_cursor })).records).includes(marker));
+  const exchange = stack.transport.hostExchange.bind(stack.transport);
+  let owned!: Record_;
+  stack.transport.hostExchange = async (input, options) => {
+    const reply = await exchange(input, options);
+    if (input.op === 'session.create') owned = (reply.result as Record_).binding;
+    return reply;
+  };
+  const initial = await panel.action({ type: 'create', sessionRoute: state.sessionRoute,
+    selection: { workspaceId: (state.device as Record_).workspaces[0].id } }) as Record_;
+  stack.transport.hostExchange = exchange;
+  const { session_id, binding_id } = owned;
+  const sessionId = initial.summary.sessionId;
+  assert.equal(sessionId, session_id);
   const bound = { session_id, binding_id };
   const createTarget = { ...h, workspace_id: WS };
   await assert.rejects(call('session.create', createTarget, { profile: { preset: 'unknown' } }),
@@ -544,8 +561,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   const chosen = await call('model.select', bound, { scope: 'session', model: choices.models[0] });
   assert.equal(chosen.session.model.model_id, choices.models[0].model_id);
   const snap = await call('sync.snapshot', bound, {});
-  assert.ok(JSON.stringify(snap).includes(marker));
-  assert.ok(JSON.stringify((await call('history.page', bound, { through: snap.snapshot_cursor })).records).includes(marker));
+  assert.ok(snap.view_id);
   const baseline = await call('live.baseline', bound, {});
   assert.ok(Array.isArray((await call('live.pull', bound, { epoch: baseline.epoch, after: baseline.revision })).frames));
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC', 'base64');
@@ -593,7 +609,11 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   const rendered = await panel.action({ type: 'sync', sessionId }) as Record_;
   assert.equal(rendered.view.rows.filter((row: Record_) => row.kind === 'user' && row.text.includes('R2_E2E')).length, 1);
   assert.ok(rendered.view.rows.some((row: Record_) => row.kind === 'agent' && row.text === 'ok'));
-  const native = readFileSync(join(stack.state, 'sessions', NATIVE + '.jsonl'), 'utf8');
+  const sessions = join(stack.state, 'sessions');
+  const log = readdirSync(sessions, { recursive: true, encoding: 'utf8' }).find(name =>
+    name.endsWith('.jsonl') && readFileSync(join(sessions, name), 'utf8').includes('R2_E2E'));
+  assert.ok(log);
+  const native = readFileSync(join(sessions, log), 'utf8');
   assert.ok(native.includes(image.toString('base64')));
   const cursor = events.at(-1)!.cursor;
   assert.equal((await call('sync.ack', bound, { view_id: snap.view_id, cursor })).acknowledged, cursor);
@@ -617,9 +637,10 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   assert.equal(observed[0].payload.value.tokens_before, compacted.compaction.tokens_before);
   assert.equal(observed[0].payload.value.summary, undefined);
   assert.match(mock.lastUser(), /R2_COMPACT_FOCUS/);
-  const stored = readFileSync(join(stack.state, 'sessions', NATIVE + '.jsonl'), 'utf8');
+  const stored = readFileSync(join(sessions, log), 'utf8');
   assert.equal(stored.split('\n').filter(line => line && JSON.parse(line).type === 'compaction').length, 1);
-  assert.ok(stored.includes(marker));
+  assert.ok(stored.includes('R2_E2E'));
+  assert.ok(readFileSync(join(sessions, NATIVE + '.jsonl'), 'utf8').includes(marker));
   const count = mock.requests();
   const commands = await call('input.candidates', bound, { kind: 'command', query: 'remote-check' });
   const command_id = commands.candidates[0].id;
@@ -696,7 +717,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   const settleBy = Date.now() + 30000;
   while (Date.now() < settleBy && mock.lastUser() !== 'test-follow_up') await delay(150);
   assert.equal(mock.lastUser(), 'test-follow_up');
-  const contentLog = readFileSync(join(stack.state, 'sessions', NATIVE + '.jsonl'), 'utf8');
+  const contentLog = readFileSync(join(sessions, log), 'utf8');
   for (const mode of ['steer', 'follow_up']) assert.equal(contentLog.split('test-' + mode).length, 2);
   assert.ok(contentLog.indexOf('test-steer') < contentLog.indexOf('test-follow_up'));
   const cancelDeadline = Date.now() + 15000;
