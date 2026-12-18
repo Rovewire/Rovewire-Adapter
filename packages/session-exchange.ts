@@ -126,7 +126,9 @@ export function toolOutput(parts: unknown, details: unknown, failure: unknown, a
   const content = (Array.isArray(parts) ? parts : []).flatMap(p =>
     row(p) && p.type === 'text' && typeof p.text === 'string' ? [{ type: 'text', text: p.text }] : []);
   const data = row(details) ? Object.fromEntries(Object.entries(details)
-    .filter(([k]) => ['diff', 'patch', 'firstChangedLine'].includes(k))) : {};
+    .filter(([k]) => ['diff', 'patch', 'firstChangedLine', 'truncation', 'fullOutputPath',
+      'fullOutputError', 'imageUnsupportedByModel', 'matchLimitReached', 'linesTruncated',
+      'resultLimitReached', 'entryLimitReached'].includes(k))) : {};
   const error = row(failure) ? Object.fromEntries(Object.entries(failure)
     .filter(([k,v]) => ['name','code','reason'].includes(k) && ['string','number'].includes(typeof v))) : {};
   const result = { content, ...(Object.keys(data).length ? { details: data } : {}),

@@ -1,8 +1,9 @@
 import { row, Rejection, type LocalExchange, type Row } from './session-exchange.js';
 
 type Event = { seq: number; type: string; data: unknown };
-type Agent = { session: { id: string }; model?: { current(): { provider: string; model: string } | undefined } };
-type Option = { value: string; name: string; description?: string; selectable?: boolean };
+type ModelChoice = { provider: string; model: string; reasoningEffort?: string };
+type Agent = { session: { id: string }; model?: { current(): ModelChoice | undefined } };
+type Option = { value: string; name: string; description?: string };
 type Services = {
   agents: { get(id: string): Agent | undefined };
   commands: {
@@ -41,9 +42,11 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     if (!presets?.catalog) return null;
     const current = agent ? presets.current(agent.session) : last('permission/preset').preset;
     const items = presets.catalog().options.map(o => ({ id: o.value, label: o.name,
-      description: o.description ?? '', selectable: !!agent && o.selectable !== false }));
+      description: o.description ?? '', selectable: !!agent }));
     if (typeof current === 'string' && !items.some(i => i.id === current)) {
-      items.push({ id: current, label: current, description: '', selectable: false });
+      items.push({ id: current, label: current === 'custom' ? 'Custom' : current,
+        description: current === 'custom' ? 'Current sandbox and approval settings do not match a preset.' : '',
+        selectable: false });
     }
     return { items, current, sandbox: last('sandbox/mode').mode, approval: last('approval/policy').policy,
       live: !!agent };
@@ -53,10 +56,14 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
   const changes = get('workspaceChanges');
   const controller = get('sessionController');
   function status() {
-    const model = agent?.model?.current() ?? last('model/selection');
+    const live = agent?.model?.current();
+    const recorded = last('model/selection');
+    const model = live ?? recorded;
     const selected = model.model ? model : last('request/context');
+    const effort = model.model ? model.reasoningEffort : recorded.reasoningEffort;
     return { model: selected.model ? { provider: selected.provider, model_id: selected.model,
-      source: agent ? 'effective' : 'cached' } : null,
+      source: live ? 'effective' : 'cached' } : null,
+      thinking_level: typeof effort === 'string' && effort ? effort : null,
       permissions: permissions(), capabilities: { commands: !!(agent && commands?.list && commands.execute),
         files: !!(agent && files?.list), changes: !!changes?.summary, modelSelect: !!controller?.selectModel } };
   }
