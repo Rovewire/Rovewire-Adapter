@@ -20,7 +20,12 @@ const REQUEST_ID = /^[a-f0-9]{32}$/;
 
 type PromptPart = { type: 'text'; text: string } | { type: 'image'; mediaType: string; data: string; name?: string };
 type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
-type Config = { port: number; tokenFile: string };
+type Config = {
+  port: number;
+  tokenFile: string;
+  /** Isolated profiles can expose a single provider on hosts without a controller catalog. */
+  localCatalog?: Host['sessionController']['modelCatalog'];
+};
 type Workspace = { id: string; path: string; title?: string; sessionIds: string[] };
 type SessionSummary = {
   sessionId: string; cwd?: string; updatedAt: number; running?: boolean;
@@ -71,7 +76,7 @@ function services(host: Host): Services {
     workspaceController: ctx.get('workspaceController'),
   } as Services;
 }
-type Controls = { dialogs: DshInteractions; stop: AbortController };
+type Controls = { localCatalog?: Config['localCatalog']; dialogs: DshInteractions; stop: AbortController };
 
 /** Install into the executor's DSH profile. The local socket accepts only the Gateway's token. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
@@ -84,7 +89,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const windows = new Map<string, DshWindow>();
   const sockets = new Set<Socket>();
   const dialogs = new DshInteractions(id => services(host).agents?.get(id));
-  const controls = { dialogs, stop: new AbortController() };
+  const controls = { dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
   const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>): () => void };
   const approval = events.on?.('approval/request', dialogs.listen('approval'));
   const question = events.on?.('user-questions/request', dialogs.listen('question'));
@@ -216,11 +221,12 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             return { native_session_id: child.sessionId };
           }
           if (x.op === 'model.list') {
-            if (!host.sessionController.modelCatalog) throw new Rejection('unsupported_capability');
+            const readCatalog = host.sessionController.modelCatalog?.bind(host.sessionController) ?? controls.localCatalog;
+            if (!readCatalog) throw new Rejection('unsupported_capability');
             const page = x.body.page ?? '0';
             if (typeof page !== 'string' || !/^(0|[1-9][0-9]{0,6})$/.test(page)) throw new Rejection('stale_cursor');
             const start = Number(page);
-            const catalog = await host.sessionController.modelCatalog();
+            const catalog = await readCatalog();
             const models = catalog.groups.flatMap(g => g.models.map(m => ({
               provider: g.id, model_id: m.id, name: m.name, available: catalog.routableProviders.includes(g.id),
               ...(m.reasoning ? { efforts: m.reasoning.efforts.map(e => ({ id: e.id, name: e.name })),
