@@ -33,6 +33,10 @@ Both private packages use the shared `packages/session-exchange.ts` source. Buil
 
 ## Integration and verification
 
-The Gateway authenticates both session connectors. Its only session contract is `host_exchange` with revision 2 and `host_session_v1_r2`. Device file transfer and per-session grants are separate from message admission. Keep native DSH and Pi permissions in force.
+The Gateway authenticates both session connectors. Its only session contract is `host_exchange` with revision 2 and `host_session_v1_r3`. Device file transfer and per-session grants are separate from message admission. Keep native DSH and Pi permissions in force.
 
 See [local acceptance](docs/acceptance.md). The repository and both packages use [Apache-2.0](LICENSE).
+
+## Host Session revision 3
+
+The three packages build the same closed requests, replies, live window and capability registry. Build Pi, DSH and [Codex](packages/codex/README.md) alongside the matching Gateway. Pair only after a successful revision 3 handshake. See [acceptance](docs/acceptance.md) for the test environments.

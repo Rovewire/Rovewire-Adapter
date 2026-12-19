@@ -164,7 +164,7 @@ export type HostSessionResponse =
 export interface LocalFrame {
   token: string;
   peer: string;
-  revision: 2;
+  revision: 3;
   command: HostSessionRequest | { op: 'hello' };
 }
 

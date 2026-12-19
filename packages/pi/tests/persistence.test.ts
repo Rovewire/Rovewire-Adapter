@@ -340,6 +340,9 @@ test('lease takes over an owner whose process is gone', async (t) => {
   stored.pid = findDeadPid();
   await writeFile(path, JSON.stringify(stored), 'utf8');
 
+  await assertHostCode(lease.acquire(sessionId,'owner-b','adapter_created'),'busy');
+  stored.heartbeat_at=new Date(0).toISOString();
+  await writeFile(path,JSON.stringify(stored),'utf8');
   const takeover = await lease.acquire(sessionId, 'owner-b', 'adapter_created', 120_000);
   assert.equal(takeover.owner, 'owner-b');
   assert.equal(takeover.pid, process.pid);

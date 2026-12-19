@@ -121,161 +121,31 @@ function assistantUpdate(record: PiRpcRecord): Row | undefined {
   return { type: reason === 'aborted' || reason === 'error' ? 'error' : 'done' };
 }
 
-export class LiveWindow {
-  private epoch: string = randomUUID();
-  private revision = 0;
-  private index = 0;
-  private stream: string = randomUUID();
-  private bytes = 0;
-  private active = false;
-  private incomplete = false;
-  private blocks = new Map<string, PreviewBlock>();
-  private blockBytes = 0;
-
-  private capture(event: string, block: string | undefined, payload: Row): void {
-    if (event === 'stream.started' || event === 'stream.ended') {
-      this.active = event === 'stream.started';
-      this.incomplete = false;
-      this.blocks.clear();
-      this.blockBytes = 0;
+import {TurnWindow} from './live-window.js';
+export class LiveWindow extends TurnWindow{
+  private stream:string=randomUUID();
+  constructor(attempt:string=randomUUID()){super(attempt,attempt)}
+  push(record:PiRpcRecord,allowThinking:boolean){
+    if(['tool_execution_start','tool_execution_update','tool_execution_end'].includes(record.type)&&typeof record.toolCallId==='string'){
+      const phase=record.type==='tool_execution_start'?'start':record.type==='tool_execution_end'?'end':'update';
+      this.tool(alias(this.epoch,record.toolCallId),String(record.toolName??'tool'),phase,
+        phase==='end'?record.isError?'failed':'completed':'running',
+        Number.isSafeInteger(record.durationMs)?{duration_ms:record.durationMs}:{});
       return;
     }
-    if (!block || this.incomplete) return;
-    const prior = this.blocks.get(block);
-    const valid = event === 'content.started' ? !prior : prior && prior.value.type === payload.type;
-    if (!this.active || !valid) {
-      this.incomplete = true;
+    const u=assistantUpdate(record);
+    if(!u)return;
+    if(u.type==='start'){this.stream=randomUUID();return}
+    const match=/^(text|thinking|toolcall)_(start|delta|end)$/.exec(String(u.type));
+    if(!match||!Number.isSafeInteger(u.contentIndex))return;
+    const id=alias(this.stream,u.contentIndex);
+    if(match[1]==='toolcall'){
+      if(row(u.toolCall))this.tool(id,String(u.toolCall.name??'tool'),'start','proposed');
       return;
     }
-    const next = updateBlock(block, prior, event, payload);
-    this.blockBytes += next.bytes - (prior?.bytes ?? 0);
-    if (this.blockBytes > MAX_BASELINE_BYTES || (!prior && this.blocks.size >= 1024)) {
-      this.blocks.clear();
-      this.incomplete = true;
-    } else this.blocks.set(block, next);
+    const append=match[2]==='delta',reasoning=match[1]==='thinking';
+    const text=append?u.delta:u.content;
+    if(match[2]==='end'&&text===undefined&&u.redacted!==true)return;
+    this.text(id,reasoning?'reasoning':'text',typeof text==='string'?text:'',append,reasoning&&(!allowThinking||u.redacted===true));
   }
-  private frames: { value: Row; bytes: number; toolId: string | undefined }[] = [];
-
-  push(record: PiRpcRecord, allowThinking: boolean): void {
-    if (['tool_execution_start','tool_execution_update','tool_execution_end'].includes(record.type) &&
-        typeof record.toolCallId === 'string' && record.toolCallId.length <= 1024) {
-      const end = record.type === 'tool_execution_end';
-      const stream = alias(this.epoch, record.toolCallId);
-      this.append({ epoch: this.epoch, revision: String(++this.revision), stream_id: stream, message_id: stream,
-        index: 0, kind: 'tool.execution', payload: { call_id: stream, name: String(record.toolName).slice(0, 256),
-          phase: record.type, status: !end ? 'running' : record.isError ? 'failed' : 'completed',
-          ...(Number.isSafeInteger(record.durationMs) ? { duration_ms: record.durationMs } : {}) } }, undefined, record.toolCallId);
-      return;
-    }
-    const u = assistantUpdate(record);
-    if (!u) return;
-    const kind = String(u.type);
-    let payload: Row = {};
-    let block: string | undefined;
-    let event: string;
-    if (kind === 'start') {
-      this.stream = randomUUID();
-      this.index = 0;
-      event = 'stream.started';
-    } else if (kind === 'done' || kind === 'error') {
-      event = 'stream.ended';
-      payload = { state: kind === 'done' ? 'pending_commit' : 'interrupted' };
-    } else {
-      const match = /^(text|thinking|toolcall)_(start|delta|end)$/.exec(kind);
-      if (!match || !Number.isSafeInteger(u.contentIndex)) return;
-      block = alias(this.stream, u.contentIndex);
-      const type = match[1] === 'thinking' ? 'reasoning' : match[1] === 'toolcall' ? 'tool_call' : 'text';
-
-      event = match[2] === 'start' ? 'content.started' : match[2] === 'end' ? 'content.completed' : 'content.delta';
-      payload = { type };
-      if (type === 'reasoning' && (!allowThinking || u.redacted === true)) {
-        payload.availability = ['restricted'];
-      } else if (type === 'tool_call') {
-        payload.arguments_state = 'restricted';
-        if (row(u.toolCall) && typeof u.toolCall.name === 'string') payload.name = u.toolCall.name;
-      } else if (typeof u.delta === 'string') payload.text = u.delta;
-      else if (typeof u.content === 'string') payload.text = u.content;
-    }
-    const value: Row = { epoch: this.epoch, revision: String(++this.revision), stream_id: this.stream,
-      message_id: this.stream, index: this.index++, kind: event, payload, ...(block ? { block_id: block } : {}) };
-    this.append(value, block);
-  }
-
-  private append(value: Row, block?: string, toolId?: string) {
-    let bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
-    if (bytes > 250000) {
-      this.incomplete = true;
-      value.kind = 'stream.gap';
-      value.payload = { reason: 'payload_too_large' };
-      bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
-    }
-    if (value.kind !== 'stream.gap') this.capture(String(value.kind), block, value.payload as Row);
-    this.frames.push({ value, bytes, toolId });
-    this.bytes += bytes;
-    while (this.bytes > 1048576 || this.frames.length > 1024) this.bytes -= this.frames.shift()!.bytes;
-  }
-
-  baseline(): Row {
-    if (this.incomplete) throw new Rejection('stale_cursor');
-    const active = this.active ? [{ stream_id: this.stream, message_id: this.stream, next_index: this.index,
-      blocks: [...this.blocks.values()].map(block => ({ ...block.value })) }] : [];
-    const result = { epoch: this.epoch, revision: String(this.revision), active };
-    if (jsonBytes(result) > MAX_BASELINE_BYTES) throw new Rejection('payload_too_large');
-    return result;
-  }
-
-  pull(body: Row, binding?: string): Row {
-    if (typeof body.after !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(body.after)) throw new Rejection('invalid_request');
-    const after = Number(body.after);
-    if (body.epoch !== this.epoch || !Number.isSafeInteger(after) || after < this.revision - this.frames.length ||
-        after > this.revision) throw new Rejection('stale_cursor');
-    const frames: Row[] = [];
-    let bytes = 2;
-    const max = Math.min(Number(body.max_bytes ?? 262144), 262144);
-    for (let i = after - (this.revision - this.frames.length); i < this.frames.length; i++) {
-      const f = this.frames[i]!;
-      bytes += f.bytes;
-      if (bytes > max || frames.length === Math.min(Number(body.limit ?? 64), 256)) {
-        if (!frames.length) throw new Rejection('payload_too_large');
-        break;
-      }
-      // History aliases tool IDs per binding. Scope live IDs the same way
-      // at read time, without mutating the window shared by other bindings.
-      if (binding && f.toolId && row(f.value.payload)) {
-        frames.push({ ...f.value, payload: { ...f.value.payload, call_id: alias(binding, 'tool', f.toolId) } });
-      } else frames.push(f.value);
-    }
-    return { epoch: this.epoch, frames, next: String(after + frames.length), has_more: after + frames.length < this.revision };
-  }
-}
-
-const MAX_BASELINE_BYTES = 256 * 1024;
-
-interface PreviewBlock {
-  value: Row;
-  bytes: number;
-  lastUnit: string;
-}
-
-function jsonBytes(value: Row | string): number {
-  return Buffer.byteLength(JSON.stringify(value));
-}
-
-function updateBlock(id: string, previous: PreviewBlock | undefined, event: string, payload: Row): PreviewBlock {
-  const { text, name } = payload;
-  // Withheld tool deltas can advance the stream without changing its visible state.
-  if (previous && text === undefined && name === undefined) return previous;
-  if (event === 'content.delta' && typeof previous?.value.text === 'string' && typeof text === 'string') {
-    if (!text) return previous;
-    // A surrogate pair split across frames encodes differently from two lone surrogates.
-    // Recount just the join and the new fragment, never the growing prefix.
-    const added = jsonBytes(previous.lastUnit + text) - jsonBytes(previous.lastUnit);
-    return {
-      value: { ...previous.value, text: previous.value.text + text },
-      bytes: previous.bytes + added,
-      lastUnit: text.slice(-1)
-    };
-  }
-  const value: Row = { ...previous?.value, ...payload, id };
-  return { value, bytes: jsonBytes(value), lastUnit: typeof text === 'string' ? text.slice(-1) : '' };
 }

@@ -39,43 +39,29 @@ function unpack(stream: unknown): Row[] {
   return [...blocks.entries()].map(([position, value]) => ({ ...value, position }));
 }
 
-export class DshWindow {
-  readonly epoch = randomUUID();
-  readonly controller = new AbortController();
-  private seq = 0;
-  private nativeRevision = 0;
-  private next = 0;
-  private stream?: string;
-  private frames: { frame: Row; bytes: number }[] = [];
-  private size = 0;
-  private timer?: NodeJS.Timeout;
-
-  constructor(readonly scope: string) { this.touch(); }
-
-  touch(): void {
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.close(), 60000);
-    this.timer.unref();
-  }
-  close(): void {
-    clearTimeout(this.timer);
-    this.controller.abort();
-    this.frames = [];
-  }
-  start(snapshot: unknown): Row {
-    if (!row(snapshot) || !row(snapshot.assistantStream)) throw new Rejection('unsupported_capability');
-    const active = snapshot.assistantStream.activeAttempt;
-    this.nativeRevision = index(snapshot.assistantStream.revision);
-    const result: Row = { epoch: this.epoch, revision: '0', active: [] };
-    if (row(active)) {
-      if (typeof active.attemptId !== 'string') return stale();
-      this.stream = alias(this.scope, 'stream', active.attemptId);
-      this.next = index(active.nextIndex);
-      const blocks = unpack(active.stream).map(({ position, ...v }) => ({ ...v, id: alias(this.stream, position) }));
-      result.active = [{ stream_id: this.stream, message_id: this.stream, next_index: this.next + 1, blocks }];
-      if (Buffer.byteLength(JSON.stringify(result)) > 262144) throw new Rejection('payload_too_large');
+import {TurnWindow,idle} from './live-window.js';
+export class DshWindow extends TurnWindow{
+  readonly controller=new AbortController();
+  private nativeRevision=0;
+  private next=0;
+  private stream?:string;
+  constructor(readonly scope:string){super(randomUUID(),randomUUID())}
+  override close(){super.close();this.controller.abort()}
+  start(snapshot:unknown):Row{
+    if(!row(snapshot)||!row(snapshot.assistantStream))throw new Rejection('unsupported_capability');
+    const active=snapshot.assistantStream.activeAttempt;
+    this.nativeRevision=index(snapshot.assistantStream.revision);
+    if(!row(active))return idle();
+    if(typeof active.attemptId!=='string')return stale();
+    this.stream=alias(this.scope,'stream',active.attemptId);
+    this.attempt=this.stream;this.turn=alias(this.scope,active.turn);
+    this.next=index(active.nextIndex);
+    for(const v of unpack(active.stream)){
+      const id=alias(this.stream,v.position);
+      if(v.type==='text'||v.type==='reasoning')this.text(id,v.type,String(v.text??''),false,!!v.availability);
+      else this.tool(id,String(v.name??'tool'),'start','proposed');
     }
-    return result;
+    return this.baseline();
   }
   async pump(iterator: AsyncIterator<unknown>): Promise<void> {
     try {
@@ -94,7 +80,7 @@ export class DshWindow {
     if (!row(f) || typeof f.attemptId !== 'string' || index(f.revision) !== ++this.nativeRevision) return stale();
     const stream = alias(this.scope, 'stream', f.attemptId);
     if (f.type === 'start') {
-      this.stream = stream;
+      this.stream = stream;this.attempt=stream;this.turn=alias(this.scope,f.turn);
       this.next = 0;
     } else if (this.stream !== stream || index(f.index) !== this.next) return stale();
     let kind = 'stream.started';
@@ -149,31 +135,15 @@ export class DshWindow {
         default: return stale();
       }
     } else if (f.type !== 'start') return stale();
-    const frame: Row = { epoch: this.epoch, revision: String(++this.seq), stream_id: stream, message_id: stream,
-      index: f.type === 'start' ? 0 : n + 1, kind, payload, ...(block ? { block_id: block } : {}) };
-    const bytes = Buffer.byteLength(JSON.stringify(frame)) + 1;
-    if (bytes > 256000) return stale();
-    this.size += bytes;
-    this.frames.push({ frame, bytes });
-    while (this.size > 1048576 || this.frames.length > 1024) this.size -= this.frames.shift()!.bytes;
-  }
-  pull(request: Row): Row {
-    const after = Number(request.after);
-    const start = this.seq - this.frames.length;
-    if (this.controller.signal.aborted || this.epoch !== request.epoch || !Number.isSafeInteger(after) ||
-        after < start || after > this.seq) return stale();
-    this.touch();
-    const frames: Row[] = [];
-    let size = 2;
-    const max = Math.min(256000, Number(request.max_bytes ?? 256000));
-    for (const { frame, bytes } of this.frames.slice(after - start, after - start + Math.min(256, Number(request.limit ?? 64)))) {
-      size += bytes;
-      if (size > max) {
-        if (!frames.length) throw new Rejection('payload_too_large');
-        break;
-      }
-      frames.push(frame);
+    if(f.type==='end'){
+      this.close();return;
     }
-    return { epoch: this.epoch, frames, next: String(after + frames.length), has_more: after + frames.length < this.seq };
+    if(!block)return;
+    if(payload.type==='text'||payload.type==='reasoning'){
+      this.text(block,payload.type,String(payload.text??''),kind==='content.delta',!!payload.availability);
+    }else if(payload.type==='tool_call'&&row(f.chunk)){
+      const call=row(f.chunk.block)?f.chunk.block:f.chunk;
+      this.tool(block,String(call.name??'tool'),'start','proposed');
+    }
   }
 }

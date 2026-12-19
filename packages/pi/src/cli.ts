@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { isSafeId } from './canonical.js';
 import { HostError } from './errors.js';
 import { PiHostService, type PiHostConfig, type WorkspaceConfig } from './host.js';
-import { resolvePiPackageEntry } from './pi/discovery.js';
+import { packageIdentity, resolvePiPackageEntry } from './pi/discovery.js';
 import { LocalHostServer } from './server.js';
 import type { AdapterStatus } from './protocol.js';
 
@@ -244,6 +244,7 @@ function defaultPiCli(options: ServeOptions): string {
 }
 
 export async function startServe(options: ServeOptions): Promise<RunningServe> {
+  await packageIdentity(options.piPackage??resolvePiPackageEntry(),defaultPiCli(options));
   const token = await readToken(options.tokenFile);
   const config: PiHostConfig = {
     workspaces: options.workspaces.map((workspace) => ({

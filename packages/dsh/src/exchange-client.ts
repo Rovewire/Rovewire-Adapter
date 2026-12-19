@@ -7,7 +7,7 @@ import type { RemoteUiSettingsController } from './remote-ui.js';
 
 type Fields = Record<string, JsonValue>;
 type Session = { host: string; workspace: string; handle: string; title: string; mode: 'continue' | 'read' };
-type Open = { epoch: string; features: Set<string>; preview?: SessionPreview; live: boolean; scope: string; target: Fields; session: Session; mode: string;
+type Open = {head:string;current:Fields;epoch:string; features: Set<string>; preview?: SessionPreview; live: boolean; scope: string; target: Fields; session: Session; mode: string;
   uploads: Map<string, string>; resources: Map<string, string> };
 
 function string(value: unknown): string {
@@ -49,17 +49,17 @@ function render(events: Fields[]): Fields[] {
     if (typeof p.task_id === 'string') location.taskId = p.task_id;
     if (e.kind === 'message.committed') {
       location.messageId = p.message_id ?? '';
-      location.revision = p.revision ?? '';
+      location.revision = e.entity_revision ?? '';
       const role = p.role === 'user' ? 'user' : 'agent';
-      const parts = records(p.content);
+      const parts = records(p.blocks);
       const text = parts.map(part => {
-        if (part.type === 'text') return stringOrEmpty(part.text);
-        if (part.type === 'image') return '[Image]';
-        if (part.type === 'file') return '[File]';
-        if (part.type === 'tool_call' || part.type === 'reasoning') return '';
+        if (part.kind === 'text') return stringOrEmpty(part.text);
+        if (part.kind === 'image') return '[Image]';
+        if (part.kind === 'file') return '[File]';
+        if (part.kind === 'tool_call' || part.kind === 'reasoning') return '';
         return '[Unavailable]';
       }).join('');
-      for (const part of parts) if (part.type === 'reasoning' && typeof part.text === 'string') {
+      for (const part of parts) if (part.kind === 'reasoning' && typeof part.text === 'string') {
         rows.push({ ...location, kind: 'reasoning', text: part.text });
       }
       if (text || !parts.length) rows.push({ ...location, kind: role, text: text || '[Unavailable]' });
@@ -74,9 +74,10 @@ function stringOrEmpty(value: unknown): string { return typeof value === 'string
 
 /** Optional recent-window panel. It never acknowledges an ephemeral UI read as a durable replica. */
 export class ExchangePanel {
-  readonly revision = 2;
+  readonly revision = 3;
   readonly #client: ExchangeClient;
   readonly #targets = new Map<string, Session>();
+  readonly #epochs=new Map<string,string>();
   readonly #workspaces = new Map<string, { host: string; workspace: string }>();
   readonly #open = new Map<string, Open>();
   #route?: { scope: string; token: string; changed: boolean };
@@ -89,8 +90,8 @@ export class ExchangePanel {
     const session = await this.#client.gateway.connect();
     const scope = dshSubmissionScope(session);
     if (!scope) throw new GatewayError('authentication', 'Missing authenticated endpoint pair');
-    const r2 = session.capabilities.includes('host_session_v1_r2');
-    if (!r2) {
+    const r3 = session.capabilities.includes('host_session_v1_r3');
+    if (!r3) {
       throw new GatewayError('unsupported_capability', 'Session protocol is unavailable');
     }
     if (this.#route?.scope === scope) return this.#route;
@@ -120,6 +121,7 @@ export class ExchangePanel {
     const sessions = [];
     for (const hostInfo of records(description.hosts)) {
       const host = string(hostInfo.host_ref);
+      this.#epochs.set(host,string(hostInfo.profile_epoch));
       let page: string | undefined;
       const seen = new Set<string>();
       do {
@@ -131,17 +133,14 @@ export class ExchangePanel {
           const id = JSON.stringify([host, workspace]);
           if (workspaces.has(id)) continue;
           workspaces.set(id, { host, workspace });
-          const dirs = Array.isArray(w.directions) ? w.directions : [];
-          groups.push({ id, label: host + ' / ' + workspace, canRead: dirs.includes('read'),
-            canContinue: dirs.includes('continue'), canCreate: dirs.includes('create') });
+          const features=fields(hostInfo.operations);
+          groups.push({id,label:host+' / '+string(w.label),canRead:true,canContinue:true,canCreate:fields(features['session.create']).enabled===true});
         }
         for (const item of records(data.sessions)) {
           const handle = string(item.native_handle);
           const workspace = string(item.workspace_id);
-          const dirs = available.find(w => w.workspace_id === workspace)?.directions;
-          if (!Array.isArray(dirs) || !dirs.includes('read')) continue;
           const title = stringOrEmpty(item.title) || 'Session';
-          targets.set(handle, { host, workspace, handle, title, mode: !item.read_only && dirs.includes('continue') ? 'continue' : 'read' });
+          targets.set(handle, { host, workspace, handle, title, mode: item.read_only===false ? 'continue' : 'read' });
           sessions.push({ sessionId: handle, title, deviceId: host, workspaceId: JSON.stringify([host, workspace]),
             pending: item.state === 'busy' });
         }
@@ -158,7 +157,7 @@ export class ExchangePanel {
     for (const [k, v] of targets) this.#targets.set(k, v);
     for (const [k, v] of workspaces) this.#workspaces.set(k, v);
     return { sessionRoute, device: { id: scope, label: 'Rovewire', workspaces: groups }, presets: [], settings,
-      r2Sessions: true, hostStatus: { kind: 'ready' }, sessions };
+      r3Sessions: true, hostStatus: { kind: 'ready' }, sessions };
   }
 
   async action(body: Record<string, unknown>): Promise<object> {
@@ -176,23 +175,22 @@ export class ExchangePanel {
       if (body.type === 'create') {
         const w = this.#workspaces.get(string(fields(body.selection).workspaceId));
         if (!w) throw new GatewayError('not_found', 'Unknown workspace');
-        opened = await this.#client.call('session.create', { host_ref: w.host, workspace_id: w.workspace }, { profile: {} }, undefined, scope);
-        key = string(fields(opened.session).session_id);
+        opened = await this.#client.call('session.create', { host_ref: w.host, workspace_id: w.workspace }, {profile:{}},undefined,scope,{profile_epoch:this.#epochs.get(w.host)!});
+        key = string(fields(opened.session).native_handle);
         session = { ...w, handle: key, title: 'Session', mode: 'continue' };
       } else {
         const selection = this.#targets.get(key);
         if (!selection) throw new GatewayError('not_found', 'Unknown session');
         session = selection;
         opened = await this.#client.call('session.bind', { host_ref: session.host, workspace_id: session.workspace },
-          { native_handle: key, mode: session.mode }, undefined, scope);
+          {native_handle:key,mode:session.mode},undefined,scope,{profile_epoch:this.#epochs.get(session.host)!});
       }
-      const binding = fields(opened.binding);
-      const submit = records(fields(binding.profile).features).find(f => f.name === 'message.submit');
-      const mode = Array.isArray(submit?.modes) ? string(submit.modes[0]) : 'read';
-      const target = { session_id: string(binding.session_id), binding_id: string(binding.binding_id) };
-      const live = records(fields(binding.profile).features).some(f => f.name === 'live.baseline');
-      const features = new Set(records(fields(binding.profile).features).map(f => string(f.name)));
-      const entry: Open = { epoch: string(fields(binding.profile).epoch), features, live, scope, target, session, mode, uploads: new Map(), resources: new Map() };
+      const binding=opened,profile=fields(opened.manifest);
+      const features=new Set(Object.entries(fields(profile.operations)).filter(([,value])=>fields(value).enabled).map(([name])=>name));
+      const mode=session.mode==='continue'&&features.has('message.submit')?'start':'read';
+      const target={session_id:string(binding.session_id),binding_id:string(binding.binding_id)};
+      const live=features.has('live.baseline');
+      const entry:Open={head:string(opened.head),current:{},epoch:string(profile.profile_epoch),features, live, scope, target, session, mode, uploads: new Map(), resources: new Map() };
       if (this.#route !== route) throw this.routeChanged();
       const view = await this.view(key, entry);
       if (this.#route !== route) throw this.routeChanged();
@@ -207,7 +205,13 @@ export class ExchangePanel {
     if (body.submissionSessionId !== undefined && body.submissionSessionId !== entry.target.session_id) {
       throw this.routeChanged();
     }
-    const call = (op: string, fields: Fields, id?: string) => this.#client.call(op, entry.target, fields, id, entry.scope);
+    const call=(op:string,input:Fields,id?:string)=>{
+      const match:Fields={profile_epoch:entry.epoch};
+      if(['command.invoke','session.fork','context.compact'].includes(op))match.head=entry.head;
+      if(op==='attempt.cancel')Object.assign(match,{attempt_id:input.attempt_id,turn_id:fields(entry.current.controls).turn_id});
+      if(op==='model.select')match.entity_revision=string(fields(entry.current.model).revision);
+      return this.#client.call(op,op==='request.lookup'?{}:entry.target,input,id,entry.scope,id?match:undefined);
+    };
     if (body.type === 'sync') return { status: 'ok', view: await this.view(key, entry) };
     if (body.type === 'history') {
       const result = await call('history.page', { before: string(body.before), through: string(body.through), limit: 50 });
@@ -216,7 +220,7 @@ export class ExchangePanel {
     if (body.type === 'models') return { status: 'ok', ...await call('model.list', body.page ? { page: string(body.page) } : {}) };
     if (body.type === 'inputCandidates') {
       const result = await call('input.candidates', { kind: string(body.kind), query: stringOrEmpty(body.query) });
-      return { status: 'ok', candidates: result.candidates };
+      return { status: 'ok', candidates: result.items };
     }
     if (scope !== body.submissionScope) throw new GatewayError('invalid_request', 'Session endpoints changed');
     if (body.type === 'controls' || body.type === 'interactions') {
@@ -278,7 +282,7 @@ export class ExchangePanel {
       const update: Fields = { action: string(body.action), item_id: string(body.itemId) };
       if (body.content !== undefined) update.content = records(body.content);
       return { status: 'ok', ...await this.#client.call('queue.update', entry.target, update, id, entry.scope,
-        { entity_revision: string(body.queueRevision) }) };
+        {profile_epoch:entry.epoch,queue_revision:string(body.queueRevision)}) };
     }
     if (body.type === 'compact') return { status: 'ok', ...await call('context.compact',
       body.instructions === undefined ? {} : { instructions: string(body.instructions) }, id) };
@@ -291,12 +295,12 @@ export class ExchangePanel {
     }
     if (body.type === 'rename') {
       const result = await call('session.rename', { title: string(body.title) }, id);
-      entry.session.title = string(fields(result.session).title);
+      entry.session.title = string(result.title);
       return { status: 'ok', ...result };
     }
     if (body.type === 'resume') return { status: 'ok', ...await call('session.resume', {}, id) };
     if (body.type === 'selectModel') return { status: 'ok',
-      ...await call('model.select', { scope: 'session', model: fields(body.model) }, id) };
+      ...await call('model.select', {scope:'session',...fields(body.model)}, id) };
     if (body.type === 'fork') return { status: 'ok',
       ...await call('session.fork', { anchor: fields(body.anchor), allow_migration: false }, id) };
     if (body.type === 'cancel') return { status: 'ok',
@@ -311,28 +315,30 @@ export class ExchangePanel {
           resource_id: string(entry.resources.get(tag)) });
       }
       const mode = body.mode === undefined ? entry.mode : string(body.mode);
-      const match = body.attemptId === undefined ? undefined : { attempt_id: string(body.attemptId) };
+      const match={profile_epoch:entry.epoch,head:entry.head,...(body.attemptId===undefined?{}:{attempt_id:string(body.attemptId),turn_id:string(fields(entry.current.controls).turn_id)})};
       receipt = await this.#client.call('message.submit', entry.target, { client_message_id: id, mode, content }, id, entry.scope, match);
     } else if (body.type === 'recoverTurn') {
       const lookup = await call('request.lookup', { original_request_id: id });
       if (!lookup.found) return { status: 'error', receiptMissing: true, code: 'not_found', message: 'Receipt unavailable' };
-      const outcome = fields(lookup.outcome);
+      const outcome=lookup;
       if (outcome.error) {
         const reason = fields(outcome.error);
         return { status: 'error', code: reason.code, message: reason.message, settled: reason.effect === 'none' };
       }
       receipt = outcome;
     } else throw new GatewayError('unsupported_capability', 'Unsupported session operation');
-    const state = string(receipt.state);
+    receipt=fields(receipt.receipt);
+    const state=string(receipt.state);
     if (state === 'outcome_unknown') return { status: 'error', code: state, settled: false, message: state };
     if (['failed', 'cancelled'].includes(state)) return { status: 'error', code: state, settled: true, message: state };
-    return { status: 'ok', turnState: state, taskId: receipt.task_id, attemptId: receipt.attempt_id, settled: state === 'completed',
+    return { status: 'ok', turnState: state, taskId:receipt.entity_id, attemptId: receipt.attempt_id, settled: state === 'completed',
       ...(state === 'queued' ? { admittedOnly: true } : {}) };
   }
   private async view(key: string, entry: Open) {
     const call = (op: string, body: Fields) => this.#client.call(op, entry.target, body, undefined, entry.scope);
     const current = await call('state.read', {});
-    const projection = records(current.projections).find(p => p.key === 'session.state');
+    entry.head=string(current.head);entry.current=current;entry.epoch=string(current.profile_epoch);
+    const projection={key:'session.state',value:current.state};
     const busy = projection?.value === 'busy';
     if (entry.live) {
       // Binding starts the host's live window. After a pause, resume from a fresh
@@ -343,7 +349,7 @@ export class ExchangePanel {
         if (opening || (busy && !preview.hasBaseline)) {
           preview.baseline(await call('live.baseline', {}));
         }
-        if (busy) {
+        if (busy&&preview.hasBaseline) {
           preview.apply(await call('live.pull', { ...preview.position, limit: 256 }));
         } else {
           preview.pause();
@@ -358,14 +364,14 @@ export class ExchangePanel {
     for (const event of events) {
       if (event.kind === 'message.committed') {
         const message = fields(event.payload);
-        entry.preview?.commit(string(message.message_id), stringOrEmpty(message.stream_id));
+        entry.preview?.commit(string(message.message_id),...records(message.blocks).map(b=>string(b.block_id)));
       }
     }
     const rows = render(events);
-    return { kind: 'host', revision: 2, sessionId: key, workspaceId: entry.session.workspace,
+    return { kind: 'host', revision: 3, sessionId: key, workspaceId: entry.session.workspace,
       queue: current.queue, queueRevision: current.queue_revision,
-      projections: current.projections, pending: current.pending, next: data.next,
-      usage: events.filter(e => e.kind === 'usage.reported').map(e => e.payload),
+      projections:[projection], pending: current.pending, next: data.next,
+      usage: events.filter(e => e.kind === 'usage.updated').map(e => e.payload),
       confirmedCursor: string(data.cut), partial: data.has_more === true, rows, tasks: [], drafts: busy ? entry.preview?.drafts() ?? [] : [], runningTools: [],
       running: busy || projection?.value === 'waiting' };
   }

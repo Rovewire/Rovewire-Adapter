@@ -4,7 +4,7 @@ import type { LocalExchange, Row } from '../src/session-exchange.js';
 import { PiDialogs } from '../src/pi/dialogs.js';
 
 const request = (body: Row): LocalExchange => ({
-  op: 'interaction.respond', method: 'host_exchange', revision: 2, request_id: 'request',
+  op: 'interaction.respond', method: 'host_exchange', revision: 3, request_id: 'request',
   target: { session_id: 's', workspace_id: 'w', binding_id: 'b' }, body,
 });
 

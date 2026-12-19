@@ -12,7 +12,7 @@ export class PiDialogs {
     if (!attempt || record.type !== 'extension_ui_request' || !string(record.id) || !record.id ||
         !string(record.title) || typeof record.method !== 'string' || !['confirm','select','input','editor'].includes(record.method)) return;
     this.prune(attempt);
-    if (this.open.size >= 32 || this.open.has(record.id)) return;
+    if (this.open.size >= 16 || this.open.has(record.id)) return;
     const kind = record.method;
     const options = record.options;
     if (kind === 'select' && (!Array.isArray(options) || !options.length || options.length > 256 || !options.every(string) ||
@@ -39,7 +39,9 @@ export class PiDialogs {
     this.prune(attempt);
     return [...this.open.values()].map(d => {
       const { nonce, ...view } = d.view;
-      return { ...view, interaction_id: alias(scope, nonce) };
+      return {kind:view.kind,revision:view.revision,state:'open',scope:'once',deadline:view.deadline,
+        attempt_id:view.attempt_id,is_blocking:true,available_decisions:['cancel'],prompt:[view.title,view.reason].filter(Boolean).join(' '),
+        ...(view.choices?{choices:view.choices}:{}),interaction_id:alias(scope,nonce)};
     });
   }
 

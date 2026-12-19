@@ -1,4 +1,5 @@
 export type HostErrorCode =
+  | 'invalid_host_binary'
   | 'authentication'
   | 'revoked'
   | 'grant_denied'

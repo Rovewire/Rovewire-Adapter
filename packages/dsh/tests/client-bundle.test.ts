@@ -538,7 +538,7 @@ for (const op of ['open', 'create'] as const) {
         createDshMutationSender: () => () => ({}), createBinding: () => ({ project() {}, release() {} }),
         async fetch() {
           const data = gateway === 'ready'
-            ? { gateway, linked: true, sessionRoute: route, device: { id: 'worker' }, r2Sessions: true }
+            ? { gateway, linked: true, sessionRoute: route, device: { id: 'worker' }, r3Sessions: true }
             : { gateway };
           return { ok: true, json: async () => data };
         },
@@ -625,7 +625,7 @@ async function selectionStore() {
       project() {}, release() { releases.push(sessionId); }, submit() { return sessionId; },
     }),
     async fetch() {
-      return { ok: true, json: async () => ({ gateway: 'ready', linked: true, r2Sessions: true }) };
+      return { ok: true, json: async () => ({ gateway: 'ready', linked: true, r3Sessions: true }) };
     },
     action: () => new Promise(resolve => replies.push(resolve)),
   });

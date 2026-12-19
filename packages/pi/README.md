@@ -8,7 +8,7 @@ discovers existing Pi sessions, opens them by native session ID, projects Pi
 transcript entries into Rovewire events, and submits serial turns through Pi's
 RPC mode.
 
-The local library and `pi-rovewire serve` use an authenticated loopback command envelope with revision 2. The Gateway verifies the R2 connector handshake. The independent `adapter_lifecycle_v1` notifications continue to control link availability.
+The local library and `pi-rovewire serve` use an authenticated loopback command envelope with revision 2. The Gateway verifies the R3 connector handshake. The independent `adapter_lifecycle_v1` notifications continue to control link availability.
 
 ## What works locally
 
@@ -247,7 +247,7 @@ model.
 - **Lease limitation.** The session lease is an advisory file under `stateDir`.
   It protects against a second adapter using the same state directory, not
   against an external Pi process: Pi has no session-file lock, and the adapter
-  cannot observe external occupancy. The R2 catalog marks a session writable only for the creating connector and peer. The low-level local API supports an
+  cannot observe external occupancy. The R3 catalog marks a session writable only for the creating connector and peer. The low-level local API supports an
   explicit `operator_closed` attestation. It cannot prove terminal occupancy. Do not use it to claim a running process.
   Takeover is a single-winner rename, and a lease is only taken over when the
   owner is the same service instance or the recorded PID is gone; a stale
@@ -324,7 +324,7 @@ point-in-time snapshot. A turn accepts up to five distinct references and
 prompt. Imported conversation history displays the prompt with readable
 references and omits the expanded reference block.
 
-The Gateway requires `host_session_v1_r2` and sends session exchanges at revision 2. The private Pi executor receives verified attachments on its normal submit command. It verifies file paths, lengths and SHA-256 before native use.
+The Gateway requires `host_session_v1_r3` and sends session exchanges at revision 2. The private Pi executor receives verified attachments on its normal submit command. It verifies file paths, lengths and SHA-256 before native use.
 
 ## Repository layout
 

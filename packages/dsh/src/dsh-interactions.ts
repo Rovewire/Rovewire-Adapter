@@ -3,6 +3,7 @@ import { alias, Rejection, row, type LocalExchange, type Row } from './session-e
 
 interface Owner {
   key: string;
+  claim:string;
   until: number;
 }
 type Listener = (request: Row, next: () => Promise<unknown>) => Promise<unknown>;
@@ -22,8 +23,8 @@ function questions(request: Row): Row[] | undefined {
       options.push({ id: String(options.length), label: item.label,
         ...(typeof item.description === 'string' ? { description: item.description } : {}) });
     }
-    result.push({ id: q.id, text: q.question, multiple: q.multiSelect === true, allow_custom: true, options,
-      ...(typeof q.detail === 'string' ? { detail: q.detail } : {}), ...(typeof q.header === 'string' ? { header: q.header } : {}) });
+    result.push({ id: q.id, text: q.question, is_secret:false,multiple: q.multiSelect === true, allow_custom: true, options,
+      ...(typeof q.header === 'string' ? { header: q.header } : {}) });
   }
   return result;
 }
@@ -33,7 +34,7 @@ function answer(view: Row, body: Row): unknown {
   if (view.kind === 'approval') {
     if (body.answers !== undefined) return invalid();
     if (body.decision === 'allow_once') return 'allowed-once';
-    if (body.decision === 'reject') return 'rejected';
+    if (body.decision === 'decline') return 'rejected';
     if (body.decision === 'cancel') return 'cancelled';
     return invalid();
   }
@@ -56,7 +57,7 @@ function answer(view: Row, body: Row): unknown {
   }) };
 }
 
-/** One short exclusive response lease per session, acquired only by an explicit authorized read. */
+/** One short exclusive response lease per session, acquired only by an explicit authorized claim. */
 export class DshInteractions {
   private owners = new Map<string, Owner>();
   private pending = new Map<string, Pending>();
@@ -68,7 +69,7 @@ export class DshInteractions {
       const id = row(agent) && row(agent.session) ? agent.session.id : undefined;
       if (typeof id !== 'string' || this.current(id) !== agent) return next();
       const owner = this.owners.get(id);
-      if (!owner || owner.until <= Date.now() || this.pending.size >= 64 || (row(req.wait) && req.wait.timed)) return next();
+      if (!owner || owner.until <= Date.now() || this.pending.size >= 64 ||req.intent!==undefined||[...this.pending.values()].filter(v=>v.owner===owner).length>=16|| (row(req.wait) && req.wait.timed)) return next();
       const signal = req.signal instanceof AbortSignal ? req.signal : undefined;
       if (signal?.aborted) return next();
       const qs = kind === 'question' ? questions(req) : undefined;
@@ -76,10 +77,8 @@ export class DshInteractions {
       const handle = randomUUID();
       const deadline = owner.until;
       const view: Row = { interaction_id: handle, revision: '1', kind, state: 'open', deadline: String(deadline),
-        scope: { duration: 'once', ...(kind === 'approval' ? { tool: req.toolName, actions: ['allow_once','reject','cancel'] } : {}) },
-        ...(qs ? { questions: qs } : {}),
-        ...(typeof req.reason === 'string' ? { reason: req.reason } : {}),
-        ...(row(req.displayReason) && typeof req.displayReason.en === 'string' ? { display_reason: req.displayReason.en } : {}),
+        scope:'once',is_blocking:true,available_decisions:kind==='approval'?['allow_once','decline','cancel']:[],
+        ...(qs?{questions:qs}:{}),prompt:[req.toolName,req.reason].filter(v=>typeof v==='string').join(' '),
         ...(typeof req.callId === 'string' ? { call_id: alias(owner.key, req.callId) } : {}) };
       if (Buffer.byteLength(JSON.stringify(view)) > 32768) return next();
       return new Promise<unknown>((resolve, reject) => {
@@ -101,18 +100,29 @@ export class DshInteractions {
     };
   }
 
-  read(peer: string, x: LocalExchange): Row[] {
+  claim(peer:string,x:LocalExchange){
     const key = alias(peer, x.target.binding_id);
     const id = x.target.session_id;
     for (const [k, o] of this.owners) if (o.until <= Date.now()) {
       this.owners.delete(k);
       for (const p of this.pending.values()) if (p.owner === o) p.finish();
     }
-    const owner = this.owners.get(id) ?? { key, until: 0 };
+    const owner = this.owners.get(id) ?? { key, claim:randomUUID(),until:0 };
     if (owner.key !== key) throw new Rejection('session_busy');
     if (!this.owners.has(id) && this.owners.size >= 64) throw new Rejection('rate_limited');
     owner.until = Date.now() + 60000;
     this.owners.set(id, owner);
+    return {claim_id:owner.claim,expires_at:String(owner.until)};
+  }
+  peek(id:string){
+    const owner=this.owners.get(id);
+    if(!owner||owner.until<=Date.now())return [];
+    return [...this.pending.values()].filter(p=>p.owner===owner&&p.verify()).map(p=>p.view);
+  }
+  read(peer:string,x:LocalExchange){
+    const owner=this.owners.get(x.target.session_id);
+    if(!owner||owner.key!==alias(peer,x.target.binding_id)||x.body.claim_id!==owner.claim||owner.until<=Date.now())
+      throw new Rejection('interaction_expired');
     return [...this.pending.values()].filter(p => p.owner === owner && p.verify()).map(p => p.view);
   }
 
@@ -120,11 +130,11 @@ export class DshInteractions {
     const id = x.body.interaction_id;
     const p = typeof id === 'string' ? this.pending.get(id) : undefined;
     if (!p || p.owner.key !== alias(peer, x.target.binding_id) || p.owner !== this.owners.get(x.target.session_id) ||
-        p.owner.until <= Date.now() || !p.verify()) throw new Rejection('interaction_expired');
-    if (x.body.revision !== p.view.revision) throw new Rejection('stale_revision');
-    const value = answer(p.view, x.body);
+        x.body.claim_id!==p.owner.claim||p.owner.until <= Date.now() || !p.verify()) throw new Rejection('interaction_expired');
+    if (x.if_match?.interaction_revision!==p.view.revision||x.body.revision !== p.view.revision) throw new Rejection('stale_revision');
+    const value = answer(p.view, row(x.body.answer)?x.body.answer:invalid());
     p.finish(value);
-    return { receipt: { receipt_id: x.request_id, entity_id: id, state: 'completed' } };
+    return { receipt: { receipt_id: x.request_id, entity_id:id,state:'completed',effect:'applied' } };
   }
 
   close() {

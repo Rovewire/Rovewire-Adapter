@@ -254,6 +254,8 @@ export class PiRpcProcess extends EventEmitter {
     return data.models.map(({ provider, id }) => ({ provider, model_id: id }));
   }
 
+  async selectThinking(level:string){await this.command({type:'set_thinking_level',level},15000)}
+
   async selectModel(provider: string, modelId: string): Promise<void> {
     await this.command({ type: 'set_model', provider, modelId }, 15000);
   }

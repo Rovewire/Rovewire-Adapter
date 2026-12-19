@@ -11,5 +11,8 @@ coverage/
 .DS_Store
 Thumbs.db
 
-# Generated from the shared R2 implementation before TypeScript compilation.
+# Generated from the shared R3 implementation before TypeScript compilation.
 /packages/*/src/session-exchange.ts
+/packages/*/src/contract-data.ts
+/packages/*/src/manifest.ts
+/packages/*/src/live-window.ts

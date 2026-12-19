@@ -32,7 +32,7 @@ export const GATEWAY_ALPN = 'rovewire/gateway/1';
 export const GATEWAY_PROTOCOL = 'rovewire.gateway';
 /** Wire revisions this build understands. */
 export const GATEWAY_PROTOCOL_VERSIONS: readonly number[] = [1];
-export const GATEWAY_CAPABILITIES: readonly string[] = ['host_session_v1_r2'];
+export const GATEWAY_CAPABILITIES: readonly string[] = ['host_session_v1_r3'];
 export const GATEWAY_OPTIONAL_CAPABILITIES: readonly string[] = [];
 /** Hello and negotiation reply frame cap (bytes). */
 export const HELLO_FRAME_LIMIT = 16 * 1024;
@@ -387,16 +387,16 @@ export interface HelloAck {
 /**
  * Build the Hello offer.
  *
- * @param capabilities - names to require; host_session_v1_r2 must be among them.
+ * @param capabilities - names to require; host_session_v1_r3 must be among them.
  * @param optional - names offered but not required.
- * @throws {GatewayError} unsupported_capability when the offer omits host_session_v1_r2.
+ * @throws {GatewayError} unsupported_capability when the offer omits host_session_v1_r3.
  */
 export function encodeHello(
   capabilities: readonly string[] = GATEWAY_CAPABILITIES,
   optional: readonly string[] = [],
 ): string {
-  if (!capabilities.includes('host_session_v1_r2')) {
-    throw new GatewayError('unsupported_capability', 'A Gateway link requires the host_session_v1_r2 capability');
+  if (!capabilities.includes('host_session_v1_r3')) {
+    throw new GatewayError('unsupported_capability', 'A Gateway link requires the host_session_v1_r3 capability');
   }
   return JSON.stringify({ revision: '1', required: [...capabilities], optional: [...optional] });
 }
@@ -433,7 +433,7 @@ export function decodeHelloAck(
     throw new GatewayError('invalid_request', 'Hello reply body must be an array of names');
   }
   const accepted = body as string[];
-  if (!accepted.includes('host_session_v1_r2')) throw new GatewayError('unsupported_capability', 'Missing R2 capability');
+  if (!accepted.includes('host_session_v1_r3')) throw new GatewayError('unsupported_capability', 'Missing R3 capability');
   if (new Set(accepted).size !== accepted.length) {
     throw new GatewayError('protocol_error', 'Inconsistent Gateway selection');
   }
