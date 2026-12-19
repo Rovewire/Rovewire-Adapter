@@ -44,9 +44,9 @@
     "test": "npm run compile:tests && node --test \".test-dist/tests/**/*.test.js\"",
     "test:real": "npm run compile:tests && node --import ./tests/support/enable-real.mjs --test \".test-dist/tests/real-*.test.js\" .test-dist/tests/cli-real.test.js",
     "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json",
-    "prebuild": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\"",
-    "pretypecheck": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\"",
-    "precompile:tests": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\""
+    "prebuild": "node ../prepare.mjs",
+    "pretypecheck": "node ../prepare.mjs",
+    "precompile:tests": "node ../prepare.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0"

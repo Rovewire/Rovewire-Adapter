@@ -1,3 +1,4 @@
+import {capabilities} from '../src/dsh-host.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -83,11 +84,11 @@ test('the authenticated DSH adapter replays a stored admission on the original I
       close,
       async submit(requestId: string) {
         const command = { op: 'host_exchange', exchange: {
-          method: 'host_exchange', revision: 2, op: 'message.submit', request_id: requestId,
-          target: { session_id: 'test-session', binding_id: 'bound', workspace_id: 'ws' },
-          body: { client_message_id: 'echo', mode: 'queue', content: [{id:'t',type:'text',text:'same text'}] },
+          method: 'host_exchange', revision: 3, op: 'message.submit', request_id: requestId,
+          target: { session_id: 'test-session', binding_id:'bound'},route:{workspace_id:'ws',mode:'continue'},if_match:{profile_epoch:capabilities().profile_epoch,head:'0'},
+          body: { client_message_id: 'echo', mode: 'start', content: [{id:'t',type:'text',text:'same text'}] },
         }};
-        const frame = Buffer.from(JSON.stringify({token, peer:'b'.repeat(64), revision:2, command}));
+        const frame = Buffer.from(JSON.stringify({token, peer:'b'.repeat(64), revision:3, command}));
         const length = Buffer.alloc(4);
         length.writeUInt32BE(frame.length);
         const socket = connect({ port, host: '127.0.0.1' });

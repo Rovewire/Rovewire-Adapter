@@ -11,10 +11,10 @@ import { ConfigError, resolveConfig } from '../src/index.js';
 
 const IDENTITY = 'ab'.repeat(32);
 
-test('setup uses R2 only', () => {
+test('setup uses R3 only', () => {
   const config = resolveConfig({});
   assert.equal(config.transport, 'gateway');
-  assert.deepEqual(config.capabilities, ['host_session_v1_r2']);
+  assert.deepEqual(config.capabilities, ['host_session_v1_r3']);
   assert.equal(config.gatewayCommand, undefined);
   assert.equal(config.replicaPath, undefined);
 });
@@ -23,7 +23,7 @@ test('gateway mode requires a command and defaults to the Gateway capabilities',
   const config = resolveConfig({ transport: 'gateway', gatewayCommand: 'gateway-bridge' });
   assert.equal(config.transport, 'gateway');
   assert.equal(config.gatewayCommand, 'gateway-bridge');
-  assert.deepEqual(config.capabilities, ['host_session_v1_r2']);
+  assert.deepEqual(config.capabilities, ['host_session_v1_r3']);
   assert.deepEqual(config.gatewayArgs, []);
   assert.throws(
     () => resolveConfig({ transport: 'gateway', gatewayMode: 'owned' }),

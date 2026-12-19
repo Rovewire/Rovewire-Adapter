@@ -245,7 +245,7 @@ async function stateRoute(
         status: 'ok', gateway: 'stopped', pi: 'unavailable', command: null, canStart: false, linked: false,
         device: null, presets: [], sessions: [],
         ...(emptySettings === undefined ? {} : { settings: emptySettings }),
-        r2Sessions: false, statusDetail: 'check_failed',
+        r3Sessions: false, statusDetail: 'check_failed',
       });
       return;
     }
@@ -259,7 +259,7 @@ async function stateRoute(
         status: 'ok', ...base,
         device: null, presets: [], sessions: [],
         ...(emptySettings === undefined ? {} : { settings: emptySettings }),
-        r2Sessions: false,
+        r3Sessions: false,
       });
       return;
     }
@@ -273,7 +273,7 @@ async function stateRoute(
       json(response, 200, {
         status: 'ok', ...base,
         device: null, presets: [], sessions: [],
-        r2Sessions: false,
+        r3Sessions: false,
       });
       return;
     }
@@ -281,7 +281,7 @@ async function stateRoute(
       const local = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {
         status: 'ok', ...base, device: null, presets: [], sessions: [], settings: local,
-        r2Sessions: false,
+        r3Sessions: false,
       });
       return;
     }

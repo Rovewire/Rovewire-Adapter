@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { open, readFile, rename, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, rmdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HostError } from './errors.js';
-import { createJsonExclusive, ensureDir, readJsonSettled } from './store.js';
+import { atomicWrite, ensureDir, readJsonSettled } from './store.js';
 
 export type LeaseAttestation = 'adapter_created' | 'operator_closed';
 
@@ -23,99 +23,52 @@ export class SessionLease {
     return join(this.root, `${key}.json`);
   }
 
-  async acquire(
-    sessionId: string,
-    owner: string,
-    attestation: LeaseAttestation,
-    ttlMs = 120_000
-  ): Promise<LeaseRecord> {
-    if (!attestation) {
-      throw new HostError(
-        'session_not_exclusive',
-        'session write access requires adapter_created or operator_closed attestation'
-      );
-    }
+  private async serial<T>(sessionId:string,run:()=>Promise<T>) {
     await ensureDir(this.root);
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      const now = new Date().toISOString();
-      const record: LeaseRecord = {
-        session_id: sessionId,
-        owner,
-        pid: process.pid,
-        attestation,
-        acquired_at: now,
-        heartbeat_at: now
-      };
-      if (await createJsonExclusive(this.path(sessionId), record)) return record;
-
-      const current = await this.read(sessionId);
-      if (!current) continue;
-      if (current.owner !== owner && isAlive(current.pid)) {
-        throw new HostError('busy', 'session is already leased by another adapter process');
-      }
-      // Takeover is a rename, not rm-then-create: exactly one process can move
-      // the stale record, so two contenders cannot both remove a fresh lease.
-      const tombstone = `${this.path(sessionId)}.${randomUUID()}.stale`;
-      try {
-        await rename(this.path(sessionId), tombstone);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-        throw error;
-      }
-      let moved: LeaseRecord | undefined;
-      try {
-        moved = JSON.parse(await readFile(tombstone, 'utf8')) as LeaseRecord;
-      } catch {
-        moved = undefined;
-      }
-      const sameStale =
-        moved?.owner === current.owner &&
-        moved?.pid === current.pid &&
-        moved?.acquired_at === current.acquired_at;
-      if (!sameStale) {
-        // A fresh lease was renamed by mistake; put it back when possible.
-        await rename(tombstone, this.path(sessionId)).catch(() => undefined);
-        throw new HostError('busy', 'session lease changed during takeover');
-      }
-      await rm(tombstone, { force: true });
-    }
-    throw new HostError('busy', 'could not acquire the session lease');
+    const guard=this.path(sessionId)+'.changing';
+    try{await mkdir(guard)}catch{throw new HostError('busy','Concurrent lease update')}
+    try{return await run()}finally{await rmdir(guard)}
   }
-
-  async heartbeat(sessionId: string, owner: string): Promise<void> {
-    const current = await this.read(sessionId);
-    if (!current || current.owner !== owner) {
-      throw new HostError('busy', 'session lease is not owned by this adapter');
-    }
-    current.heartbeat_at = new Date().toISOString();
-    await ensureDir(this.root);
-    const handle = await open(this.path(sessionId), 'w');
-    try {
-      await handle.writeFile(JSON.stringify(current), 'utf8');
-    } finally {
-      await handle.close();
-    }
+  async acquire(sessionId:string,owner:string,attestation:LeaseAttestation,ttlMs=120000):Promise<LeaseRecord>{
+    if(!['adapter_created','operator_closed'].includes(attestation))throw new HostError('session_not_exclusive','Attestation required');
+    return this.serial(sessionId,async()=>{
+      const current=await this.read(sessionId);
+      const ours=current?.pid===process.pid&&current.owner===owner;
+      if(current&&!ours&&(!isStale(current.heartbeat_at,ttlMs)||isAlive(current.pid)))
+        throw new HostError('busy','Session already leased');
+      const now=new Date().toISOString();
+      const record={session_id:sessionId,owner,pid:process.pid,attestation,acquired_at:ours?current.acquired_at:now,heartbeat_at:now};
+      await atomicWrite(this.path(sessionId),JSON.stringify(record));
+      return record;
+    });
   }
-
-  async release(sessionId: string, owner: string): Promise<void> {
-    const current = await this.read(sessionId);
-    if (current?.owner === owner) await rm(this.path(sessionId), { force: true });
+  async heartbeat(id:string,owner:string){
+    await this.serial(id,async()=>{
+      const current=await this.read(id);
+      if(current?.owner!==owner||current.pid!==process.pid)throw new HostError('busy','Not the lease owner');
+      current.heartbeat_at=new Date().toISOString();
+      await atomicWrite(this.path(id),JSON.stringify(current));
+    });
+  }
+  async release(id:string,owner:string){
+    await this.serial(id,async()=>{
+      const current=await this.read(id);
+      if(current?.owner===owner&&current.pid===process.pid)await rm(this.path(id),{force:true});
+    });
   }
 
   async read(sessionId: string): Promise<LeaseRecord | undefined> {
     try {
-      return await readJsonSettled<LeaseRecord>(this.path(sessionId), 5);
-    } catch (error) {
-      // A torn or partially written lease is stale by definition: no writer can
-      // hold a valid claim on it. Treat it as absent so takeover can proceed.
-      if (error instanceof SyntaxError) return undefined;
-      throw error;
-    }
+      const rec=await readJsonSettled<LeaseRecord>(this.path(sessionId),5);
+      if(rec&&(rec.session_id!==sessionId||!rec.owner||!Number.isSafeInteger(rec.pid)||rec.pid<=0||
+        !Number.isFinite(Date.parse(rec.heartbeat_at))))throw new SyntaxError();
+      return rec;
+    } catch {throw new HostError('busy','Unverified lease record')}
   }
 
   async assertOwned(sessionId: string, owner: string): Promise<void> {
     const current = await this.read(sessionId);
-    if (!current || current.owner !== owner) {
+    if (!current || current.owner !== owner || current.pid!==process.pid) {
       throw new HostError(
         'session_not_exclusive',
         'submit requires an adapter-owned exclusive lease; adopt a closed session explicitly'

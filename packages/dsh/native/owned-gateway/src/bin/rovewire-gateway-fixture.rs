@@ -162,13 +162,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 token,
                 grants,
             )?;
-            gateway.with_dsh_host(bridge)?.with_r2(
-                &state.join("sessions-r2.db"),
-                true,
-                pi_settings.is_some(),
-            )?
+            gateway.with_framed_host(env::var("ROVEWIRE_TEST_HOST_REF").unwrap_or_else(|_|"dsh:local".into()),bridge)?.with_r3(&state.join("sessions-r3.db"))?
         }
-        Err(_) if pi_settings.is_some()=>gateway.with_r2(&state.join("sessions-r2.db"),false,true)?,
+        Err(_) if pi_settings.is_some()=>gateway.with_r3(&state.join("sessions-r3.db"))?,
         Err(_) => gateway,
     };
     // The supervisor owns adapter lifecycle in spawn mode and reachability

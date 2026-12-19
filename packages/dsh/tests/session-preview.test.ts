@@ -2,11 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SessionPreview } from '../src/session-preview.js';
 
-const baseline = { epoch: 'epoch', revision: '10', active: [
-  { message_id: 'm', stream_id: 's', next_index: 2, blocks: [{ id: 'p', type: 'text', text: '' }] },
-] };
-const frames = ['A', 'B'].map((text, i) => ({ stream_id: 's', message_id: 'm', block_id: 'p',
-  kind: 'content.delta', epoch: 'epoch', revision: String(i + 11), index: i + 2, payload: { type: 'text', text } }));
+const baseline={epoch:'epoch',attempt_id:'a',after:'10',active:true,blocks:[{block_id:'m',kind:'text',order:'0',text:''}]};
+const frames=['A','B'].map((text,i)=>({attempt_id:'a',kind:'content.delta',epoch:'epoch',index:String(i+11),
+  through_index:String(i+11),payload:{block_id:'m',order:'0',kind:'text',text}}));
 const page = { frames, next: '12', epoch: 'epoch' };
 
 test('live replay, stale baseline, commit before or after deltas and hole repair', () => {
@@ -29,12 +27,11 @@ test('live replay, stale baseline, commit before or after deltas and hole repair
 
 test('reconnect counts accepted text once, including baseline and emoji', () => {
   const view = new SessionPreview();
-  view.baseline({ ...baseline, active: [{ ...baseline.active[0], blocks: [{ id: 'p', type: 'text', text: '茶🍵' }] }] });
+  view.baseline({ ...baseline, blocks:[{...baseline.blocks[0],text:'茶🍵'}] });
   assert.deepEqual(view.apply(page).map(x => x.chars), [3, 4]);
   assert.deepEqual(view.apply(page), []);
-  view.baseline({ ...baseline, revision: '12' });
+  view.baseline({ ...baseline, after:'12' });
   assert.equal(view.drafts()[0]?.text, '茶🍵AB');
-  const end = { ...frames[1], revision: '13', index: 4, kind: 'stream.ended', payload: {} };
-  assert.equal(view.apply({ ...page, frames: [end], next: '13' })[0]?.chars, 4);
-  assert.deepEqual(view.drafts(), []);
+  view.baseline({active:false});
+  assert.deepEqual(view.drafts(),[]);
 });

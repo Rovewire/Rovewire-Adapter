@@ -9,7 +9,7 @@ import { webcrypto } from 'node:crypto';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 async function attachmentBinding(sender: object, timeout: () => AbortSignal = () => new AbortController().signal,
-  attachmentLimits?: object) {
+  attachmentLimits: object | null = { image: true, file: true, transferBytes: 8388608 }) {
   const bundle = (await text('client.js')).replace(/\r\n/g, '\n');
   const source = bundle.slice(bundle.indexOf('    var ATTACHMENT_FILE_LIMIT'), bundle.indexOf('    /**\n     * Session binding adapter'));
   const binding = bundle.slice(bundle.indexOf('    function createBinding('), bundle.indexOf('    function useStoreValue'));
@@ -108,7 +108,7 @@ test('oversized mixed image selection preserves the draft and its staged receipt
       return { status: 'ok', nextOffset: offset + Buffer.from(data, 'base64').length };
     },
     async submit(prompt: string) { prompts.push(prompt); return { status: 'ok' }; },
-  }, undefined, { imageBytes: 32768, imageCount: 2, imageFileBytes: 8388608, fileBytes: null });
+  }, undefined, { image: true, file: false, transferBytes: 16384 });
   const staged = await rig.fileUpload.uploadImage(rig.sessionId, new Blob([new Uint8Array(16384)]), 'image/png', 'a.png');
   assert.equal(staged.ok, true);
   const draft = { text: 'review both', receiptId: staged.value.receiptId };
@@ -122,7 +122,7 @@ test('oversized mixed image selection preserves the draft and its staged receipt
   };
   const failed = await send(16385);
   assert.equal(failed.ok, false);
-  assert.match(failed.error.message, /32 KiB/);
+  assert.match(failed.error.message, /16 KiB/);
   assert.deepEqual(chunks, []);
   assert.deepEqual(prompts, []);
   assert.deepEqual(retired, ['failed']);
@@ -135,13 +135,13 @@ test('oversized mixed image selection preserves the draft and its staged receipt
   rig.release();
 });
 
-test('image count, per-file budget and unsupported attachments fail before uploading a valid first item', async () => {
+test('attachment count, per-file budget and unsupported attachments fail before uploading a valid first item', async () => {
   let calls = 0;
   const rig = await attachmentBinding({
     pending: () => [],
     async uploadChunk() { calls++; throw new Error('unexpected upload'); },
     async submit() { calls++; throw new Error('unexpected submit'); },
-  }, undefined, { imageBytes: 65536, imageCount: 2, imageFileBytes: 8192, fileBytes: null });
+  }, undefined, { image: true, file: false, transferBytes: 8192 });
   const first = { type: 'image', data: 'YQ==', mediaType: 'image/png' };
   const receipt = await rig.fileUpload.upload(rig.sessionId, new Blob(['abc']), 'note.txt');
   const refuse = async (parts: object[], reason: RegExp) => {
@@ -150,9 +150,27 @@ test('image count, per-file budget and unsupported attachments fail before uploa
     assert.equal(result.ok, false);
     assert.match(result.error.message, reason);
   };
-  await refuse([first, first], /2 张/);
+  await refuse(Array(8).fill(first), /8 个/);
   await refuse([{ ...first, data: Buffer.alloc(8193).toString('base64') }], /8 KiB/);
   await refuse([{ type: 'file', receiptId: receipt.value.receiptId }], /不支持/);
+  assert.equal(calls, 0);
+  rig.release();
+});
+
+test('the full selection is checked against the aggregate budget before sending any bytes', async () => {
+  let calls = 0;
+  const rig = await attachmentBinding({
+    pending: () => [],
+    async uploadChunk() { calls++; throw new Error('unexpected upload'); },
+    async submit() { calls++; throw new Error('unexpected submit'); },
+  });
+  const staged = await rig.fileUpload.upload(rig.sessionId, new Blob([new Uint8Array(8 * 1024 * 1024)]), 'data.bin');
+  const file = { type: 'file', receiptId: staged.value.receiptId };
+  const first = rig.session.beginSubmission({});
+  const rejected = await rig.session.prompt([file, file, { type: 'image', data: 'YQ==', mediaType: 'image/png' }],
+    'queue', undefined, first.requestId);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error.message, /16 MiB/);
   assert.equal(calls, 0);
   rig.release();
 });
@@ -600,7 +618,7 @@ for (const op of ['open', 'create'] as const) {
         createDshMutationSender: () => () => ({}), createBinding: () => ({ project() {}, release() {} }),
         async fetch() {
           const data = gateway === 'ready'
-            ? { gateway, linked: true, sessionRoute: route, device: { id: 'worker' }, r2Sessions: true }
+            ? { gateway, linked: true, sessionRoute: route, device: { id: 'worker' }, r3Sessions: true }
             : { gateway };
           return { ok: true, json: async () => data };
         },
@@ -687,7 +705,7 @@ async function selectionStore() {
       project() {}, release() { releases.push(sessionId); }, submit() { return sessionId; },
     }),
     async fetch() {
-      return { ok: true, json: async () => ({ gateway: 'ready', linked: true, r2Sessions: true }) };
+      return { ok: true, json: async () => ({ gateway: 'ready', linked: true, r3Sessions: true }) };
     },
     action: () => new Promise(resolve => replies.push(resolve)),
   });

@@ -1,4 +1,4 @@
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { realpath, readFile, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { boundedText, oneLine, safeLabel } from '../canonical.js';
@@ -30,21 +30,25 @@ let cached: { key: string; manager: SessionManagerLike } | undefined;
 
 // Loading the entire interactive CLI on the first catalog call can consume
 // the bridge deadline. Use only the exact module re-exported by pinned builds.
-async function managerEntry(entry: string): Promise<string> {
-  const dist = dirname(entry);
-  if (basename(entry) !== 'index.js' || basename(dist) !== 'dist') return entry;
+export async function packageIdentity(entry:string,cli?:string) {
   try {
-    const manifest = JSON.parse(await readFile(join(dist, '..', 'package.json'), 'utf8'));
-    if (manifest.name !== '@earendil-works/pi-coding-agent' ||
-        !['1.8.0', '1.10.0'].includes(manifest.version)) return entry;
-    const source = await readFile(entry, 'utf8');
-    const exported = /export\s*\{[^}]*\bSessionManager\b[^}]*\}\s*from\s*["']\.\/core\/session-manager\.js["']/;
-    const manager = join(dist, 'core', 'session-manager.js');
-    if (exported.test(source) && (await stat(manager)).isFile()) return manager;
-  } catch {
-    // Other distributions and custom package entries use the public entry.
-  }
-  return entry;
+    const source=await realpath(entry);
+    const dist=dirname(source);
+    const root=join(dist,'..');
+    const pkg=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
+    if(pkg.name==='@earendil-works/pi-coding-agent'&&['1.8.0','1.10.0'].includes(pkg.version)&&
+      basename(dist)==='dist'&&basename(source)==='index.js'&&pkg.bin?.pi==='dist/bundle/cli.js'){
+      const binary=join(dist,'bundle/cli.js');
+      if(await realpath(cli??binary)===binary && (await stat(binary)).isFile())return {source,version:String(pkg.version)};
+    }
+  } catch { /* Missing files and wrong package identities fail closed. */ }
+  throw new HostError('invalid_host_binary','Select the matching Pi coding agent package and CLI.');
+}
+async function managerEntry(entry:string){
+  const {source}=await packageIdentity(entry);
+  const manager=join(dirname(source),'core','session-manager.js');
+  if((await stat(manager)).isFile()&&await realpath(manager)===manager)return manager;
+  throw new HostError('invalid_host_binary','Invalid Pi session manager');
 }
 
 export async function loadSessionManager(packageEntry?: string): Promise<SessionManagerLike> {

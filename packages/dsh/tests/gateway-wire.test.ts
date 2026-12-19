@@ -108,11 +108,11 @@ test('the multi-frame decoder keeps the remainder buffered', () => {
   assert.throws(() => partial.finish(), (error: unknown) => isGatewayError(error) && error.code === 'invalid_request');
 });
 
-test('Hello requires R2 and rejects old peers', () => {
-  const required = ['host_session_v1_r2'];
+test('Hello requires R3 and rejects old peers', () => {
+  const required = ['host_session_v1_r3'];
   assert.deepEqual(JSON.parse(encodeHello()), { revision: '1', required, optional: [] });
   assert.throws(() => encodeHello(['native_api', 'session_pull']), /requires/);
-  assert.throws(() => decodeHelloAck(JSON.stringify({status:'ok',body:['native_api']}), required), /Missing R2/);
+  assert.throws(() => decodeHelloAck(JSON.stringify({status:'ok',body:['native_api']}), required), /Missing R3/);
   assert.deepEqual(decodeHelloAck(JSON.stringify({status:'ok',body:required}), required).capabilities, required);
 });
 

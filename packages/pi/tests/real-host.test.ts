@@ -195,24 +195,30 @@ test(
     // Imported history is projected without system/private content.
     const imported = await host.read('desktop', opened.session_id, 0, 64);
     assert.deepEqual(imported.gaps, []);
-    const r2 = (op: string, body: object) => host.exchange('desktop', {
-      method: 'host_exchange', revision: 2, op,
+    let revision='';
+    const r3 = (op: string, body: object) => host.exchange('desktop', {
+      method: 'host_exchange', revision: 3, op,
       request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
-      target: { session_id: opened.session_id, binding_id: 'test-binding', workspace_id: 'ws-real' }, body
+      target: { session_id: opened.session_id, binding_id:'test-binding'},route:{workspace_id:'ws-real',mode:'continue',import:op==='sync.pull'},
+      body:op==='sync.pull'?{view_id:'v',...body}:body,
+      ...(['session.rename','session.resume','model.select'].includes(op)?{if_match:{profile_epoch:host.capabilities().profile_epoch,
+        ...(op==='model.select'?{entity_revision:revision}:{})}}:{})
     });
     const requestsBeforeManagement = mock.requestCount;
-    assert.match(JSON.stringify(await r2('session.resume', {})), /completed/);
-    assert.match(JSON.stringify(await r2('session.rename', { title: 'R2 sample' })), /R2 sample/);
-    const selected = { provider: PROVIDER_ID, model_id: MODEL_ID };
-    const models = await r2('model.list', {}) as { result: { models: object[] } };
-    assert.deepEqual(models.result.models, [selected]);
-    assert.match(JSON.stringify(await r2('model.select', { model: selected, scope: 'session' })), /effective/);
-    assert.match(JSON.stringify(await r2('model.select', { model: { ...selected, model_id: 'other' }, scope: 'session' })), /grant_denied/);
+    assert.match(JSON.stringify(await r3('session.resume', {})), /completed/);
+    assert.match(JSON.stringify(await r3('session.rename', { title: 'R3 sample' })), /R3 sample/);
+    const selected = { provider_id: PROVIDER_ID, model_id: MODEL_ID };
+    const models = await r3('model.list', {}) as { result: { models: object[] } };
+    assert.equal(models.result.models.length,1);
+    assert.match(JSON.stringify(models.result.models),new RegExp(MODEL_ID));
+    revision=(await r3('state.read',{}) as {result:{model:{revision:string}}}).result.model.revision;
+    assert.match(JSON.stringify(await r3('model.select', { ...selected, scope: 'session' })), /effective/);
+    assert.match(JSON.stringify(await r3('model.select', { ...selected, model_id:'other', scope: 'session' })), /grant_denied/);
     assert.equal(mock.requestCount, requestsBeforeManagement);
-    const r2History = await r2('sync.pull', { after: '0', limit: 256 });
-    assert.match(JSON.stringify(r2History), /A4 setup reply/);
-    const baseline = await r2('live.baseline', {}) as { result: { epoch: string } };
-    assert.ok(baseline.result.epoch);
+    const r3History = await r3('sync.pull', { after: '0', limit: 256 });
+    assert.match(JSON.stringify(r3History), /A4 setup reply/);
+    const baseline = await r3('live.baseline', {}) as { result: { epoch: string } };
+    assert.equal(baseline.result.epoch,null);
     const importedText = imported.events
       .filter((entry) => entry.event.type === 'agent_output')
       .map((entry) => (entry.event.type === 'agent_output' ? entry.event.text : ''))
@@ -250,19 +256,11 @@ test(
       'the real Pi RPC passes the image to the local model provider');
     assert.ok(mock.requests.some(request => JSON.stringify(request.body).includes(note.toString())),
       'the real Pi RPC includes verified UTF-8 attachment text');
-    const r2First = JSON.stringify(await r2('sync.pull', { after: '0', limit: 256 }));
-    assert.doesNotMatch(r2First, /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
-    assert.match(r2First, /message.committed/);
-    const live = await r2('live.pull', { epoch: baseline.result.epoch, after: '0', limit: 256 }) as {
-      result: { frames: { kind: string; index: number; stream_id: string }[] };
-    };
-    const frames = live.result.frames;
-    assert.equal(frames[0]?.kind, 'stream.started');
-    assert.ok(frames.some(frame => frame.kind === 'content.delta'));
-    assert.equal(frames.at(-1)?.kind, 'stream.ended');
-    assert.ok(frames.every((frame, i) => frame.index === i && frame.stream_id === frames[0]!.stream_id));
-    const idle = await r2('live.baseline', {}) as { result: { active: unknown[] } };
-    assert.deepEqual(idle.result.active, []);
+    const r3First = JSON.stringify(await r3('sync.pull', { after: '0', limit: 256 }));
+    assert.doesNotMatch(r3First, /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
+    assert.match(r3First, /message.committed/);
+    assert.match(JSON.stringify(await r3('live.pull',{epoch:'prior',after:'0'})),/turn_ended/);
+    assert.match(JSON.stringify(await r3('live.baseline',{})),/"active":false/);
     const projectedAfterFirst = await host.read('desktop', opened.session_id, 0, 256);
     assert.doesNotMatch(JSON.stringify(projectedAfterFirst.events), /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
     const second = await host.submit(

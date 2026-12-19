@@ -125,7 +125,7 @@ export class LocalHostServer {
         return;
       }
       const frame = parsed as LocalFrame;
-      if (!frame || typeof frame.token !== 'string' || typeof frame.peer !== 'string' || frame.revision !== 2 || !frame.command) {
+      if (!frame || typeof frame.token !== 'string' || typeof frame.peer !== 'string' || frame.revision !== 3 || !frame.command) {
         throw new HostError('invalid_request', 'local request is missing token, peer or request');
       }
       if (!equalToken(frame.token, this.options.token)) {
@@ -133,7 +133,7 @@ export class LocalHostServer {
         throw new HostError('authentication', 'local adapter token mismatch');
       }
       if (frame.command.op === 'hello') {
-        this.write(socket, { ok: true, data: { capability: 'host_session_v1_r2', revision: 2 } });
+        this.write(socket, { ok: true, data: { capability: 'host_session_v1_r3', method:'host_exchange', revision: 3 } });
         return;
       }
       // `status` is a read-only diagnostic: it stays readable while the link is
