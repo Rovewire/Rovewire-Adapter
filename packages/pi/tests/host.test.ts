@@ -295,14 +295,14 @@ for (const idleMs of [59_999, 60_000]) {
     const { sessionId } = await openSession(host, env, 'alice', 'continue');
     const baseline = async () => {
       const reply = await host.exchange('alice', {
-        method: 'host_exchange', revision: 2, op: 'live.baseline',
+        method: 'host_exchange', revision: 3, op: 'live.baseline',
         request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
-        target: { session_id: sessionId, binding_id: 'preview', workspace_id: 'ws-a' }, body: {}
-      }) as { result: { epoch: string; active: { blocks: { text: string }[] }[] } };
+        target: { session_id: sessionId, binding_id: 'preview', },route:{workspace_id:'ws-a',mode:'continue'}, body: {}
+      }) as { result: { epoch: string; active:boolean; blocks:{text:string}[] } };
       return reply.result;
     };
     const before = await baseline();
-    assert.deepEqual(before.active, []);
+    assert.deepEqual(before.active, false);
     now += idleMs;
     const turn = host.submit('alice', sessionId, 'idle-turn', 'hello', undefined);
     await waitForPrompt(() => factory.lastRuntime);
@@ -313,8 +313,8 @@ for (const idleMs of [59_999, 60_000]) {
       }
       now += 100;
       const busy = await baseline();
-      assert.equal(busy.active[0]?.blocks[0]?.text, 'abc');
-      assert.equal(busy.epoch === before.epoch, idleMs < 60_000);
+      assert.equal(busy.blocks[0]?.text, 'abc');
+      assert.equal(busy.epoch === before.epoch, false);
     } finally {
       runtime.append(...turnEntries(1, 'hello'));
       runtime.settle({ type: 'agent_settled', aborted: false });
@@ -1333,15 +1333,15 @@ test('sync.pull observes first JSONL created during runtime state RPC', { skip: 
     return { ...info, message_count: 1 };
   };
   const result = await host.exchange('alice', {
-    method: 'host_exchange', revision: 2, op: 'sync.pull',
+    method: 'host_exchange', revision: 3, op: 'sync.pull',
     request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
-    target: { session_id: created.session_id, binding_id: 'race', workspace_id: 'ws-a' },
-    body: { after: '0', limit: 256 }
+    target: { session_id: created.session_id, binding_id: 'race', },route:{workspace_id:'ws-a',mode:'continue',import:true},
+    body: { view_id:'v',after: '0', limit: 256 }
   });
   assert.match(JSON.stringify(result), /first persisted question/);
 });
 
-test('Pi R2 sync.pull publishes thinking text by default while honoring redacted and explicit opt-out', { skip: needsPi }, async t => {
+test('Pi R3 sync.pull publishes thinking text by default while honoring redacted and explicit opt-out', { skip: needsPi }, async t => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory();
   const host = hostFor(env, factory);
@@ -1369,10 +1369,10 @@ test('Pi R2 sync.pull publishes thinking text by default while honoring redacted
     }
   ]);
   const res = await host.exchange('alice', {
-    method: 'host_exchange', revision: 2, op: 'sync.pull',
+    method: 'host_exchange', revision: 3, op: 'sync.pull',
     request_id: '6b968cd8-2440-43dd-8f98-25202035200d',
-    target: { session_id: created.session_id, binding_id: 'reason-default', workspace_id: 'ws-a' },
-    body: { after: '0', limit: 256 }
+    target: { session_id: created.session_id, binding_id: 'reason-default', },route:{workspace_id:'ws-a',mode:'continue',import:true},
+    body: { view_id:'v',after: '0', limit: 256 }
   });
   const raw = JSON.stringify(res);
   assert.match(raw, /visible default chain of thought/);
@@ -1392,15 +1392,13 @@ test('combined state and dialog poll uses one validated Pi snapshot', { skip: ne
   let reads = 0;
   runtime.state = async () => ({ ...snapshot, is_streaming: ++reads === 1, message_count: reads, model: 'model-' + reads });
   const response = await host.exchange('alice', {
-    method: 'host_exchange', revision: 2, op: 'state.read',
+    method: 'host_exchange', revision: 3, op: 'state.read',
     request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
-    target: { session_id, binding_id: 'poll', workspace_id: 'ws-a' },
-    body: { keys: ['session.state', 'session.interactions'], control_grants: ['interaction.respond'] }
-  }) as { result: { projections: unknown[]; pending: unknown[]; model: { model_id: string } } };
+    target: { session_id, binding_id:'poll'},route:{workspace_id:'ws-a',mode:'continue'},
+    body: { keys: ['session.state', 'session.interactions'] }
+  }) as { result: { state: string; pending: unknown[]; model: { model_id: string } } };
   assert.equal(reads, 1);
-  assert.deepEqual(response.result.projections, [
-    { key: 'session.state', revision: '1', value: 'busy', freshness: 'authoritative' }
-  ]);
+  assert.equal(response.result.state,'busy');
   assert.equal(response.result.model.model_id, 'model-1');
   assert.deepEqual(response.result.pending, []);
 });

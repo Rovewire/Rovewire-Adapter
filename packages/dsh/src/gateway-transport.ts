@@ -715,22 +715,22 @@ export class GatewayTransport {
   }, options?: GatewayCallOptions): Promise<Record<string, JsonValue>> {
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(input.request_id) ||
         !isRecord(input.body) || !isRecord(input.target) || 'method' in input || 'revision' in input) {
-      throw new GatewayError('invalid_request', 'Malformed R2 request');
+      throw new GatewayError('invalid_request', 'Malformed R3 request');
     }
-    const value = await this.#invoke('host_exchange', { ...input, revision: 2 }, options);
-    if (!isRecord(value) || value.revision !== 2 || value.request_id !== input.request_id || value.op !== input.op ||
+    const value = await this.#invoke('host_exchange', { ...input, revision: 3 }, options);
+    if (!isRecord(value) || value.revision !== 3 || value.request_id !== input.request_id || value.op !== input.op ||
         ('result' in value) === ('error' in value) || ('gaps' in value && !Array.isArray(value.gaps))) {
-      throw new GatewayError('protocol_error', 'Mismatched R2 response');
+      throw new GatewayError('protocol_error', 'Mismatched R3 response');
     }
     if ('error' in value) {
       const err = value.error;
       if (!isRecord(err) || typeof err.code !== 'string' || typeof err.message !== 'string' ||
           typeof err.effect !== 'string' || typeof err.retryable !== 'boolean' || typeof err.stage !== 'string') {
-        throw new GatewayError('protocol_error', 'Invalid R2 error');
+        throw new GatewayError('protocol_error', 'Invalid R3 error');
       }
       throw Object.assign(new Error(err.message), err);
     }
-    if (!isRecord(value.result)) throw new GatewayError('protocol_error', 'Invalid R2 result');
+    if (!isRecord(value.result)) throw new GatewayError('protocol_error', 'Invalid R3 result');
     return value as Record<string, JsonValue>;
   }
 
@@ -825,8 +825,8 @@ export class GatewayTransport {
       if (options?.linkedSession && session !== this.#session) {
         throw new GatewayError('disconnected', 'Gateway link changed during a read', { method });
       }
-      if (!session.capabilities.includes('host_session_v1_r2') || !['host_exchange','file_transfer'].includes(method)) {
-        throw new GatewayError('unsupported_capability', 'R2 is required', { method });
+      if (!session.capabilities.includes('host_session_v1_r3') || !['host_exchange','file_transfer'].includes(method)) {
+        throw new GatewayError('unsupported_capability', 'R3 is required', { method });
       }
       const endpoint = this.#endpoint;
       if (!endpoint || (submissionScope !== undefined && this.#session !== session)) {

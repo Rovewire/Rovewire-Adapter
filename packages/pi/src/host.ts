@@ -1,6 +1,13 @@
+import {manifest,lanes,reads,resources,summary} from './manifest.js';
+import {idle} from './live-window.js';
+function effective(s?:PiSessionState){
+  const v={provider_id:s?.provider??null,model_id:s?.model??null,reasoning_effort:null,
+    thinking_level:s?.thinking_level??null,source:s?'effective':'unknown'};
+  return {...v,revision:alias(v)};
+}
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
-import { alias, exchange, page, respond, row, state, Rejection } from './session-exchange.js';
+import { alias, exchange, page, respond, row, receipt, entry, status, Rejection } from './session-exchange.js';
 import { projectPi } from './pi-exchange.js';
 import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
@@ -292,7 +299,7 @@ export class PiHostService {
           try {
             busy = (await runtime.state()).is_streaming;
           } catch {
-            busy = false;
+            throw new HostError('gateway_unavailable','Unknown runtime state');
           }
         }
         const binding = await this.loadBinding(sessionId);
@@ -426,7 +433,7 @@ export class PiHostService {
       try {
         busy = (await runtime.state()).is_streaming;
       } catch {
-        busy = false;
+        throw new HostError('gateway_unavailable','Unknown runtime state');
       }
     }
     const branch = selectActiveBranch(file.entries);
@@ -692,7 +699,7 @@ export class PiHostService {
       try {
         busy = (await runtime.state()).is_streaming;
       } catch {
-        busy = false;
+        throw new HostError('gateway_unavailable','Unknown runtime state');
       }
     }
     let entries = file.entries;
@@ -759,20 +766,71 @@ export class PiHostService {
     };
   }
 
-  private observed(runtime: PiRuntime, info: PiSessionState) {
-    return { ...this.queues.get(runtime)?.view(info.pending_message_count),
-      model: info.model ? { provider: info.provider, model_id: info.model, source: 'effective' } : null,
-      thinking_level: info.thinking_level };
+  capabilities(){
+    const settings={scopes:['session']};
+    return manifest({host:this.hostRef,version:'1.8.0',adapter:'0.0.1',content:['text','image','file'],
+      enabled:[...reads,...resources,'state.wait','session.create','session.resume','session.rename','message.submit',
+      'attempt.cancel','interaction.read','interaction.respond','model.list','model.select','reasoning.select','context.compact',
+      'input.candidates','command.invoke','extension.invoke'],
+      features:{'message.submit':lanes('steer','follow_up'),'input.candidates':{kinds:['command','file','session']},
+        'model.select':settings,'reasoning.select':settings,'extension.invoke':{modes:['read']}},
+      extensions:[{namespace:'rovewire.pi.stats',version:1,action:'read'}]});
   }
 
   async exchange(peer: string, input: unknown): Promise<object> {
     const x = exchange(input);
     return respond(x, async () => {
+      const caps=this.capabilities();
+      if(x.op==='host.describe')return {hosts:[caps],failures:[]};
+      if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
       const session = x.target.session_id;
       const binding = await this.requireBinding(peer, session);
       if (binding.workspace_id !== x.target.workspace_id) throw new Rejection('grant_denied');
-      if (x.op === 'interaction.respond' || x.op === 'extension.invoke' ||
-          (x.op === 'state.read' && Array.isArray(x.body.keys) && x.body.keys.includes('session.interactions'))) {
+      const writable=binding.write_peer===peer&&x.route?.mode==='continue'&&this.canContinue(peer,this.workspaceById(binding.workspace_id));
+      const attempt=this.activeAttempts.get(session);
+      const scope=alias(peer,session,x.target.binding_id);
+      if(x.op==='input.candidates'){
+        const kind=x.body.kind as HostInputKind;
+        const values=await this.inputCandidates(peer,session,kind,String(x.body.query));
+        return {items:values.map(v=>({...v,kind})),has_more:false};
+      }
+      if(x.op==='command.invoke'){
+        const name=String(x.body.command_id);
+        if(!writable||!(await this.inputCandidates(peer,session,'command',name)).some(c=>c.id===name))throw new Rejection('grant_denied');
+        const result=await this.submit(peer,session,x.request_id,('/'+name+' '+String(x.body.arguments)).trim(),undefined);
+        if(result.state!=='completed')throw new Rejection('outcome_unknown');
+        return {receipt:receipt(x),command_id:name};
+      }
+      if(x.op==='attempt.cancel'){
+        if(!writable||!attempt||attempt!==x.body.attempt_id||attempt!==x.if_match?.turn_id)throw new Rejection('stale_revision');
+        await this.cancel(peer,session,attempt,x.request_id);
+        return {receipt:receipt(x,'completed',{attempt_id:attempt,turn_id:attempt,evidence:{kind:'aborted_by_user',entity_id:attempt,
+          attempt_id:attempt,turn_id:attempt,revision:x.request_id}})};
+      }
+      if(x.op==='state.read'||x.op==='state.wait'||x.op==='interaction.read'){
+        const runtime=this.runtimes.get(session);
+        const info=await runtime?.state();
+        if(info&&(info.session_id!==binding.native_session_id||runtime!==this.runtimes.get(session)))throw new Rejection('stale_binding');
+        const dialogs=runtime?this.dialogs.get(runtime):undefined;
+        const pending=dialogs?.list(scope,attempt)??[];
+        if(x.op==='interaction.read'){
+          if(!writable)throw new Rejection('grant_denied');
+          const list=pending.filter(v=>!x.body.interaction_id||v.interaction_id===x.body.interaction_id);
+          if(x.body.interaction_id&&!list.length)throw new Rejection('interaction_expired');
+          return {pending:list};
+        }
+        const q=runtime&&info?this.queues.get(runtime)?.view(info.pending_message_count):undefined;
+        const busy=info?.is_streaming||info?.is_compacting||!!attempt;
+        const control=!!attempt&&writable;
+        return status(caps,String(info?.message_count??0),busy?'managed_active':runtime?'detached_idle':'external_unknown',writable,
+          {pending_interactions_summary:summary(pending),model:effective(info),
+           ...(Array.isArray(x.body.keys)&&x.body.keys.includes('session.interactions')?{pending:writable?pending:[]}:{}),
+           queue:{status:writable?q?.queue_status??'inactive':'restricted',queue_revision:q?.queue_revision??'0',persistence:'ephemeral',
+             items:writable?q?.queue.map(v=>({queue_id:v.queue_id,placement:v.placement,truncated:false,
+               content:v.content.map((c,i)=>({...c,id:String(i)}))}))??[]:[],expired_queue:[]}},
+          {can_cancel:control,can_steer:control,can_respond:control&&pending.length>0,...(attempt?{active_attempt_id:attempt,turn_id:attempt}:{})});
+      }
+      if (x.op === 'interaction.respond' || x.op === 'extension.invoke') {
         if (binding.write_peer !== peer || !this.canContinue(peer, this.workspaceById(binding.workspace_id))) {
           throw new Rejection('grant_denied');
         }
@@ -794,30 +852,17 @@ export class PiHostService {
             if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new Rejection('adaptation_incomplete');
             return String(n);
           };
-          return { receipt: { receipt_id: x.request_id, state: 'completed' },
-            value: { user_messages: count(stats.userMessages), assistant_messages: count(stats.assistantMessages),
+          return { value: { user_messages: count(stats.userMessages), assistant_messages: count(stats.assistantMessages),
               tool_calls: count(stats.toolCalls), tool_results: count(stats.toolResults), total_messages: count(stats.totalMessages),
               tokens: { input: count(stats.tokens.input), output: count(stats.tokens.output),
                 cache_read: count(stats.tokens.cacheRead), cache_write: count(stats.tokens.cacheWrite), total: count(stats.tokens.total) } } };
         }
         const dialogs = this.dialogs.get(runtime);
         if (!dialogs || !runtime.answer) throw new Rejection('unsupported_capability');
-        const scope = alias(peer, session, x.target.binding_id);
-        const attempt = this.activeAttempts.get(session);
-        if (x.op === 'state.read') {
-          if (!Array.isArray(x.body.control_grants) || !x.body.control_grants.includes('interaction.respond') ||
-              !Array.isArray(x.body.keys) || x.body.keys.some(k => !['session.state','session.interactions','session.queue','session.model'].includes(k))) {
-            throw new Rejection('unsupported_semantics');
-          }
-          const result: Record<string, unknown> = { projections: [], truncated: false };
-          if (x.body.keys.includes('session.state')) {
-            Object.assign(result, state({ ...x, body: {} }, current.is_streaming, String(current.message_count ?? 0)));
-          }
-          return { ...result, ...this.observed(runtime, current), pending: dialogs.list(scope, this.activeAttempts.get(session)) };
-        }
-        const input = dialogs.take(scope, attempt, x);
+        if(!row(x.body.answer)||x.body.claim_id!==undefined||x.if_match?.interaction_revision!==x.body.revision)throw new Rejection('stale_revision');
+        const input = dialogs.take(scope, attempt, {...x,body:{...x.body,...x.body.answer}});
         try { await runtime.answer(input); } catch { throw new Rejection('outcome_unknown'); }
-        return { receipt: { receipt_id: x.request_id, state: 'accepted', entity_id: x.body.interaction_id } };
+        return { receipt: { receipt_id: x.request_id, state: 'accepted', effect:'admitted', entity_id: x.body.interaction_id } };
       }
       if (x.op === 'message.submit') {
         const mode = x.body.mode;
@@ -844,22 +889,25 @@ export class PiHostService {
         }
         const pending = this.queues.get(runtime)?.view(0);
         const item = pending?.queue.slice().reverse().find(i => i.placement === (mode === 'steer' ? 'next_step' : 'follow_up'));
-        return { queue_epoch: pending?.queue_epoch, queue_id: item?.queue_id,
-          receipt_id: x.request_id, client_message_id: x.body.client_message_id, mode,
-          target_attempt_id: attempt, disposition: result.disposition, state: result.disposition === 'queued' ? 'queued' : 'completed' };
+        return {receipt:receipt(x,result.disposition==='queued'?'queued':'accepted',{client_message_id:x.body.client_message_id,attempt_id:attempt,turn_id:attempt}),
+          placement:mode==='steer'?'next_step':'follow_up',persistence:'ephemeral',...(item?{queue_id:item.queue_id}:{}),
+          ...(pending?{queue_revision:pending.queue_revision}:{})};
       }
       if (x.op === 'live.baseline' || x.op === 'live.pull') {
-        const live = this.windows.acquire(session);
-        return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body, x.target.binding_id);
+        const live = this.windows.current(session);
+        const runtime=this.runtimes.get(session);
+        const pending=runtime?this.dialogs.get(runtime)?.list(scope,attempt)??[]:[];
+        return x.op==='live.baseline'?live?.baseline(summary(pending),writable?pending.map(v=>v.interaction_id):[])??idle():
+          live?.wait(x.body)??{rebaseline_required:true,reason:'turn_ended'};
       }
-      if (['session.resume', 'session.rename', 'model.list', 'model.select', 'context.compact'].includes(x.op)) {
+      if (['session.resume', 'session.rename', 'model.list', 'model.select','reasoning.select', 'context.compact'].includes(x.op)) {
         const workspace = this.workspaceById(binding.workspace_id);
         if (!this.canContinue(peer, workspace) || binding.write_peer !== peer) throw new Rejection('grant_denied');
         const instructions = x.body.instructions;
         if (x.op === 'context.compact' && (x.body.expected_range !== undefined ||
             (instructions !== undefined && typeof instructions !== 'string'))) throw new Rejection('unsupported_semantics');
         const title = x.body.title;
-        const model = x.body.model;
+        const model = x.body.model_id?{provider:x.body.provider_id,model_id:x.body.model_id}:undefined;
         if (x.op === 'session.rename' && (typeof title !== 'string' || !title || title !== sanitizeTitle(title))) {
           throw new Rejection('invalid_request');
         }
@@ -874,7 +922,8 @@ export class PiHostService {
         const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
         let current = await runtime.state();
         if (current.session_id !== binding.native_session_id) throw new Rejection('grant_denied');
-        if (x.op === 'model.list' || x.op === 'model.select') {
+        if(model&&effective(current).revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
+        if (x.op === 'model.list' || x.op === 'model.select'||x.op==='reasoning.select') {
           if (!runtime.models) throw new Rejection('unsupported_capability');
           const choices = (await runtime.models()).filter(m =>
             (!this.config.provider || this.config.provider === m.provider) &&
@@ -884,7 +933,10 @@ export class PiHostService {
             const start = Number(offset);
             if (start > choices.length) throw new Rejection('stale_cursor');
             const more = choices.length > start + 64;
-            return { models: choices.slice(start, start + 64), failures: [], has_more: more,
+            return { models: choices.slice(start, start + 64).map(m=>({provider_id:m.provider,model_id:m.model_id,
+              label:m.model_id,available:true,efforts:['off','minimal','low','medium','high']})),
+              providers:[...new Set(choices.map(m=>m.provider))].map(id=>({provider_id:id,label:id,configured:true,is_default:false})),
+              failures: [], has_more: more,
               ...(more ? { next: String(start + 64) } : {}) };
           }
           if (!row(model) || !choices.some(m => m.provider === model.provider && m.model_id === model.model_id)) {
@@ -916,44 +968,32 @@ export class PiHostService {
                     !Number.isSafeInteger(result.tokensBefore) || result.tokensBefore < 0 ||
                     boundary.tokensBefore !== result.tokensBefore ||
                     (await runtime.state()).session_id !== binding.native_session_id) throw new Rejection('outcome_unknown');
-                const id = alias(x.target.binding_id, boundary.id);
-                return { receipt: { receipt_id: x.request_id, state: 'completed', entity_id: id },
-                  compaction: { id, phase: 'completed', first_kept: alias(x.target.binding_id, boundary.firstKeptEntryId),
-                    tokens_before: String(result.tokensBefore), summary_availability: 'restricted' } };
+                return {receipt:receipt(x,'completed',{entity_id:alias(x.target.binding_id,boundary.id)})};
               } catch { throw new Rejection('outcome_unknown'); }
             }
             if (x.op === 'session.rename' && typeof title === 'string' && runtime.rename) await runtime.rename(title);
             else if (x.op === 'model.select' && row(model) && runtime.selectModel) {
               await runtime.selectModel(String(model.provider), String(model.model_id));
+            } else if(x.op==='reasoning.select'&&runtime.selectThinking&&model?.model_id===current.model&&model?.provider===current.provider&&
+              ['off','minimal','low','medium','high'].includes(String(x.body.thinking_level))){
+              await runtime.selectThinking(String(x.body.thinking_level));
             } else throw new Rejection('unsupported_capability');
             current = await runtime.state();
             if (current.session_id !== binding.native_session_id ||
+                (x.op==='reasoning.select'&&x.body.thinking_level!==current.thinking_level)||
                 (x.op === 'session.rename' && current.session_name !== title) ||
                 (row(model) && (current.provider !== model.provider || current.model !== model.model_id))) {
               throw new Rejection('outcome_unknown');
             }
           } finally { this.managing.delete(session); }
         }
-        return { receipt: { receipt_id: x.request_id, state: 'completed' },
-          session: { state: current.is_streaming || current.is_compacting ? 'busy' : 'idle',
-            ...(current.session_name ? { title: sanitizeTitle(current.session_name) } : {}),
-            ...(current.model ? { model: { provider: current.provider, model_id: current.model, source: 'effective' } } : {}) } };
+        if(x.op==='session.rename')return {receipt:receipt(x),title};
+        if(x.op==='session.resume')return {receipt:receipt(x),session:entry(alias(session),binding.workspace_id,
+          current.session_name??'',false,current.is_streaming?'managed_active':'detached_idle')};
+        const value=effective(current);
+        return {receipt:receipt(x),scope_effect:'session',current:value,revision:value.revision};
       }
-      if (x.op === 'state.read') {
-        const runtime = this.runtimes.get(session);
-        const info = await runtime?.state();
-        if (info && (info.session_id !== binding.native_session_id || runtime !== this.runtimes.get(session))) {
-          throw new Rejection('stale_binding');
-        }
-        const keys = x.body.keys;
-        const base = state({ ...x, body: { ...x.body, ...(Array.isArray(keys) ?
-          { keys: keys.filter(k => k !== 'session.model' && k !== 'session.queue') } : {}) } },
-          info?.is_streaming, String(info?.message_count ?? 0));
-        const writable = binding.write_peer === peer && this.canContinue(peer, this.workspaceById(binding.workspace_id));
-        return { ...base, ...(runtime && info && writable ? this.observed(runtime, info) :
-          { queue: [], queue_status: writable ? 'inactive' : 'restricted' }) };
-      }
-      if (x.op !== 'sync.pull') throw new Rejection('unsupported_capability');
+      if (!x.route?.import)throw new Rejection('unsupported_capability');
       const stamp = async () => {
         const info = await stat(binding.session_file, { bigint: true });
         return { key: [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join('/'), bytes: Number(info.size) };
@@ -1229,7 +1269,7 @@ export class PiHostService {
       }
       const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
       settledPromise.catch(() => undefined);
-      this.windows.beginTurn(sessionId);
+      this.windows.beginTurn(sessionId,attemptId);
       promptAttempted = true;
       const accepted = await runtime.prompt(
         command ? prompt.trimStart() : withAttachmentContext(prompt, documents), images);
@@ -1337,6 +1377,9 @@ export class PiHostService {
     } finally {
       stopNotifications?.();
       if (this.activeAttempts.get(sessionId) === attemptId) {
+        this.windows.delete(sessionId);
+        const currentRuntime=this.runtimes.get(sessionId);
+        if(currentRuntime)this.dialogs.get(currentRuntime)?.list("",undefined);
         this.activeAttempts.delete(sessionId);
         this.attemptSettleBaselines.delete(sessionId);
       }
@@ -1425,6 +1468,9 @@ export class PiHostService {
       throw new HostError('unsupported_capability', 'Pi abort evidence is unavailable');
     } finally {
       if (this.activeAttempts.get(sessionId) === attemptId) {
+        this.windows.delete(sessionId);
+        const currentRuntime=this.runtimes.get(sessionId);
+        if(currentRuntime)this.dialogs.get(currentRuntime)?.list("",undefined);
         this.activeAttempts.delete(sessionId);
         this.attemptSettleBaselines.delete(sessionId);
       }

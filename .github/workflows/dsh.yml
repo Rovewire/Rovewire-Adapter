@@ -12,12 +12,20 @@ on:
       - 'packages/dsh/**'
       - '.github/workflows/dsh.yml'
       - 'packages/session-exchange.ts'
+      - 'packages/live-window.ts'
+      - 'packages/manifest.ts'
+      - 'packages/prepare.mjs'
+      - 'packages/*.json'
   push:
     branches: [main]
     paths:
       - 'packages/dsh/**'
       - '.github/workflows/dsh.yml'
       - 'packages/session-exchange.ts'
+      - 'packages/live-window.ts'
+      - 'packages/manifest.ts'
+      - 'packages/prepare.mjs'
+      - 'packages/*.json'
 
 defaults:
   run:
@@ -88,7 +96,7 @@ jobs:
       - name: Run owned Gateway and paired Pi tests
         env:
           ROVEWIRE_RUN_PI_HOST_E2E: '1'
-          ROVEWIRE_R2_E2E: '1'
+          ROVEWIRE_R3_E2E: '1'
         run: |
           npm ci
           npm run compile:tests

@@ -66,9 +66,9 @@
     "build": "tsc -p tsconfig.build.json",
     "test": "npm run compile:tests && node --test \".test-dist/tests/**/*.test.js\"",
     "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json",
-    "prebuild": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\"",
-    "pretypecheck": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\"",
-    "precompile:tests": "node -e \"require('node:fs').copyFileSync('../session-exchange.ts','src/session-exchange.ts')\""
+    "prebuild": "node ../prepare.mjs",
+    "pretypecheck": "node ../prepare.mjs",
+    "precompile:tests": "node ../prepare.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0"

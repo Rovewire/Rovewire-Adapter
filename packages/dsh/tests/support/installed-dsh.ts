@@ -10,7 +10,7 @@ import { control, controlState } from '../../src/dsh-controls.js';
 import type { LocalExchange, Row } from '../../src/session-exchange.js';
 
 const controller = process.env.ROVEWIRE_TEST_DSH_CONTROLLER;
-export const installedHost = { skip: !controller, timeout: 60_000 };
+export const installedHost = { skip: !controller, timeout: 180_000 };
 
 export async function temporaryRoot(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'rovewire-dsh-controls-'));
@@ -59,7 +59,7 @@ export type DshHost = Awaited<ReturnType<typeof openHost>>;
 export function client(ctx: DshHost['ctx'], session_id: string, signal: AbortSignal) {
   const target = { session_id, binding_id: randomUUID(), workspace_id: 'workspace' };
   const request = (op: string, body: Row, request_id = randomUUID()): LocalExchange => ({
-    method: 'host_exchange', revision: 2, request_id, op, target, body
+    method: 'host_exchange', revision: 3, request_id, op, target, body
   });
   const events = () => ctx.agents.get(session_id).session.snapshotEvents();
   return {

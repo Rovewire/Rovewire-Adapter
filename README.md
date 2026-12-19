@@ -1,19 +1,26 @@
 # Rovewire Adapter
 
-First-party connectors for [Rovewire](https://github.com/Rovewire/Rovewire).
-This repository contains **two independently built packages**. The Gateway,
-Core and host applications are not bundled into either adapter.
+First-party host connectors for [Rovewire](https://github.com/Rovewire/Rovewire).
+This repository contains **three independently built packages** implementing the sole **Host Session revision 3 (`host_session_v1_r3`)** contract. The Gateway, Core, and host applications are not bundled into any adapter.
 
 | Package | Role | Entry points |
 | --- | --- | --- |
-| [Pi](packages/pi) | Exposes native Pi sessions to the local Gateway | `@rovewire-labs/pi-rovewire`, `./protocol`, `pi-rovewire serve` |
-| [DSH](packages/dsh) | DSH requester, native host and Cordis integration | `@rovewire-labs/dsh-rovewire`, `./client`, `./dsh-host`, `./package.json`, `cordis.patch.yml` |
+| [Pi](packages/pi/README.md) | Exposes native Pi sessions to the local Gateway | `@rovewire-labs/pi-rovewire`, `./protocol`, `pi-rovewire serve` |
+| [DSH](packages/dsh/README.md) | DSH requester, native host, and Cordis integration | `@rovewire-labs/dsh-rovewire`, `./client`, `./dsh-host`, `./package.json`, `cordis.patch.yml` |
+| [Codex](packages/codex/README.md) | Official `codex app-server` connector (Reader + per-session Writer) | `@rovewire-labs/codex-rovewire`, `codex-rovewire` |
+
+## Documentation index
+
+- [Contributing guide](CONTRIBUTING.md) — repository layout, per-package build/test workflow, coding rules, and PR checklist.
+- [Adapter authoring guide](docs/adapter-authoring-guide.md) — technical guide for implementing new Host Session R3 adapters (capability manifests, occupancy model, Reader/Writer process lifecycle, bounded live windows, interactions, and verification gates).
+- [Local R3 acceptance](docs/acceptance.md) — paired real-Gateway and real-host acceptance procedures.
+- [Migration notes](docs/migration.md) — import provenance and R3 cutover rules.
+- Public protocol specification and compiled R3 schemas live in the main [`Rovewire`](https://github.com/Rovewire/Rovewire) repository under `docs/design/host-session-r3.md` and `docs/schemas/host-session-r3/`.
 
 ## Build from a fresh checkout
 
-Use Node 24 for both packages. Pi also tests Node 22.19.0; DSH tests 22.14.0.
-Run these commands from the repository root. There is no shared install or
-hoisting: each package owns its versions, TypeScript toolchain and lockfile.
+Use Node 24 for all three packages (Pi also tests Node 22.19.0; DSH also tests Node 22.14.0).
+Run these commands from the repository root. There is no shared install or workspace hoisting: each package owns its dependencies, TypeScript toolchain, and lockfile.
 
 ```sh
 npm --prefix packages/pi ci
@@ -26,13 +33,17 @@ npm --prefix packages/dsh run typecheck
 npm --prefix packages/dsh run license:check
 npm --prefix packages/dsh test
 npm --prefix packages/dsh run build
+
+npm --prefix packages/codex ci --ignore-scripts
+npm --prefix packages/codex run typecheck
+npm --prefix packages/codex run build
+npm --prefix packages/codex test
 ```
 
-Run commands in each package's own guide from that package directory.
-Both private packages use the shared `packages/session-exchange.ts` source. Build them locally from this checkout.
+All three packages generate their local copy of the shared R3 modules (`packages/session-exchange.ts`, `packages/live-window.ts`, `packages/manifest.ts`, `packages/operations.json`, `packages/host-session-r3-{request,response}.schema.json`) via `packages/prepare.mjs` during `pretypecheck` / `prebuild` / `precompile:tests`. Edit the single source files in `packages/`, never the generated copies inside each package.
 
 ## Integration and verification
 
-The Gateway authenticates both session connectors. Its only session contract is `host_exchange` with revision 2 and `host_session_v1_r2`. Device file transfer and per-session grants are separate from message admission. Keep native DSH and Pi permissions in force.
+The Gateway authenticates every local connector and negotiates `host_session_v1_r3` (`method: "host_exchange"`, `revision: 3`). Capability routing is driven strictly by each installation's declared `Manifest` rather than host names. Device file transfer and per-session grants remain separate from message admission, and native host permissions remain authoritative.
 
-See [local acceptance](docs/acceptance.md). The repository and both packages use [Apache-2.0](LICENSE).
+See [local acceptance](docs/acceptance.md) for isolated real-host runs. This repository and all first-party packages are licensed under [Apache-2.0](LICENSE).

@@ -201,7 +201,6 @@ test('a token file must contain exactly 64 hex characters', async (t) => {
     agentDir: join(root, 'agent'),
     sessionDir: join(root, 'sessions'),
     workspaces: JSON.parse(workspaceJson(workspace)) as ServeOptions['workspaces'],
-    piCli: 'fake-pi'
   };
   await assert.rejects(
     startServe(options),
@@ -231,7 +230,6 @@ test('serve starts and stops a loopback listener', async (t) => {
     agentDir: join(root, 'agent'),
     sessionDir: join(root, 'sessions'),
     workspaces: JSON.parse(workspaceJson(workspace)) as ServeOptions['workspaces'],
-    piCli: 'fake-pi'
   });
   assert.equal(running.address.host, '127.0.0.1');
   assert.ok(running.address.port > 0);
@@ -261,7 +259,6 @@ test('serve wires the host and catalog over the loopback socket', { skip: needsP
     agentDir: env.agentDir,
     sessionDir: env.sessionDir,
     workspaces: JSON.parse(workspaceJson(env.workspace)) as ServeOptions['workspaces'],
-    piCli: 'fake-pi',
     ...(pi.entry ? { piPackage: pi.entry } : {})
   });
   t.after(async () => {
@@ -313,8 +310,6 @@ test('the spawned bin serves without writing stdout and stops on SIGTERM', async
       join(root, 'sessions'),
       '--workspaces-json',
       workspaceJson(workspace),
-      '--pi-cli',
-      'fake-pi'
     ],
     { stdio: ['ignore', 'pipe', 'pipe'] }
   );

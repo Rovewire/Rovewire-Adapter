@@ -21,28 +21,22 @@ async function sessionPanel() {
     records: [] as object[],
   };
   const transport = {
-    connect: async () => ({ capabilities: ['host_session_v1_r2'],
+    connect: async () => ({ capabilities: ['host_session_v1_r3'],
       identity: 'a'.repeat(64), address: 'b'.repeat(64) }),
     hostExchange: async ({ op, body }: { op: string; body: Record<string, unknown> }) => {
       calls.push(op);
       switch (op) {
-        case 'host.describe': return { result: { hosts: [{ host_ref: 'host' }] } };
+        case 'host.describe': return { result: { hosts: [{ host_ref:'host',profile_epoch:'p',operations:{'session.create':{enabled:false}} }] } };
         case 'catalog.list': return { result: {
-          workspaces: [{ workspace_id: 'ws', directions: ['read'] }],
+          workspaces: [{ workspace_id:'ws',label:'ws' }],
           sessions: [{ native_handle: 'native', workspace_id: 'ws' }],
         } };
-        case 'session.bind': return { result: { binding: { session_id: 'session', binding_id: 'binding',
-          profile: { epoch: 'profile', features: [{ name: 'live.baseline' }, { name: 'live.pull' }] } } } };
-        case 'state.read': return { result: {
-          projections: [{ key: 'session.state', value: host.state,
-            freshness: host.state === 'unknown' ? 'unknown' : 'authoritative' }],
-          pending: [host.revision],
-        } };
-        case 'history.page': return { result: { cut: String(host.revision), records: host.records } };
-        case 'live.baseline': return { result: { epoch: 'epoch', revision: String(host.revision), active: [
-          { message_id: 'message', stream_id: 'stream', next_index: 2,
-            blocks: [{ id: 'part', type: 'text', text: 'revision ' + host.revision }] },
-        ] } };
+        case 'session.bind': return {result:{session_id:'session',binding_id:'binding',head:'0',
+          manifest:{profile_epoch:'p',operations:{'live.baseline':{enabled:true},'live.pull':{enabled:true}}}}};
+        case 'state.read':return {result:{head:'0',profile_epoch:'p',state:host.state,pending:[host.revision]}};
+        case 'history.page':return {result:{cut:String(host.revision),records:host.records}};
+        case 'live.baseline':return {result:{epoch:'epoch',after:String(host.revision),active:true,attempt_id:'a',
+          blocks:[{block_id:'part',order:'0',kind:'text',text:'revision '+host.revision}]}};
         case 'live.pull':
           if (host.fail) throw Object.assign(new Error(host.fail), { code: host.fail });
           assert.equal(body.after, String(host.revision));
@@ -96,7 +90,7 @@ test('resume from a current baseline and keep committed messages ahead of late p
   assert.equal((await request('sync')).drafts[0]?.text, 'revision 12');
   assert.deepEqual(calls.filter(op => op.startsWith('live.')), ['live.baseline', 'live.pull']);
   host.records = [{ kind: 'message.committed', cursor: '12', payload: { message_id: 'message',
-    role: 'assistant', content: [{ type: 'text', text: 'complete' }] } }];
+    role: 'assistant', blocks:[{block_id:'part',kind:'text',text:'complete'}] } }];
   const committed = await request('sync');
   assert.deepEqual(committed.drafts, []);
   assert.equal(committed.rows[0]?.text, 'complete');

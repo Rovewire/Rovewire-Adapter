@@ -1,131 +1,65 @@
-import { isRecord } from './json.js';
-
-type Generation = {
-  message: string; next: number; chars: number; blocks: Map<string, { kind: string; text: string }>;
-};
-const invalid = (): never => { throw new Error('Live baseline required'); };
-function id(value: unknown): string {
-  return typeof value === 'string' && value.length > 0 ? value : invalid();
+import {isRecord} from './json.js';
+type Block={kind:string;text:string;order:number};
+function invalid():never{throw new Error('Live baseline required')}
+function seq(v:unknown){
+  if(typeof v!=='string'||!/^(0|[1-9]\d*)$/.test(v))return invalid();
+  return BigInt(v);
 }
-function cursor(value: unknown): bigint {
-  const s = id(value);
-  if (!/^(0|[1-9][0-9]{0,19})$/.test(s) || BigInt(s) > 18446744073709551615n) return invalid();
-  return BigInt(s);
-}
-
-/** Committed identities win regardless of arrival order. Rebaseline on any ambiguous overlap. */
-export class SessionPreview {
-  private epoch = '';
-  private revision = 0n;
-  private active = new Map<string, Generation>();
-  private committed = new Set<string>();
-
-  get position() { return { epoch: this.epoch, after: String(this.revision) }; }
-  get hasBaseline() { return this.epoch !== ''; }
-
-  /** Drop provisional content without forgetting which messages have already settled. */
-  pause(): void {
-    this.epoch = '';
-    this.revision = 0n;
-    this.active.clear();
-  }
-
-  commit(message: string, stream?: string): void {
-    this.committed.add(message);
-    if (stream) this.committed.add(stream);
-    for (const [k, v] of this.active) {
-      if (this.committed.has(k) || this.committed.has(v.message)) this.active.delete(k);
+export class SessionPreview{
+  private epoch='';
+  private attempt='';
+  private revision=0n;
+  private blocks=new Map<string,Block>();
+  private committed=new Set<string>();
+  get position(){return {epoch:this.epoch,after:String(this.revision)}}
+  get hasBaseline(){return !!this.epoch}
+  pause(){this.epoch='';this.blocks.clear();this.revision=0n}
+  commit(...ids:string[]){
+    for(const id of ids)if(id){
+      this.committed.add(id);this.blocks.delete(id);
+      if(this.committed.size>1024)this.committed.delete(this.committed.values().next().value!);
     }
-    while (this.committed.size > 2048) this.committed.delete(this.committed.values().next().value!);
   }
-
-  baseline(input: Record<string, unknown>): void {
-    const epoch = id(input.epoch);
-    const revision = cursor(input.revision);
-    if (this.epoch === epoch && revision <= this.revision) return;
-    if (!Array.isArray(input.active)) return invalid();
-    const next = new Map<string, Generation>();
-    for (const item of input.active) {
-      if (!isRecord(item) || !Array.isArray(item.blocks) || !Number.isSafeInteger(item.next_index)) return invalid();
-      const message = id(item.message_id);
-      const stream = id(item.stream_id);
-      if (this.committed.has(stream) || this.committed.has(message)) continue;
-      const blocks: Generation['blocks'] = new Map();
-      for (const part of item.blocks) {
-        if (!isRecord(part)) return invalid();
-        blocks.set(id(part.id), { kind: id(part.type), text: typeof part.text === 'string' ? part.text : '' });
-      }
-      next.set(stream, { message, next: Number(item.next_index), blocks,
-        chars: [...blocks.values()].reduce((n, b) => n + (b.kind === 'text' ? [...b.text].length : 0), 0) });
+  private update(map:Map<string,Block>,value:unknown,delta=false){
+    if(!isRecord(value)||typeof value.block_id!=='string'||typeof value.kind!=='string')return invalid();
+    if(this.committed.has(value.block_id))return;
+    const old=map.get(value.block_id);
+    if(delta&&(!old||old.kind!==value.kind))return invalid();
+    const text=(delta?old!.text:'')+(typeof value.text==='string'?value.text:'');
+    if(Buffer.byteLength(text)>65536)return invalid();
+    map.set(value.block_id,{kind:value.kind,text,order:Number(seq(value.order))});
+    if(map.size>256||Buffer.byteLength(JSON.stringify([...map]))>524288)return invalid();
+  }
+  baseline(input:Record<string,unknown>){
+    if(input.active===false)return this.pause();
+    if(typeof input.epoch!=='string'||!input.epoch||typeof input.attempt_id!=='string'||!Array.isArray(input.blocks))return invalid();
+    const revision=seq(input.after);
+    if(this.epoch===input.epoch&&revision<=this.revision)return;
+    const next=new Map<string,Block>();
+    for(const item of input.blocks)this.update(next,item);
+    this.epoch=input.epoch;this.revision=revision;this.attempt=input.attempt_id;this.blocks=next;
+  }
+  apply(input:Record<string,unknown>){
+    if(input.epoch!==this.epoch||!Array.isArray(input.frames)||!this.hasBaseline)return invalid();
+    const next=new Map(this.blocks);
+    let cursor=this.revision;
+    const changes=[];
+    for(const f of input.frames){
+      if(!isRecord(f)||f.epoch!==this.epoch||f.attempt_id!==this.attempt)return invalid();
+      const through=seq(f.through_index);
+      if(through<=cursor)continue;
+      if(seq(f.index)!==cursor+1n||through<seq(f.index))return invalid();
+      if(typeof f.kind==='string'&&(f.kind.startsWith('content.')||f.kind.startsWith('tool.')))
+        this.update(next,f.payload,f.kind==='content.delta');
+      cursor=through;
+      changes.push({chars:[...next.values()].reduce((n,b)=>n+Array.from(b.text).length,0)});
     }
-    this.active = next;
-    this.epoch = epoch;
-    this.revision = revision;
+    if(seq(input.next)>cursor)return invalid();
+    this.blocks=next;this.revision=cursor;
+    return changes;
   }
-
-  apply(input: Record<string, unknown>) {
-    const accepted: { frame: Record<string, unknown>; chars?: number }[] = [];
-    if (!this.epoch || input.epoch !== this.epoch || !Array.isArray(input.frames)) return invalid();
-    for (const frame of input.frames) {
-      if (!isRecord(frame) || frame.epoch !== this.epoch || !isRecord(frame.payload)) return invalid();
-      const first = cursor(frame.revision);
-      const last = cursor(frame.through_revision ?? frame.revision);
-      if (last < first) return invalid();
-      if (last <= this.revision) continue;
-      if (first !== this.revision + 1n || frame.kind === 'stream.gap') return invalid();
-      const stream = id(frame.stream_id);
-      const message = id(frame.message_id);
-      const end = Number(frame.through_index ?? frame.index);
-      if (!Number.isSafeInteger(end) || !Number.isSafeInteger(frame.index) || end < Number(frame.index) ||
-          BigInt(end - Number(frame.index)) !== last - first) return invalid();
-      if (frame.kind === 'tool.execution') {
-        accepted.push({ frame });
-        this.revision = last;
-        continue;
-      }
-      if (!this.committed.has(stream) && !this.committed.has(message)) {
-        if (frame.kind === 'stream.started') {
-          if (frame.index !== 0 || this.active.has(stream)) return invalid();
-          this.active.set(stream, { message, next: 0, chars: 0, blocks: new Map() });
-        }
-        const gen = this.active.get(stream);
-        if (!gen || gen.next !== frame.index || gen.message !== message) return invalid();
-        gen.next = end + 1;
-        if (frame.kind === 'stream.ended') this.active.delete(stream);
-        if (frame.kind === 'content.started') {
-          gen.blocks.set(id(frame.block_id), { kind: id(frame.payload.type), text: '' });
-        }
-        if (frame.kind === 'content.delta' || (frame.kind === 'content.completed' && frame.block_id)) {
-          const block = gen.blocks.get(id(frame.block_id));
-          if (!block || block.kind !== frame.payload.type) return invalid();
-          if (typeof frame.payload.text === 'string') {
-            if (frame.kind === 'content.completed' && block.text.length > frame.payload.text.length &&
-                block.text.startsWith(frame.payload.text)) return invalid();
-            if (block.kind === 'text') {
-              const delta = frame.payload.text;
-              if (frame.kind === 'content.completed') gen.chars += [...delta].length - [...block.text].length;
-              else {
-                gen.chars += [...delta].length;
-                if (/[\ud800-\udbff]$/.test(block.text) && /^[\udc00-\udfff]/.test(delta)) gen.chars--;
-              }
-            }
-            block.text = frame.kind === 'content.delta' ? block.text + frame.payload.text : frame.payload.text;
-            if (block.text.length > 1048576) return invalid();
-          }
-        }
-        accepted.push({ frame, chars: gen.chars });
-      }
-      this.revision = last;
-    }
-    if (cursor(input.next) > this.revision) return invalid();
-    return accepted;
-  }
-
-  drafts() {
-    return [...this.active.entries()].flatMap(([attemptId, gen]) =>
-      ['text', 'reasoning'].flatMap(kind => {
-        const text = [...gen.blocks.values()].filter(b => b.kind === kind).map(b => b.text).join('');
-        return text ? [{ attemptId, kind: kind === 'text' ? 'agent' : 'reasoning', text }] : [];
-      }));
+  drafts(){
+    return [...this.blocks.values()].sort((a,b)=>a.order-b.order).filter(b=>b.text)
+      .map(b=>({attemptId:this.attempt,kind:b.kind==='reasoning'?'reasoning':'agent',text:b.text}));
   }
 }

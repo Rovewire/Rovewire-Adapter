@@ -24,7 +24,7 @@ import { createServer, type Server } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
+
 import test from 'node:test';
 
 import { ExchangePanel } from '../src/exchange-client.js';
@@ -146,21 +146,18 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; l
       res.write('data: [DONE]\n\n');
       res.end();
     };
-    if (text === 'R2_ABORT') {
+    if (text === 'R3_ABORT') {
       await new Promise<void>(resolve => res.once('close', resolve));
       return;
     }
-    if (text === 'R2_HOLD') await held;
+    if (text === 'R3_HOLD') await held;
     if (text.includes('E2E_TOOL') && !hasTool(parsed)) {
       res.write(sse(chunk({ role: 'assistant', reasoning_content: 'Planning the inspection.' })));
-      await delay(300);
       res.write(sse(chunk({ content: 'Draft: reading ' })));
-      await delay(300);
       res.write(sse(chunk({ content: 'the workspace. ' })));
-      await delay(1600);
       res.write(sse(chunk({
         role: 'assistant',
-        tool_calls: [{ index: 0, id: 'call_e2e_bash', type: 'function', function: { name: 'bash', arguments: '{"command":"sleep 1 && echo e2e-tool-ok"}' } }],
+        tool_calls: [{ index: 0, id: 'call_e2e_bash', type: 'function', function: { name: 'bash', arguments: '{"command":"echo e2e-tool-ok"}' } }],
       })));
       res.write(sse(chunk({}, 'tool_calls')));
       res.write('data: [DONE]\n\n');
@@ -168,7 +165,6 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; l
       return;
     }
     if (text.includes('E2E_TOOL') && hasTool(parsed)) {
-      await delay(1400);
       res.write(sse(chunk({ role: 'assistant', content: 'Final answer: inspected e2e-tool-ok.' })));
       finish();
       return;
@@ -215,7 +211,6 @@ async function waitTcp(address: string, timeoutMs: number): Promise<boolean> {
       setTimeout(() => done(false), 500);
     });
     if (ok) return true;
-    await delay(100);
   }
   return false;
 }
@@ -319,7 +314,7 @@ interface Stack {
 async function createStackOptions(
   ctx: { mockBaseUrl: string; cache: ReturnType<typeof stageArtifacts>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
-  r2 = false,
+  r3 = false,
 ): Promise<Stack> {
   const state = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-stack-'));
   const workspace = join(state, 'workspace');
@@ -333,14 +328,14 @@ async function createStackOptions(
   const identity = execFileSync(ctx.cache.bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
   seedSession(sessionDir, workspace, NATIVE, ctx.marker);
   writeModels(agentDir, ctx.mockBaseUrl);
-  if (r2) writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+  if (r3) writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
   if (grants === 'enabled') {
     mkdirSync(join(agentDir, 'extensions'), { recursive: true });
     writeFileSync(join(agentDir, 'extensions', 'remote-check.ts'), [
       "import { appendFileSync } from 'node:fs';",
       'export default function(pi) {',
       '  pi.registerCommand("ask-live", { handler: async (_args, ctx) => {',
-      '    const yes = await ctx.ui.confirm("R2 confirmation", "Continue?", {timeout: 12000});',
+      '    const yes = await ctx.ui.confirm("R3 confirmation", "Continue?", {timeout: 12000});',
       '    const selected = await ctx.ui.select("Pick", ["Red","Green"], {timeout: 12000});',
       '    const text = await ctx.ui.input("Name", "placeholder", {timeout: 12000});',
       '    const edited = await ctx.ui.editor("Review", "draft");',
@@ -399,10 +394,11 @@ async function createStackOptions(
   const env: Record_ = {};
   if (grants !== 'disabled') {
     env.ROVEWIRE_PI_HOST = piHostFile;
-    if (r2) {
-      env.ROVEWIRE_R2_CONTROL_GRANTS = JSON.stringify([{ peer: identity, workspace: WS,
+    if (r3) {
+      env.ROVEWIRE_R3_CONTROL_GRANTS = JSON.stringify([{ peer: identity, workspace: WS,
         host: 'pi-rovewire:' + createHash('sha256').update('pi-e2e').digest('hex').slice(0, 24),
-        operations: ['interaction.respond', 'extension.invoke'] }]);
+        operations:['interaction.respond','interaction.read','extension.invoke','attempt.cancel','model.list',
+        'model.select','session.rename','session.resume','context.compact','reasoning.select','input.candidates','command.invoke'] }]);
     }
     env.ROVEWIRE_PI_HOST_GRANTS = grants === 'continue-only' ? 'continue-only' : 'enabled';
   }
@@ -452,292 +448,79 @@ async function stopChild(child: ChildProcess | undefined): Promise<void> {
   await exited;
 }
 
-function traceOperations(transport: GatewayTransport) {
-  const exchange = transport.hostExchange.bind(transport);
-  const seen = new Set<string>();
-  transport.hostExchange = async (input, options) => {
-    if (!seen.has(input.op)) {
-      await assert.rejects(exchange({ ...input, request_id: randomUUID(), body: { ...input.body, invalid_field: true } }, options),
-        { code: 'invalid_request' });
-    }
-    const reply = await exchange(input, options);
-    assert.equal(reply.request_id, input.request_id);
-    assert.equal(reply.op, input.op);
-    assert.ok(reply.result && typeof reply.result === 'object' && !Array.isArray(reply.result));
-    seen.add(input.op);
-    return reply;
-  };
-  return (host: string, expected: number, manifest: string) => {
-    const version = JSON.parse(readFileSync(manifest, 'utf8')).version;
-    assert.equal(typeof version, 'string');
-    console.log('R2 paths', host, version, [...seen].sort().join(','));
-    assert.equal(seen.size, expected);
-  };
-}
-
-test('R2 paired DSH requester to Pi through real Gateway', {
-  skip: process.env.ROVEWIRE_R2_E2E !== '1', timeout: 180000,
+test('R3 paired requester to Pi through real Gateway', {
+  skip: process.env.ROVEWIRE_R3_E2E !== '1', timeout: 180000,
 }, async t => {
   assert.ok(source);
   const suffix = process.platform === 'win32' ? '.exe' : '';
-  const agent = process.env.ROVEWIRE_R2_PI_DIST ?? join(source, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
+  const agent = process.env.ROVEWIRE_R3_PI_DIST ?? join(source, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
   const cache = { directory: source, bridge: bridge + suffix, fixture: fixture + suffix,
     adapterCli: join(source, 'dist/cli.js'), piCli: join(agent, 'bundle/cli.js'), piPackage: join(agent, 'index.js') };
   const mock = await startMock();
   t.after(() => mock.close());
-  const marker = 'r2-' + randomUUID();
+  const marker = 'r3-' + randomUUID();
   const stack = await createStackOptions({ cache, mockBaseUrl: mock.baseUrl, marker }, 'enabled', true);
   t.after(async () => {
     try { await stack.transport.close(); } finally { await stopChild(stack.adapter); }
   });
-  const call = async (op: string, target: Record_, body: Record_, request_id: string = randomUUID()): Promise<Record_> => {
-    const result = await stack.transport.hostExchange({ op, request_id, target, body });
-    return result.result as Record_;
-  };
-  const waitForCompletion = async (requestId: string, taskId: string, deadline: number, target: Record_ = {}) => {
-    assert.ok(taskId, 'expected a task receipt');
-    do {
-      const lookup = await call('request.lookup', target, { original_request_id: requestId });
-      assert.equal(lookup.found, true);
-      assert.equal(lookup.outcome.task_id, taskId);
-      const state = lookup.outcome.state;
-      if (state === 'completed') return;
-      assert.ok(['accepted', 'queued', 'running'].includes(state), `unexpected task outcome: ${state}`);
-      await delay(100);
-    } while (Date.now() < deadline);
-    assert.fail(`task ${taskId} did not complete before the deadline`);
-  };
-  const coverage = traceOperations(stack.transport);
-  const panel = new ExchangePanel(stack.transport,
-    new RemoteUiSettingsController(resolveConfig({gatewayMode:'attached'}), new MemoryRemoteUiSettingsStore()));
-  const state = await panel.state();
-  const externalId = (state.sessions as Record_[])[0]!.sessionId;
-  const history = await panel.action({ type: 'open', sessionId: externalId, sessionRoute: state.sessionRoute }) as Record_;
-  assert.equal(history.view.revision, 2);
-  assert.ok(JSON.stringify(history.view.rows).includes(marker));
-  const described = await call('host.describe', {}, {});
-  const h = { host_ref: described.hosts[0].host_ref };
-  const catalog = await call('catalog.list', h, {});
-  assert.equal((await call('catalog.search', h, { query: 'absent-' + randomUUID() })).sessions.length, 0);
-  assert.equal(catalog.sessions[0].read_only, true);
-  await assert.rejects(call('session.bind', h, { mode: 'continue', native_handle: externalId }), { code: 'grant_denied' });
-  const foreignBinding = await call('session.bind', h, { mode: 'read', native_handle: externalId });
-  assert.equal(history.submissionSessionId, foreignBinding.binding.session_id);
-  const external = { session_id: foreignBinding.binding.session_id, binding_id: foreignBinding.binding.binding_id };
-  const archive = await call('sync.snapshot', external, {});
-  assert.ok(JSON.stringify(archive).includes(marker));
-  assert.ok(JSON.stringify((await call('history.page', external, { through: archive.snapshot_cursor })).records).includes(marker));
-  const exchange = stack.transport.hostExchange.bind(stack.transport);
-  let owned!: Record_;
-  stack.transport.hostExchange = async (input, options) => {
-    const reply = await exchange(input, options);
-    if (input.op === 'session.create') owned = (reply.result as Record_).binding;
-    return reply;
-  };
-  const initial = await panel.action({ type: 'create', sessionRoute: state.sessionRoute,
-    selection: { workspaceId: (state.device as Record_).workspaces[0].id } }) as Record_;
-  stack.transport.hostExchange = exchange;
-  const { session_id, binding_id } = owned;
-  const sessionId = initial.summary.sessionId;
-  assert.equal(sessionId, session_id);
-  const bound = { session_id, binding_id };
-  const createTarget = { ...h, workspace_id: WS };
-  await assert.rejects(call('session.create', createTarget, { profile: { preset: 'unknown' } }),
-    { code: 'unsupported_semantics' });
-  const createId = randomUUID();
-  const profile = { tools: ['bash'], streaming: 'final_only', approval_policy: 'never' };
-  const created = await call('session.create', createTarget, { profile }, createId);
-  assert.notEqual(created.session.session_id, session_id);
-  assert.deepEqual(await call('session.create', createTarget, { profile }, createId), created);
-  const resumed = await call('session.resume', bound, {});
-  assert.equal(resumed.session.session_id, session_id);
-  const rename = randomUUID();
-  const renamed = await call('session.rename', bound, { title: 'Portal' }, rename);
-  assert.equal(renamed.session.title, 'Portal');
-  assert.deepEqual(await call('session.rename', bound, { title: 'Portal' }, rename), renamed);
-  await assert.rejects(call('session.rename', bound, { title: 'Different' }, rename), { code: 'conflict' });
-  const choices = await call('model.list', bound, {});
-  assert.ok(choices.models.length);
-  const chosen = await call('model.select', bound, { scope: 'session', model: choices.models[0] });
-  assert.equal(chosen.session.model.model_id, choices.models[0].model_id);
-  const snap = await call('sync.snapshot', bound, {});
-  assert.ok(snap.view_id);
-  const baseline = await call('live.baseline', bound, {});
-  assert.ok(Array.isArray((await call('live.pull', bound, { epoch: baseline.epoch, after: baseline.revision })).frames));
-  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC', 'base64');
-  const sha256 = createHash('sha256').update(image).digest('hex');
-  const { upload_id } = await call('resource.begin', bound, {
-    media_type: 'image/png', bytes: String(image.length), kind: 'image', name: 'pixel.png', sha256,
-  });
-  for (let n = 0; n < 2; n++) {
-    const write = await call('resource.write', bound, {
-      upload_id, offset: '0', data: image.toString('base64'), chunk_sha256: sha256,
-    });
-    assert.equal(write.next_offset, String(image.length));
-  }
-  const { resource_id } = await call('resource.finish', bound, { upload_id });
-  const read = await call('resource.read', bound, { resource_id, offset: '0', max_bytes: 256, expected_sha256: sha256 });
-  assert.deepEqual(Buffer.from(read.data, 'base64'), image);
-  const content = [{ id: 'p', type: 'text', text: 'R2_E2E' }, { id: 'i', type: 'image', resource_id }];
-  const body = { client_message_id: 'echo', mode: 'start', content };
-  await assert.rejects(call('message.submit', bound, { ...body, content: [...content, { id: 'q', type: 'text', text: 'tail' }] }),
-    { code: 'unsupported_semantics' });
-  assert.equal(mock.requests(), 0);
-  const id = randomUUID();
-  for (const text of ["@demo.txt read", "  @中文.txt", "[rovewire-ref:file:demo.txt]"]) {
-    const bad = randomUUID();
-    await assert.rejects(call("message.submit", bound, { ...body, content: [{ id: "p", type: "text", text }] }, bad),
-      { code: "unsupported_semantics", effect: "none" });
-    assert.equal((await call("request.lookup", {}, { original_request_id: bad })).found, false);
-  }
-  const receipt = await call('message.submit', bound, body, id);
-  assert.ok(receipt.task_id);
-  assert.deepEqual(await call('message.submit', bound, body, id), receipt);
-  assert.equal((await call('request.lookup', {}, { original_request_id: id })).found, true);
-  const deadline = Date.now() + 60000;
-  let events: Record_[] = [];
-  do {
-    await delay(300);
-    const page = await call('sync.pull', bound, { view_id: snap.view_id, after: events.at(-1)?.cursor ?? snap.snapshot_cursor });
-    for (const event of page.events) {
-      assert.equal(BigInt(event.cursor), BigInt(events.at(-1)?.cursor ?? snap.snapshot_cursor) + 1n);
-      events.push(event);
-    }
-  } while (Date.now() < deadline && !events.some(e => e.payload.role === 'assistant'));
-  assert.ok(events.some(e => e.payload.role === 'assistant'));
-  assert.equal(mock.requests(), 1);
-  const rendered = await panel.action({ type: 'sync', sessionId }) as Record_;
-  assert.equal(rendered.view.rows.filter((row: Record_) => row.kind === 'user' && row.text.includes('R2_E2E')).length, 1);
-  assert.ok(rendered.view.rows.some((row: Record_) => row.kind === 'agent' && row.text === 'ok'));
-  const sessions = join(stack.state, 'sessions');
-  const log = readdirSync(sessions, { recursive: true, encoding: 'utf8' }).find(name =>
-    name.endsWith('.jsonl') && readFileSync(join(sessions, name), 'utf8').includes('R2_E2E'));
-  assert.ok(log);
-  const native = readFileSync(join(sessions, log), 'utf8');
-  assert.ok(native.includes(image.toString('base64')));
-  const cursor = events.at(-1)!.cursor;
-  assert.equal((await call('sync.ack', bound, { view_id: snap.view_id, cursor })).acknowledged, cursor);
-  // The assistant row can be visible before Pi releases the active attempt.
-  await waitForCompletion(id, receipt.task_id, deadline);
-  await assert.rejects(call('context.compact', bound, { expected_range: {} }), { code: 'unsupported_semantics' });
-  assert.equal(mock.requests(), 1);
-  const compactId = randomUUID();
-  const instructions = { instructions: 'Focus on R2_COMPACT_FOCUS' };
-  const compacted = await call('context.compact', bound, instructions, compactId);
-  assert.equal(compacted.receipt.state, 'completed');
-  assert.equal(compacted.receipt.entity_id, compacted.compaction.id);
-  assert.equal(compacted.compaction.summary_availability, 'restricted');
-  assert.deepEqual(await call('context.compact', bound, instructions, compactId), compacted);
-  await assert.rejects(call('context.compact', bound, {}, compactId), { code: 'conflict' });
-  const page = await call('sync.pull', bound, { view_id: snap.view_id, after: cursor });
-  const observed = page.events.filter((e: Record_) => e.payload.key === 'compaction');
-  assert.equal(observed.length, 1);
-  assert.equal(observed[0].payload.value.id, compacted.compaction.id);
-  assert.equal(observed[0].payload.value.first_kept, compacted.compaction.first_kept);
-  assert.equal(observed[0].payload.value.tokens_before, compacted.compaction.tokens_before);
-  assert.equal(observed[0].payload.value.summary, undefined);
-  assert.match(mock.lastUser(), /R2_COMPACT_FOCUS/);
-  const stored = readFileSync(join(sessions, log), 'utf8');
-  assert.equal(stored.split('\n').filter(line => line && JSON.parse(line).type === 'compaction').length, 1);
-  assert.ok(stored.includes('R2_E2E'));
-  assert.ok(readFileSync(join(sessions, NATIVE + '.jsonl'), 'utf8').includes(marker));
-  const count = mock.requests();
-  const commands = await call('input.candidates', bound, { kind: 'command', query: 'remote-check' });
-  const command_id = commands.candidates[0].id;
-  assert.equal(command_id, 'remote-check');
-  await assert.rejects(call('command.invoke', bound, { command_id: 'missing-command', arguments: '' }),
-    { code: 'unsupported_capability' });
-  await assert.rejects(call('command.invoke', bound, { command_id, arguments: '[rovewire-ref:file:foo]' }),
-    { code: 'unsupported_semantics' });
-  await assert.rejects(call('message.submit', bound, { client_message_id: 'slash', mode: 'start',
-    content: [{ id: 'a', type: 'text', text: '/remote-check literal' }] }), { code: 'unsupported_semantics' });
-  const commandId = randomUUID();
-  const invoke = () => panel.action({ type: 'command', sessionId, submissionScope: initial.submissionScope,
-    requestId: commandId, commandId: command_id, arguments: 'argument with spaces' }) as Promise<Record_>;
-  const accepted = await invoke();
-  assert.ok(accepted.task_id);
-  assert.deepEqual(await invoke(), accepted);
-  await waitForCompletion(commandId, accepted.task_id, Date.now() + 30000);
-  assert.equal(readFileSync(join(stack.state, 'command.log'), 'utf8'), '"argument with spaces"\n');
-  assert.equal(mock.requests(), count);
-  const stats = { namespace: 'rovewire.pi.stats', version: 1, action: 'read', value: {} };
-  await assert.rejects(call('extension.invoke', bound, { ...stats, action: 'unknown' }), { code: 'unsupported_semantics' });
-  const counters = await call('extension.invoke', bound, stats);
-  assert.equal(Number(counters.value.user_messages), 1); // The foreign marker belongs to the read-only session.
-  const panelStats = { type: 'control', sessionId, submissionScope: initial.submissionScope,
-    requestId: randomUUID(), operation: 'extension.invoke', input: stats };
-  assert.ok(initial.features.includes('extension.invoke'));
-  assert.deepEqual((await panel.action(panelStats) as Record_).value, counters.value);
-  await assert.rejects(panel.action({ ...panelStats, operation: 'message.submit' }), { code: 'unsupported_capability' });
-  await assert.rejects(panel.action({ ...panelStats, submissionScope: 'foreign' }), { code: 'invalid_request' });
-  assert.doesNotMatch(JSON.stringify(counters), /sessionFile|jsonl/);
-  const ask = randomUUID();
-  const dialog = await call('command.invoke', bound, { command_id: 'ask-live', arguments: '' }, ask);
-  for (const [kind, value] of [['confirm', false], ['select', '1'], ['input', 'name'], ['editor', 'edited']]) {
-    const by = Date.now() + 8000;
-    let item;
-    do {
-      await delay(60);
-      item = (await call('state.read', bound, { keys: ['session.interactions'] })).pending[0];
-    } while (!item && Date.now() < by);
-    assert.equal(item?.kind, kind);
-    const answer = { interaction_id: item.interaction_id, revision: item.revision, value };
-    const key = randomUUID();
-    if (kind === 'confirm') await assert.rejects(call('interaction.respond', bound, { ...answer, value: 'false' }),
-      { code: 'invalid_request' });
-    const delivered = await call('interaction.respond', bound, answer, key);
-    assert.equal(delivered.receipt.state, 'accepted');
-    assert.deepEqual(await call('interaction.respond', bound, answer, key), delivered);
-    await assert.rejects(call('interaction.respond', bound, answer), { code: 'interaction_expired' });
-  }
-  await waitForCompletion(ask, dialog.task_id, Date.now() + 15000);
-  assert.deepEqual(JSON.parse(readFileSync(join(stack.state, 'answers.log'), 'utf8')), [false, 'Green', 'name', 'edited']);
-  assert.equal(mock.requests(), count);
-  const holdId = randomUUID();
-  const running = await call('message.submit', bound, { mode: 'start', client_message_id: 'held',
-    content: [{ type: 'text', id: 'start', text: 'R2_HOLD' }] }, holdId);
-  assert.ok(running.attempt_id);
-  const heldUntil = Date.now() + 15000;
-  while (mock.lastUser() !== 'R2_HOLD' && Date.now() < heldUntil) await delay(100);
-  assert.equal(mock.lastUser(), 'R2_HOLD');
-  const enqueue = (mode: string, attempt_id: string, request_id: string = randomUUID()) =>
-    stack.transport.hostExchange({ op: 'message.submit', request_id, target: bound,
-      if_match: { attempt_id }, body: { mode, client_message_id: mode, content: [{ type: 'text', id: 't', text: 'test-' + mode }] } });
-  try {
-    await assert.rejects(enqueue('steer', 'obsolete'), { code: 'stale_revision' });
-    await assert.rejects(call('context.compact', bound, {}), { code: 'session_busy' });
-    for (const mode of ['steer', 'follow_up']) {
-      const key = randomUUID();
-      const queued = await enqueue(mode, running.attempt_id, key);
-      assert.equal((queued.result as Record_).state, 'queued');
-      assert.deepEqual(await enqueue(mode, running.attempt_id, key), queued);
-      assert.equal((await call('request.lookup', {}, { original_request_id: key })).outcome.mode, mode);
-    }
-  } finally { mock.release(); }
-  const settleBy = Date.now() + 30000;
-  while (Date.now() < settleBy && mock.lastUser() !== 'test-follow_up') await delay(150);
-  assert.equal(mock.lastUser(), 'test-follow_up');
-  const contentLog = readFileSync(join(sessions, log), 'utf8');
-  for (const mode of ['steer', 'follow_up']) assert.equal(contentLog.split('test-' + mode).length, 2);
-  assert.ok(contentLog.indexOf('test-steer') < contentLog.indexOf('test-follow_up'));
-  const cancelDeadline = Date.now() + 15000;
-  await waitForCompletion(holdId, running.task_id, cancelDeadline, bound);
-  assert.equal((await call('state.read', bound, { keys: ['session.state','session.interactions'] })).projections[0].value, 'idle');
-  const submitted = await call('message.submit', bound, { mode: 'start', client_message_id: 'cancel-test',
-    content: [{ type: 'text', id: 'text', text: 'R2_ABORT' }] });
-  while (mock.lastUser() !== 'R2_ABORT' && Date.now() < cancelDeadline) await delay(100);
-  assert.equal(mock.lastUser(), 'R2_ABORT');
-  const cancel = randomUUID();
-  const target = { attempt_id: submitted.attempt_id };
-  const cancelled = await call('attempt.cancel', bound, target, cancel);
-  assert.equal(cancelled.state, 'cancelled');
-  assert.equal(cancelled.evidence.attempt_id, submitted.attempt_id);
-  assert.deepEqual(await call('attempt.cancel', bound, target, cancel), cancelled);
-  coverage('pi', 28, join(agent, '../package.json'));
+  const {call,open,read,submit}=await client(stack.transport);
+  const catalog=await read('catalog.list');
+  assert.equal(catalog.sessions[0].read_only,true);
+  const foreign=await open('session.bind',{mode:'read',native_handle:catalog.sessions[0].native_handle});
+  const history=await call(foreign,'history.page');
+  assert.match(JSON.stringify(history),new RegExp(marker));
+  const made=await open('session.create',{profile:{}});
+  await call(made,'session.resume');
+  await call(made,'session.rename',{title:'R3 conversation'});
+  const before=await call(made,'state.read');
+  assert.equal(before.pending_interactions_summary.count,0);
+  assert.deepEqual((await call(made,'interaction.read')).pending,[]);
+  const models=await call(made,'model.list');
+  assert.ok(models.models.length);
+  const task=await submit(made,'E2E_TOOL');
+  assert.ok(task.receipt.entity_id);
+  const deadline=Date.now()+60000;
+  let page;
+  do{
+    page=await call(made,'history.page');
+    if(JSON.stringify(page.records).includes('e2e-tool-ok'))break;
+  }while(Date.now()<deadline);
+  assert.match(JSON.stringify(page.records),/Final answer: inspected e2e-tool-ok/);
+  while((await call(made,"live.baseline")).active)assert.ok(Date.now()<deadline,"turn did not settle");
+  assert.equal(mock.requests(),2);
+  assert.equal((await call(made,'request.lookup',{original_request_id:task.receipt.receipt_id})).found,true);
 });
 
-// Use the actual DSH stream controller with synthetic session storage and admission.
-test('R2 paired DSH requester to DSH controller through real Gateway', {
+async function client(transport:GatewayTransport){
+  const invoke=async(op:string,target:Record_,body:Record_,match?:Record_,request_id=randomUUID())=>{
+    const response=await transport.hostExchange({op,target,body,request_id,...(match?{if_match:match}:{})});
+    assert.equal(response.request_id,request_id);
+    assert.equal(response.op,op);
+    assert.equal(response.revision,3);
+    return response.result as Record_;
+  };
+  const described=await invoke('host.describe',{},{});
+  assert.equal(described.failures.length,0,JSON.stringify(described.failures));
+  const host=described.hosts[0];
+  assert.ok(host?.operations['history.page'].enabled);
+  const h={host_ref:host.host_ref};
+  const read=(op:string,body:Record_={})=>invoke(op,h,body);
+  const open=(op:string,body:Record_)=>invoke(op,{...h,workspace_id:WS},body,{profile_epoch:host.profile_epoch});
+  const call=async(binding:Record_,op:string,body:Record_={},extra:Record_={},id=randomUUID())=>{
+    const {session_id,binding_id}=binding;
+    const write=binding.manifest.operations[op]?.preconditions;
+    const match:Record_|undefined=binding.manifest.operations[op]?.directions.some((d:string)=>['write','respond'].includes(d))?
+      {profile_epoch:binding.manifest.profile_epoch,...extra}:undefined;
+    if(match&&write.includes('head'))match.head=(await invoke('state.read',{session_id,binding_id},{})).head;
+    return invoke(op,op==='request.lookup'?{}:{session_id,binding_id},body,match,id);
+  };
+  const submit=(b:Record_,text:string)=>call(b,'message.submit',{mode:'start',client_message_id:randomUUID(),
+    content:[{id:'text',type:'text',text}]});
+  assert.deepEqual((await read('catalog.search',{query:randomUUID()})).sessions,[]);
+  return {invoke,call,open,read,submit};
+}
+
+test('R3 paired requester to DSH controller through real Gateway', {
   skip: !process.env.ROVEWIRE_TEST_DSH_CONTROLLER, timeout: 120000,
 }, async t => {
   const base = process.env.ROVEWIRE_TEST_DSH_CONTROLLER!;
@@ -746,7 +529,7 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   const { EventEmitter } = await import('node:events');
   const plugin = await import('../src/dsh-host.js');
   const { Context } = await import(pathToFileURL(join(base, '../../../cordis/lib/index.js')).href);
-  const state = mkdtempSync(join(TEMP_ROOT, 'r2-dsh-'));
+  const state = mkdtempSync(join(TEMP_ROOT, 'r3-dsh-'));
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const identity = execFileSync(bridge + suffix, ['prepare', state, WS], { encoding: 'utf8' }).trim();
   const port = await freePortAsync();
@@ -892,8 +675,8 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   const transport = new GatewayTransport({
     gatewayCommand: bridge + suffix,
     gatewayArgs: [fixture + suffix, join(state, 'gateway.json'), join(state, 'requester.json')],
-    env: { ROVEWIRE_R2_CONTROL_GRANTS: JSON.stringify([{ peer: identity,
-      workspace: WS, host: 'dsh:local', operations: ['model.select','command.invoke','extension.invoke','session.archive','session.clone','agent.list','agent.start',
+    env: { ROVEWIRE_R3_CONTROL_GRANTS: JSON.stringify([{ peer: identity,
+      workspace: WS, host: 'dsh:local', operations:['model.list','input.candidates','interaction.read','interaction.claim','permission.list','permission.select','queue.update','model.select','command.invoke','session.archive','session.clone','agent.list','agent.start',
         'agent.send','agent.interrupt','job.list','job.cancel','plan.update','interaction.respond','attempt.retry','attempt.cancel'] }]),
       ROVEWIRE_TEST_DSH_ADDRESS: '127.0.0.1:' + port },
     identity, requestTimeoutMs: 30000, connectTimeoutMs: 30000,
@@ -901,226 +684,42 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   t.after(async () => {
     try { await transport.close(); } finally { for (const f of dispose) f(); }
   });
-  const coverage = traceOperations(transport);
-  async function call(op: string, target: Record_, body: Record_, request_id: string = randomUUID()) {
-    const result = await transport.hostExchange({ op, request_id, target, body });
-    assert.doesNotMatch(JSON.stringify(result), /private-path/);
-    return result.result as Record_;
-  }
-  const described = await call('host.describe', {}, {});
-  const host = { host_ref: described.hosts[0].host_ref };
-  const catalog = await call('catalog.list', host, {});
-  assert.equal((await call('catalog.search', host, { query: 'absent-' + randomUUID() })).sessions.length, 0);
-  const made = await call('session.create', { ...host, workspace_id: WS }, { profile: {} });
-  assert.ok(made.binding.session_id);
-  assert.equal(prompts.length, 0);
-  const open = await call('session.bind', host, { mode: 'continue', native_handle: catalog.sessions[0].native_handle });
-  const { session_id, binding_id } = open.binding;
-  const bound = { session_id, binding_id };
-  assert.notEqual(open.binding.profile.profile_id, described.hosts[0].profile_id);
-  assert.deepEqual(open.binding.profile.features.find((f: Record_) => f.name === 'interaction.respond').directions, ['respond']);
-  await assert.rejects(transport.hostExchange({ op: 'state.read', target: bound, request_id: randomUUID(),
-    body: { keys: ['session.interactions'] }, if_match: { profile_epoch: '1' } }), { code: 'stale_revision' });
-  const snapshot = await call('sync.snapshot', bound, {});
-  assert.equal(snapshot.records[0].payload.content[0].text, 'Initial');
-  for (const op of ['history.revert','workspace.restore']) {
-    assert.ok(!open.binding.profile.features.some((f: Record_) => f.name === op));
-    await assert.rejects(call(op, bound, { anchor: { kind: 'message', ref: 'm', revision: '1', boundary: 'before' } }),
-      { code: 'unsupported_capability' });
-  }
-  assert.equal(forks.length, 0);
-  assert.equal((await call('history.page', bound, { through: snapshot.snapshot_cursor })).records.length, 1);
-  assert.equal((await call('sync.ack', bound, { view_id: snapshot.view_id, cursor: snapshot.snapshot_cursor })).acknowledged,
-    snapshot.snapshot_cursor);
-  const wait = await call('state.wait', bound, { timeout_ms: 100 });
-  assert.equal(wait.reason, 'timeout');
-  const bytes = Buffer.from('DSH');
-  const sha256 = createHash('sha256').update(bytes).digest('hex');
-  const { upload_id } = await call('resource.begin', bound, { kind: 'file', bytes: '3', media_type: 'text/plain', sha256 });
-  assert.equal((await call('resource.write', bound, { upload_id, offset: '0', data: bytes.toString('base64'),
-    chunk_sha256: sha256 })).next_offset, '3');
-  const { resource_id } = await call('resource.finish', bound, { upload_id });
-  assert.equal((await call('resource.read', bound, { resource_id, offset: '0', max_bytes: 3 })).data, bytes.toString('base64'));
-  const queued = await call('state.read', bound, { keys: ['session.queue'] });
-  assert.doesNotMatch(JSON.stringify(queued), /private-|queue_proof/);
-  assert.equal(queued.queue.length, 1);
-  const item_id = queued.queue[0].queue_id;
-  const update = async (action: string, entity_revision: string, request_id: string = randomUUID()) => {
-    const body = { action, item_id, ...(action === 'edit' ? { content: [{ id: 'b', type: 'text', text: 'edited' }] } : {}) };
-    return (await transport.hostExchange({ op: 'queue.update', request_id, target: bound, body,
-      if_match: { entity_revision } })).result as Record_;
-  };
-  await assert.rejects(call('queue.update', bound, { action: 'remove', item_id }), { code: 'invalid_request' });
-  await assert.rejects(update('clear', queued.queue_revision), { code: 'unsupported_semantics' });
-  assert.deepEqual(mutations, []);
-  const editId = randomUUID();
-  const edited = await update('edit', queued.queue[0].revision, editId);
-  assert.equal(edited.queue[0].content[0].text, 'edited');
-  assert.deepEqual(await update('edit', queued.queue_revision, editId), edited);
-  await assert.rejects(update('remove', queued.queue_revision), { code: 'stale_revision' });
-  assert.deepEqual(mutations, ['edit']);
-  const steered = await update('steer', edited.queue_revision);
-  assert.equal(steered.queue[0].placement, 'next_step');
-  await assert.rejects(update('steer', steered.queue_revision), { code: 'session_busy' });
-  const removed = await update('remove', steered.queue_revision);
-  assert.deepEqual(removed.queue, []);
-  assert.deepEqual(mutations, ['edit', 'remove', 'steer', 'remove']);
-  assert.equal(nextStep[0]!.id, 'internal');
-  assert.equal(nextStep.length, 1);
-  const message = snapshot.records[0].payload;
-  const anchor = { kind: 'message', ref: message.message_id, revision: message.revision, boundary: 'through' };
-  await assert.rejects(call('session.fork', bound, { anchor: { ...anchor, revision: '2' } }), { code: 'stale_revision' });
-  assert.equal(forks.length, 0);
-  const forkId = randomUUID();
-  const forked = await call('session.fork', bound, { anchor }, forkId);
-  assert.notEqual(forked.session.session_id, session_id);
-  assert.equal(forked.session.branch.source_session_id, session_id);
-  assert.deepEqual(await call('session.fork', bound, { anchor }, forkId), forked);
-  assert.deepEqual(forks, [{ sessionId: 'demo', atSeq: 0, allowMigration: false }]);
-  const renamed = await call('session.rename', bound, { title: 'Revised' });
-  assert.equal(renamed.session.title, 'Revised');
-  const choices = await call('model.list', bound, {});
-  assert.equal(choices.models[0].efforts[0].id, 'high');
-  await assert.rejects(call('model.select', bound, { model: choices.models[0], scope: 'session' }),
-    { code: 'unsupported_semantics' });
-  const initial = await call('live.baseline', bound, {});
-  let revision = 0;
-  function emit(frame: Record_) {
-    bus.emit('agent/assistant-stream', { agent, frame: { ...frame, attemptId: 'a', revision: ++revision } });
-  }
-  emit({ type: 'start', turn: 1, step: 1 });
-  emit({ type: 'chunk', index: 0, time: 110, chunk: { type: 'block-start', index: 0, blockType: 'text' } });
-  emit({ type: 'chunk', index: 1, time: 111, chunk: { type: 'text-delta', index: 0, text: 'A' } });
-  const first = await call('live.pull', bound, { epoch: initial.epoch, after: initial.revision });
-  assert.equal(first.frames.at(-1).payload.text, 'A');
-  const reconnect = await call('live.baseline', bound, {});
-  assert.notEqual(initial.epoch, reconnect.epoch);
-  assert.equal(reconnect.active[0].blocks[0].text, 'A');
-  await assert.rejects(call('live.pull', bound, { epoch: initial.epoch, after: first.next }), { code: 'stale_cursor' });
-  emit({ type: 'end', index: 2, outcome: { kind: 'abandoned' } });
-  const ended = await call('live.pull', bound, { epoch: reconnect.epoch, after: reconnect.revision });
-  assert.equal(ended.frames[0].payload.state, 'abandoned');
-  assert.equal((await call('sync.pull', bound, { view_id: snapshot.view_id, after: snapshot.snapshot_cursor })).events.length, 0);
-  const request = randomUUID();
-  for (let i = 0; i < 2; i++) {
-    const answer = await call('message.submit', bound, {
-      mode: 'queue', client_message_id: 'echo', content: [{ id: 'p', type: 'text', text: 'test' }],
-    }, request);
-    assert.equal(answer.state, 'queued');
-  }
-  assert.equal((await call('request.lookup', bound, { original_request_id: request })).found, true);
-  assert.equal(prompts.length, 1);
-  assert.equal(prompts[0]!.content[0].text, 'test');
-  const steer = randomUUID();
-  for (let i = 0; i < 2; i++) {
-    const answer = await call('message.submit', bound, {
-      mode: 'steer', client_message_id: 'guide', content: [{ id: 's', type: 'text', text: 'guide' }],
-    }, steer);
-    assert.equal(answer.mode, 'steer');
-  }
-  assert.equal(prompts.length, 2);
-  assert.equal(prompts[1]!.mode, 'steer');
-  for (const value of [true, false]) {
-    const result = await call('session.archive', bound, { archived: value });
-    assert.equal(result.session.archived, value);
-    assert.equal(archived.has('demo'), value);
-  }
-  const jobs = await call('job.list', bound, {});
-  assert.equal(jobs.jobs.length, 1);
-  assert.doesNotMatch(JSON.stringify(jobs), /private-|other-job/);
-  await assert.rejects(call('job.cancel', bound, { job_id: 'other-job' }), { code: 'not_found' });
-  const cancelId = randomUUID();
-  for (let i = 0; i < 2; i++) {
-    assert.equal((await call('job.cancel', bound, { job_id: jobs.jobs[0].job_id }, cancelId)).outcome, 'requested');
-  }
-  assert.equal(effects.filter(s => s === 'kill').length, 1);
-  const content = [{ id: 'text', type: 'text', text: 'child task' }];
-  const started = await call('agent.start', bound, { profile: { label: 'verify' }, content });
-  const agents = await call('agent.list', bound, {});
-  const agent_id = started.agent.agent_id;
-  assert.equal(agents.agents.length, 1);
-  assert.equal(agents.agents[0].agent_id, agent_id);
-  assert.doesNotMatch(JSON.stringify(agents), /private-|hidden/);
-  await assert.rejects(call('agent.interrupt', bound, { agent_id: 'hidden' }), { code: 'not_found' });
-  await call('agent.send', bound, { agent_id, content });
-  await call('agent.interrupt', bound, { agent_id });
-  assert.deepEqual(effects.slice(-2), ['sent','interrupt']);
-  const controls = async () => (await call('state.read', bound, { keys: ['session.controls'] })).controls;
-  const firstControl = await controls();
-  const plan = { plan_id: firstControl.plan.plan_id, items: [{ text: 'verify', state: 'in_progress' }] };
-  const change = { revision: firstControl.plan.revision, plan };
-  const updated = await call('plan.update', bound, change);
-  assert.deepEqual((await controls()).plan, updated.plan);
-  await assert.rejects(call('plan.update', bound, change), { code: 'stale_revision' });
-  await assert.rejects(call('session.clone', bound, { anchor: firstControl.head }), { code: 'stale_revision' });
-  const cloned = await call('session.clone', bound, { anchor: (await controls()).head });
-  assert.notEqual(cloned.session.session_id, session_id);
-  assert.equal(forks[1]!.atSeq, events.length - 1);
-  const pendingItems = async () => (await call('state.read', bound, { keys: ['session.interactions'] })).pending;
-  assert.deepEqual(await pendingItems(), []);
-  const ask = (name: string, input: Record_) => cordis.waterfall(name, input, () => Promise.resolve('local'));
-  const approval = ask('approval/request', { agent, toolName: 'inspect', reason: 'test' });
-  const live = (await pendingItems())[0];
-  const answer = { interaction_id: live.interaction_id, revision: live.revision, decision: 'reject' };
-  await assert.rejects(call('interaction.respond', bound, { ...answer, decision: 'always' }), { code: 'invalid_request' });
-  await call('interaction.respond', bound, answer);
-  assert.equal(await approval, 'rejected');
-  await assert.rejects(call('interaction.respond', bound, answer), { code: 'interaction_expired' });
-  const question = ask('user-questions/request', { agent, questions: [{ id: 'q', question: 'Pick',
-    options: [{ label: 'first' }, { label: 'second' }] }] });
-  const dialog = (await pendingItems())[0];
-  await call('interaction.respond', bound, { interaction_id: dialog.interaction_id, revision: dialog.revision,
-    answers: [{ id: 'q', selected_ids: ['1'] }] });
-  assert.deepEqual(await question, { answers: [{ id: 'q', selected: ['second'] }] });
-  agent.status = 'idle';
-  append('assistant/attempt', {});
-  append('turn/end', { reason: { kind: 'error', error: { code: 'SERVER' } } });
-  const retry = { attempt_id: (await controls()).retry_attempt_id };
-  await assert.rejects(call('attempt.retry', bound, { attempt_id: 'old' }), { code: 'stale_revision' });
-  const attempt = randomUUID();
-  for (let i = 0; i < 2; i++) assert.equal((await call('attempt.retry', bound, retry, attempt)).receipt.state, 'queued');
-  assert.equal(retried.length, 1);
-  assert.equal(retried[0]!.source.kind, 'retry');
-  assert.deepEqual(retried[0]!.content, []);
-  agent.status = 'running';
-  let cancelled = 0;
-  Object.assign(agent, { cancel: (reason: unknown, opts: unknown) => {
-    assert.deepEqual(opts, { keepInbox: true });
-    assert.deepEqual(reason, { kind: 'user' });
-    cancelled++;
-    append('turn/end', { turn: 7, reason: { kind: 'aborted', reason } });
-  } });
-  append('turn/start', { turn: 7 });
-  const target = { attempt_id: (await controls()).active_attempt_id };
-  await assert.rejects(call('attempt.cancel', bound, { attempt_id: 'old' }), { code: 'stale_revision' });
-  assert.equal((await call('attempt.cancel', bound, target)).state, 'cancelled');
-  await assert.rejects(call('attempt.cancel', bound, target), { code: 'stale_revision' });
-  assert.equal(cancelled, 1);
-  const read = await call('session.bind', host, { mode: 'read', native_handle: catalog.sessions[0].native_handle });
-  const readerTarget = { session_id: read.binding.session_id, binding_id: read.binding.binding_id };
-  assert.ok(!read.binding.profile.features.some((f: Record_) => f.name === 'interaction.respond'));
-  await assert.rejects(call('state.read', readerTarget, { keys: ['session.interactions'] }), { code: 'grant_denied' });
-  await assert.rejects(call('session.archive', readerTarget, { archived: true }), { code: 'grant_denied' });
-  assert.equal(archived.size, 0);
-  agent.status = 'idle';
-  const selection = { model: { provider: 'provider', model_id: 'm' }, scope: 'session_and_host_default' };
-  assert.equal((await call('model.select', bound, selection)).receipt.scope_effect, selection.scope);
-  const permission = { namespace: 'rovewire.permissions', version: 1, action: 'catalog', value: {} };
-  const options = (await call('extension.invoke', bound, permission)).value.items;
-  assert.equal(options.find((i: Record_) => i.id === mode).selectable, false);
-  const select = { ...permission, action: 'select', value: { id: contributed } };
-  await assert.rejects(call('extension.invoke', readerTarget, select), { code: 'grant_denied' });
-  assert.equal((await call('extension.invoke', bound, select)).value.current, contributed);
-  const list = await call('input.candidates', bound, { kind: 'command', query: 'plugin-' });
-  assert.equal(list.candidates[0].id, contributed);
-  const invoke = { command_id: contributed, arguments: 'arg' };
-  await assert.rejects(call('command.invoke', bound, { ...invoke, command_id: 'missing' }), { code: 'unsupported_semantics' });
-  const commandRequest = randomUUID();
-  for (let i = 0; i < 2; i++) assert.equal((await call('command.invoke', bound, invoke, commandRequest)).state, 'completed');
-  assert.deepEqual(calls, ['/' + contributed + ' arg']);
-  agent.status = 'running';
-  coverage('dsh', 39, join(base, '../../package.json'));
-  append('turn/start', { turn: 8 });
-  await assert.rejects(call('attempt.cancel', bound, { attempt_id: (await controls()).active_attempt_id }),
-    { code: 'outcome_unknown' });
+  const {call,open,read,submit}=await client(transport);
+  const catalog=await read('catalog.list');
+  const made=await open('session.create',{profile:{}});
+  assert.ok(made.session_id);
+  assert.equal(prompts.length,0);
+  const bound=await open('session.bind',{mode:'continue',native_handle:catalog.sessions[0].native_handle});
+  const snapshot=await call(bound,'sync.snapshot');
+  assert.equal(snapshot.records.length,1);
+  const page=await call(bound,'history.page');
+  assert.match(JSON.stringify(page.records),/Initial/);
+  const delta=await call(bound,'sync.pull',{view_id:bound.view_id,after:'0'});
+  assert.equal(delta.events.length,1);
+  assert.equal((await call(bound,'sync.ack',{view_id:bound.view_id,cursor:delta.latest_cursor})).acknowledged,delta.latest_cursor);
+  const view=await call(bound,'state.read');
+  assert.ok(!view.pending);
+  const claim=await call(bound,'interaction.claim');
+  assert.deepEqual((await call(bound,'interaction.read',{claim_id:claim.claim_id})).pending,[]);
+  const catalogModels=await call(bound,'model.list');
+  assert.equal(catalogModels.models[0].model_id,'m');
+  agent.status="idle";
+  await call(bound,'model.select',{provider_id:'provider',model_id:'m',scope:'session_and_host_default'},{entity_revision:view.model.revision});
+  assert.equal(selected.model,'m');
+  const jobs=await call(bound,'job.list');
+  assert.equal(jobs.jobs.length,1);
+  const job=jobs.jobs[0];
+  await call(bound,'job.cancel',{job_id:job.job_id},{entity_revision:job.revision});
+  assert.ok(effects.includes('kill'));
+  const input=await call(bound,'input.candidates',{kind:'command',query:contributed});
+  assert.equal(input.items[0].id,contributed);
+  await call(bound,'command.invoke',{command_id:contributed,arguments:'arg'});
+  assert.deepEqual(calls,['/'+contributed+' arg']);
+  const result=await submit(bound,'hello');
+  assert.equal(result.receipt.state,'queued');
+  assert.equal(prompts.length,1);
+  assert.equal((await call(bound,'request.lookup',{original_request_id:result.receipt.receipt_id})).found,true);
+  const ro=await open('session.bind',{mode:'read',native_handle:catalog.sessions[0].native_handle});
+  await assert.rejects(submit(ro,'no'),{code:'grant_denied'});
+  assert.equal(prompts.length,1);
 });

@@ -7,12 +7,20 @@ on:
       - 'packages/pi/**'
       - '.github/workflows/pi.yml'
       - 'packages/session-exchange.ts'
+      - 'packages/live-window.ts'
+      - 'packages/manifest.ts'
+      - 'packages/prepare.mjs'
+      - 'packages/*.json'
   push:
     branches: [main]
     paths:
       - 'packages/pi/**'
       - '.github/workflows/pi.yml'
       - 'packages/session-exchange.ts'
+      - 'packages/live-window.ts'
+      - 'packages/manifest.ts'
+      - 'packages/prepare.mjs'
+      - 'packages/*.json'
 
 defaults:
   run:

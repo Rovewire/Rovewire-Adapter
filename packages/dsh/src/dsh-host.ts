@@ -1,3 +1,5 @@
+import {manifest,lanes,reads,resources,summary} from './manifest.js';
+import {idle} from './live-window.js';
 import { directory } from './dsh-directory.js';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -9,17 +11,16 @@ import { DshInteractions } from './dsh-interactions.js';
 import { control, controlState, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
-import { exchange, page, respond as replyR2, state, Rejection } from './session-exchange.js';
+import { exchange, page, respond as replyR3, receipt,entry,status,alias,Rejection,type Row,type LocalExchange } from './session-exchange.js';
 import { isRecord } from './json.js';
 import { DshSubmissionStateError, DshSubmitJournal } from './dsh-submit-journal.js';
-import { DshFrames, RequestError } from './dsh-image-frame.js';
+import { DshFrames, RequestError, promptContent, type PromptPart } from './dsh-image-frame.js';
 
 const PAGE_BYTES = 4 * 1024 * 1024;
 const PAGE_EVENTS = 128;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const REQUEST_ID = /^[a-f0-9]{32}$/;
 
-type PromptPart = { type: 'text'; text: string } | { type: 'image'; mediaType: string; data: string; name?: string };
 type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
 type Config = {
   port: number;
@@ -121,8 +122,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const journal = new DshSubmitJournal(resolve(config.tokenFile + '.submissions'));
   await journal.init();
   const windows = new Map<string, DshWindow>();
-  const frames = new DshFrames(token, () => ctx.get?.('attachments'));
   const sockets = new Set<Socket>();
+  const frames = new DshFrames(token);
   const dialogs = new DshInteractions(id => services(host).agents?.get(id));
   const controls = { origins: new TurnOrigins(), dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
   const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>, prepend?: boolean): () => void };
@@ -164,6 +165,8 @@ async function respond(socket: Socket, host: Host, frames: DshFrames, journal: D
       dispatch(host, peer, command, controller.signal, journal, windows, controls));
     reply = { status: 'ok', body };
   } catch (error) {
+    // A rejected prefix can arrive while the Gateway is still writing the body.
+    if (!socket.readableEnded && !socket.destroyed) socket.resume();
     const hostCode = isRecord(error) ? error.code : undefined;
     const typed = error instanceof RequestError || error instanceof DshSubmissionStateError;
     const code = typed ? error.code
@@ -194,11 +197,87 @@ function scopedId(peer: string, request: unknown): string {
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
+export function capabilities(){
+  return manifest({host:'dsh:local',version:'controller',adapter:'0.0.1',explicit:true,content:['text','image'],
+    enabled:[...reads,...resources,'session.create','session.rename','session.archive','state.wait','message.submit',
+      'attempt.retry','attempt.cancel','queue.update','interaction.claim','interaction.read','interaction.respond',
+      'input.candidates','command.invoke','model.list','model.select','permission.list','permission.select','changes.summary','changes.diff',
+      'session.fork','session.clone','agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel','plan.update'],
+    features:{'message.submit':lanes('queue','steer'),'queue.update':{modes:['edit','remove','steer']},
+      'model.select':{scopes:['session_and_host_default']},'permission.select':{scopes:['session']},
+      'input.candidates':{kinds:['file','command']}}});
+}
+async function follow(host:Host,id:string,windows:Map<string,DshWindow>){
+  const existing=windows.get(id);
+  if(existing)return existing;
+  if(!host.sessionController.follow)return;
+  if(windows.size>=8)throw new Rejection('backpressure');
+  const live=new DshWindow(id);
+  windows.set(id,live);
+  live.controller.signal.addEventListener('abort',()=>windows.delete(id),{once:true});
+  const it=host.sessionController.follow({address:{kind:'session',sessionId:id},assistantStream:true},live.controller.signal)[Symbol.asyncIterator]();
+  try{
+    live.start((await it.next()).value);
+    void live.pump(it).catch(()=>live.close());
+    return live;
+  }catch(e){live.close();await it.return?.();throw e}
+}
+function metadata(dir:ReturnType<typeof directory>){
+  const v=dir.status();
+  const m={provider_id:v.model?.provider??null,model_id:v.model?.model_id??null,thinking_level:null,
+    reasoning_effort:v.thinking_level,source:v.model?.source??'unknown'};
+  const p={preset_id:v.permissions?.current??null,sandbox:v.permissions?.sandbox??null,
+    approval_policy:['never','on-request','untrusted'].includes(String(v.permissions?.approval))?v.permissions?.approval:null,
+    approvals_reviewer:null,live:!!v.permissions?.live,source:v.permissions?.live?'effective':'cached'};
+  return {model:{...m,revision:alias(m)},permissions:{...p,revision:alias(p)}};
+}
+function opened(x:LocalExchange,id:string,title:string,mode:string,head:string){
+  const session=entry(alias(x.target.workspace_id,id),x.target.workspace_id,title,mode==='read');
+  return {receipt:receipt(x),session_id:id,binding_id:id,mode,session,manifest:capabilities(),view_id:alias(id),head,persisted:true,
+    ...(x.body.anchor?{anchor:x.body.anchor,parent_session_id:x.target.session_id}:{})};
+}
+
 async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<object> {
   switch (request.op) {
     case 'host_exchange': {
-      const x = exchange(request.exchange);
-      return replyR2(x, async () => {
+      let x: LocalExchange;
+      try { x = exchange(request.exchange); }
+      catch { throw new RequestError('invalid_request', 'Invalid DSH session exchange'); }
+      return replyR3(x, async () => {
+        if (x.op !== 'message.submit' && x.resources && Object.keys(x.resources).length) throw new Rejection('invalid_request');
+        const caps=capabilities();
+        if(x.op==='host.describe')return {hosts:[caps],failures:[]};
+        if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
+        if(x.op.startsWith('catalog.')||x.op==='session.bind'){
+          const c=await catalog(host,signal);
+          if(x.op==='session.bind'){
+            const v=c.sessions.find(v=>v.workspace_id===x.target.workspace_id&&alias(v.workspace_id,v.id)===x.body.native_handle);
+            if(!v)throw new Rejection('grant_denied');
+            x.target.session_id=v.id;
+          }else{
+            const sessions=c.sessions.filter(v=>v.workspace_id&&(!Array.isArray(x.body.workspace_ids)||x.body.workspace_ids.includes(v.workspace_id))
+              &&(v.title??'').toLowerCase().includes(String(x.body.query??'').toLowerCase()));
+            const start=Number(x.body.page??0),end=start+Math.min(64,Number(x.body.limit??50));
+            if(!Number.isSafeInteger(start)||start<0||start>sessions.length)throw new Rejection('stale_cursor');
+            return {workspaces:c.workspaces.map(v=>({workspace_id:v.id,label:v.title??v.id})),
+              sessions:sessions.slice(start,end).map(v=>entry(alias(v.workspace_id,v.id),v.workspace_id!,v.title??'',false,
+                v.running?'managed_active':'detached_idle')),has_more:end<sessions.length,...(end<sessions.length?{next:String(end)}:{})};
+          }
+        }
+        if(x.op==='session.create'){
+          const workspaceId=x.target.workspace_id;
+          if(!host.workspaceRegistry.get(workspaceId))throw new Rejection('grant_denied');
+          const sessionId='session-'+scopedId(peer,x.request_id.replaceAll('-',''));
+          const created=await host.sessionController.create({workspaceId,sessionId});
+          return opened(x,created.sessionId,'','continue','0');
+        }
+        if(x.op==='request.lookup'){
+          const original=String(x.body.original_request_id);
+          const evidence=await journal.lookup(peer,original.replaceAll('-',''),x.target.session_id,String(x.route?.digest));
+          if(!evidence.accepted)throw new Rejection('outcome_unknown');
+          const r={receipt_id:original,state:'queued',effect:'admitted',client_message_id:x.route?.client_message_id};
+          return {found:true,receipt:r,result:{receipt:r}};
+        }
         const sessionId = identifier(x.target.session_id, SESSION_ID);
         const observation = await host.sessionQuery.observeSession(sessionId);
         try {
@@ -208,14 +287,36 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             registered.findLast(w => w.path === observation.header.cwd);
           if ((workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
           if (controls.stop.signal.aborted) throw new Rejection('grant_denied');
+          const head=String(observation.events.length);
+          if(x.op==='session.bind')return opened(x,sessionId,'',String(x.body.mode),head);
+          if(x.if_match?.head!==undefined&&x.if_match.head!==head)throw new Rejection('stale_revision');
+          if(x.op==='interaction.claim')return {receipt:receipt(x),...controls.dialogs.claim(peer,x)};
+          if(x.op==='interaction.read')return {pending:controls.dialogs.read(peer,x)};
+          if(['attempt.retry','command.invoke'].includes(x.op))await follow(host,sessionId,windows);
           if (x.op === 'attempt.retry') controls.origins.register(sessionId, scopedId(peer, x.request_id.replaceAll('-', '')));
+          if(x.op==='changes.summary'||x.op==='changes.diff')return directory(host,sessionId,observation.events).changes(x);
           if (x.op === 'interaction.respond') return controls.dialogs.respond(peer, x);
           if (['agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel',
             'attempt.cancel','attempt.retry','session.archive','session.clone','plan.update'].includes(x.op)) {
-            return await control(services(host), x, observation.events, signal, controls.stop.signal,
+            const r=await control(services(host), x, observation.events, signal, controls.stop.signal,
               scopedId(peer, x.request_id.replaceAll('-', '')));
+            if(r.native_session_id)return opened(x,String(r.native_session_id),'','continue','0');
+            if(x.op==='session.archive')return {receipt:receipt(x),archived:x.body.archived};
+            if(x.op==='attempt.cancel'){
+              const evidence=r.state==='cancelled'?{evidence:{kind:'aborted_by_user',attempt_id:r.attempt_id,
+                turn_id:r.attempt_id,entity_id:r.attempt_id,revision:head}}:{};
+              return {receipt:receipt(x,r.state==='cancelled'?'completed':'accepted',{attempt_id:r.attempt_id,turn_id:r.attempt_id,...evidence})};
+            }
+            if(isRecord(r.receipt))r.receipt.effect=r.receipt.state==='completed'?'applied':'admitted';
+            for(const item of [r.agent,...(Array.isArray(r.agents)?r.agents:[]),...(Array.isArray(r.jobs)?r.jobs:[])])
+              if(isRecord(item))item.revision=alias(item);
+            delete r.truncated;
+            return r;
           }
-          if (x.op === 'queue.update') return await updateQueue(host.sessionController, x, signal);
+          if(x.op==='queue.update'){
+            const r=await updateQueue(host.sessionController,{...x,if_match:{head:x.if_match?.queue_revision}},signal);
+            return {receipt:receipt(x),queue_revision:r.queue_proof};
+          }
           if (x.op === 'session.rename') {
             if (!host.sessionController.rename) throw new Rejection('unsupported_capability');
             const title = x.body.title;
@@ -224,8 +325,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             }
             const renamed = await host.sessionController.rename({ sessionId, title });
             if (!Number.isSafeInteger(renamed.seq) || typeof renamed.title !== 'string') throw new Rejection('outcome_unknown');
-            return { receipt: { state: 'completed', receipt_id: x.request_id },
-              session: { title: renamed.title, state: 'unknown' } };
+            return {receipt:receipt(x),title:renamed.title};
           }
           if (x.op === 'session.fork') {
             const a = x.body.anchor;
@@ -238,11 +338,29 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             if (anchors.length !== 1) throw new Rejection('stale_revision');
             const child = await host.sessionController.fork({ sessionId, atSeq: anchors[0]!.seq, allowMigration: false });
             if (child.sessionId === sessionId || !SESSION_ID.test(child.sessionId)) throw new Rejection('outcome_unknown');
-            return { native_session_id: child.sessionId };
+            return opened(x,child.sessionId,'','continue','0');
           }
-          if (['model.select', 'extension.invoke', 'input.candidates', 'command.invoke'].includes(x.op)) {
-            const current = await host.sessionController.state({ sessionId }, signal);
-            return await directory(host, sessionId, observation.events).invoke(x, signal, current.running);
+          if(['model.select','permission.list','permission.select','input.candidates','command.invoke'].includes(x.op)){
+            const current=await host.sessionController.state({sessionId},signal);
+            const dir=directory(host,sessionId,observation.events);
+            const permission=x.op.startsWith('permission');
+            const selected=()=>permission?metadata(dir).permissions:metadata(dir).model;
+            if(x.op==='permission.list')return {items:dir.status().permissions?.items??[],has_more:false,current:selected()};
+            if(x.op.endsWith('.select')&&selected().revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
+            if(permission){
+              if(!isRecord(x.body.selection)||!x.body.selection.preset_id)throw new Rejection('unsupported_semantics');
+              await dir.selectPreset(String(x.body.selection.preset_id),current.running);
+            }else{
+              const r:Row=await dir.invoke({...x,body:x.op==='model.select'?{scope:x.body.scope,model:{
+                provider:x.body.provider_id,model_id:x.body.model_id}}:x.body},signal,current.running);
+              if(Array.isArray(r.candidates))return {items:r.candidates.map(({type,...v})=>v),has_more:false};
+              if(x.op==='command.invoke'){
+                if(r.state!=='completed')throw new Rejection('outcome_unknown');
+                return {receipt:receipt(x),command_id:x.body.command_id};
+              }
+            }
+            const value=selected();
+            return {receipt:receipt(x),current:value,revision:value.revision,scope_effect:x.body.scope};
           }
           if (x.op === 'model.list') {
             const readCatalog = host.sessionController.modelCatalog?.bind(host.sessionController) ?? controls.localCatalog;
@@ -252,107 +370,68 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const start = Number(page);
             const catalog = await readCatalog();
             const models = catalog.groups.flatMap(g => g.models.map(m => ({
-              provider: g.id, model_id: m.id, name: m.name, available: catalog.routableProviders.includes(g.id),
-              ...(m.reasoning ? { efforts: m.reasoning.efforts.map(e => ({ id: e.id, name: e.name })),
-                default_effort: m.reasoning.defaultEffort } : {})
+              provider_id:g.id,model_id:m.id,label:m.name, available: catalog.routableProviders.includes(g.id),
+              efforts:m.reasoning?.efforts.map(e=>e.id)??[],...(m.reasoning?.defaultEffort?{default_effort:m.reasoning.defaultEffort}:{})
             })));
             if (start > models.length) throw new Rejection('stale_cursor');
             const more = start + 64 < models.length;
-            return { models: models.slice(start, start + 64), has_more: more, ...(more ? { next: String(start + 64) } : {}),
-              failures: catalog.failures.map(f => ({ provider: f.id, code: 'unavailable' })) };
+            return {providers:catalog.groups.map(g=>({provider_id:g.id,label:g.id,configured:catalog.routableProviders.includes(g.id),is_default:false})),models: models.slice(start, start + 64), has_more: more, ...(more ? { next: String(start + 64) } : {}),
+              failures: catalog.failures.map(f => ({ provider_id:f.id, code: 'unavailable' })) };
           }
-          if (x.op === 'sync.pull') return page(x, observation.events, event =>
+          if (x.route?.import) return page(x, observation.events, event =>
             projectDsh(x.target.binding_id, event, x.body.tool_details === true));
-          if (x.op === 'live.pull' || x.op === 'live.baseline') {
-            const key = JSON.stringify([peer, sessionId, x.target.binding_id]);
-            const previous = windows.get(key);
-            if (x.op === 'live.pull') {
-              if (!previous) throw new Rejection('stale_cursor');
-              return previous.pull(x.body);
-            }
-            if (!host.sessionController.follow) throw new Rejection('unsupported_capability');
-            previous?.close();
-            if (windows.size >= 16) throw new Rejection('rate_limited');
-            const live = new DshWindow(x.target.binding_id);
-            windows.set(key, live);
-            live.controller.signal.addEventListener('abort', () => windows.delete(key), { once: true });
-            const iterator = host.sessionController.follow({
-              address: { kind: 'session', sessionId }, assistantStream: true,
-            }, live.controller.signal)[Symbol.asyncIterator]();
-            try {
-              const baseline = live.start((await iterator.next()).value);
-              void live.pump(iterator).catch(() => live.close());
-              return baseline;
-            } catch (error) {
-              live.close();
-              await iterator.return?.();
-              throw error;
-            }
-          }
-          if (x.op === 'request.lookup') {
-            const { original_request_id: id, intent_digest, mode, client_message_id } = x.body;
-            if (typeof id !== 'string' || typeof intent_digest !== 'string') throw new Rejection('invalid_request');
-            const evidence = await journal.lookup(peer, id.replaceAll('-', ''), sessionId,
-              { binding: x.target.binding_id, intent_digest, mode, client_message_id });
-            if (!evidence.accepted) throw new Rejection('outcome_unknown');
-            return { state: 'queued', mode, receipt_id: id, client_message_id };
+          if(x.op==='live.pull')return windows.get(sessionId)?.wait(x.body,signal)??{rebaseline_required:true,reason:'turn_ended'};
+          if(x.op==='live.baseline'){
+            const live=windows.get(sessionId)??((await host.sessionController.state({sessionId},signal)).running?
+              await follow(host,sessionId,windows):undefined);
+            return live?.baseline(summary(controls.dialogs.peek(sessionId)))??idle();
           }
           if (x.op === 'message.submit') {
-            const mode = x.body.mode;
+            const mode=x.body.mode==='start'?'queue':x.body.mode;
             if ((mode !== 'queue' && mode !== 'steer') || !Array.isArray(x.body.content) || !x.body.content.length) throw new Rejection('unsupported_capability');
-            const content: PromptPart[] = x.body.content.map(part => {
-              if (isRecord(part) && part.type === 'text' && typeof part.text === 'string') return { type: 'text', text: part.text };
-              if (isRecord(part) && part.type === 'image' && typeof part.data === 'string' && typeof part.media_type === 'string') {
-                return { type: 'image', mediaType: part.media_type, data: part.data, ...(typeof part.name === 'string' ? { name: part.name } : {}) };
-              }
-              throw new Rejection('unsupported_capability');
-            });
+            const content = promptContent(x.body.content, x.resources, x.resources && host.get?.('attachments'));
+            if(x.body.mode==='queue'){
+              const q=readQueue(x.target.binding_id,await host.sessionController.state({sessionId},signal));
+              if(!q.queue||q.queue_proof!==x.if_match?.queue_revision)throw new Rejection('stale_revision');
+            }
+            if(x.body.mode==='steer'){
+              const controls=await controlState(services(host),{...x,body:{control_grants:['attempt.cancel']}},observation.events,signal);
+              if(!controls.active_attempt_id||x.if_match?.attempt_id!==controls.active_attempt_id)throw new Rejection('stale_revision');
+            }
             const clientTimeZone = x.body.client_time_zone;
             const zone = typeof clientTimeZone === 'string' ? { clientTimeZone } : {};
             const request = x.request_id.replaceAll('-', '');
             const promptId = scopedId(peer, request);
-            const fingerprint = x.body.intent_digest === undefined ? { mode, content, zone } :
-              { binding: x.target.binding_id, intent_digest: x.body.intent_digest, mode, client_message_id: x.body.client_message_id };
-            const accepted = await journal.submit(peer, request, sessionId, fingerprint, () => {
+            const fingerprint=typeof x.route?.digest==='string'?x.route.digest:{mode,content,zone};
+            const accepted = await journal.submit(peer, request, sessionId, fingerprint, async () => {
+              const live=await follow(host,sessionId,windows);
               controls.stop.signal.throwIfAborted();
               controls.origins.register(sessionId, promptId);
-              return host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal);
+              const result=await host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal);
+              if(!result.accepted)live?.close();
+              return result;
             });
             if (!accepted.accepted) throw new Rejection('unsupported_capability');
-            return { state: 'queued', mode, receipt_id: x.request_id, client_message_id: x.body.client_message_id };
+            return {receipt:receipt(x,'queued',{client_message_id:x.body.client_message_id}),
+              ...(x.body.mode==='start'?{}:{placement:mode==='steer'?'next_step':'next_turn',persistence:'ephemeral'})};
           }
-          if (x.op === 'state.read' || x.op === 'state.wait') {
-            if (x.body.after !== undefined || (x.op === 'state.wait' && !host.sessionController.wait)) throw new Rejection('unsupported_capability');
-            const waited = x.op === 'state.wait' ? await host.sessionController.wait!({
-              sessionId, timeoutMs: Math.min(Number(x.body.timeout_ms ?? 5000), 10000), maxMessages: 1,
-            }, signal) : undefined;
-            const current = waited?.state ?? await host.sessionController.state({ sessionId }, signal);
-            const keys = x.body.keys;
-            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue', 'session.model', 'session.permissions', 'session.interactions', 'session.controls'].includes(key))) {
-              throw new Rejection('unsupported_capability');
-            }
-            const requested = (key: string) => !Array.isArray(keys) || keys.includes(key);
-            const result = state({ ...x, body: {} }, current.running, String(observation.events.length));
-            if (Array.isArray(keys) && keys.includes('session.interactions')) {
-              if (!Array.isArray(x.body.control_grants) || !x.body.control_grants.includes('interaction.respond')) {
-                throw new Rejection('grant_denied');
-              }
-              result.pending = controls.dialogs.read(peer, x);
-            }
-            if (Array.isArray(keys) && keys.includes('session.controls')) {
-              const currentControls = await controlState(services(host), x, observation.events, signal);
-              result.controls = currentControls.active_attempt_id
-                ? { ...currentControls, source: controls.origins.source(sessionId, observation.events) } : currentControls;
-            }
-            if (requested('session.model') || requested('session.permissions')) {
-              Object.assign(result, directory(host, sessionId, observation.events).status());
-            }
-            const projections = result.projections as object[];
-            if (!requested('session.state')) projections.length = 0;
-            if (requested('session.queue')) Object.assign(result, readQueue(x.target.binding_id, current));
-            if (requested('session.pending_kinds')) projections.push({ key: 'session.pending_kinds', revision: String(observation.events.length),
-              value: current.pendingInput?.filter(k => ['approval', 'question', 'other'].includes(k)) ?? [], freshness: 'authoritative' });
-            return { ...result, ...(waited ? { reason: waited.reason.replace('-', '_') } : {}) };
+          if(x.op==='state.read'||x.op==='state.wait'){
+            const current=x.op==='state.wait'&&host.sessionController.wait?
+              (await host.sessionController.wait({sessionId,timeoutMs:Math.min(Number(x.body.timeout_ms),10000),maxMessages:1},signal)).state:
+              await host.sessionController.state({sessionId},signal);
+            const pending=controls.dialogs.peek(sessionId);
+            const kinds=current.pendingInput??[];
+            const info=await controlState(services(host),{...x,body:{control_grants:['attempt.cancel','plan.update']}},observation.events,signal);
+            const attempt=info.active_attempt_id;
+            const q=readQueue(x.target.binding_id,current);
+            const write=x.route?.mode==='continue';
+            return status(caps,head,current.running?'managed_active':'detached_idle',write,{
+              ...metadata(directory(host,sessionId,observation.events)),...(info.plan?{plan:info.plan}:{}),
+              pending_interactions_summary:pending.length?summary(pending):summary(kinds.map(kind=>({kind})),!kinds.length,!!kinds.length),
+              queue:{status:q.queue?'current':'unknown',queue_revision:q.queue_proof??'unknown',persistence:'ephemeral',
+                items:Array.isArray(q.queue)?q.queue.map(v=>({...v,truncated:false})):[],expired_queue:[]}},
+              {can_cancel:write&&!!attempt,can_steer:write&&!!attempt,can_respond:write&&pending.length>0,
+              ...(attempt?{source:controls.origins.source(sessionId,observation.events),active_attempt_id:attempt,turn_id:attempt}:{})});
           }
           throw new Rejection('unsupported_capability');
         } finally { observation[Symbol.dispose](); }
@@ -372,11 +451,12 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
       if (typeof after !== 'number' || !Number.isSafeInteger(after) || after < -1) throw new RequestError('invalid_request', 'Invalid DSH event cursor');
       return read(host, sessionId, after, signal);
     }
+    case 'hello': return { capability: 'host_session_v1_r3', method:'host_exchange', revision: 3 };
     default: throw new RequestError('invalid_request', 'Unsupported DSH session operation');
   }
 }
 
-async function catalog(host: Host, signal: AbortSignal): Promise<object> {
+async function catalog(host: Host, signal: AbortSignal) {
   const workspaces = host.workspaceRegistry.list();
   const sessions = await host.sessionController.list({}, signal);
   const membership = new Map<string, string>();

@@ -1,3 +1,4 @@
+import { validRequest, summary, type Manifest } from './manifest.js';
 import { createHash } from 'node:crypto';
 
 export type Row = Record<string, unknown>;
@@ -11,7 +12,9 @@ export function alias(...parts: unknown[]): string {
 
 export interface LocalExchange {
   method: 'host_exchange';
-  revision: 2;
+  revision: 3;
+  route?: Row;
+  resources?: Row;
   request_id: string;
   op: string;
   target: { session_id: string; workspace_id: string; binding_id: string };
@@ -20,32 +23,54 @@ export interface LocalExchange {
 }
 
 export function exchange(value: unknown): LocalExchange {
-  if (!row(value) || value.method !== 'host_exchange' || value.revision !== 2 ||
-      typeof value.request_id !== 'string' || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.request_id) ||
-      typeof value.op !== 'string' || !row(value.target) || !row(value.body) ||
-      ![value.target.session_id, value.target.workspace_id, value.target.binding_id]
-        .every(s => typeof s === 'string' && s.length && Buffer.byteLength(s) <= 256)) {
+  if (!row(value)) throw new Error('Malformed local exchange');
+  const {route, resources, ...request} = value;
+  if (!validRequest(request) || (route!==undefined&&!row(route)) || (resources!==undefined&&!row(resources)))
     throw new Error('Malformed local exchange');
+  const x=structuredClone(value) as unknown as LocalExchange;
+  if(row(route)){
+    if(typeof route.session==='string') x.target.session_id=route.session;
+    if(typeof route.workspace_id==='string') x.target.workspace_id=route.workspace_id;
   }
-  return value as unknown as LocalExchange;
+  return x;
 }
 
-export class Rejection extends Error {}
+export class Rejection extends Error {
+  constructor(code:string, readonly extra:Row={}) {super(code)}
+}
 
-export async function respond(x: LocalExchange, run: () => object | Promise<object>): Promise<object> {
-  const header = { revision: 2, op: x.op, request_id: x.request_id };
-  try {
-    return { ...header, result: await run() };
-  } catch (err) {
-    if (!(err instanceof Rejection)) throw err;
-    return { ...header, error: { code: err.message, message: err.message, stage: 'conversion', effect: err.message === 'outcome_unknown' ? 'unknown' : 'none', retryable: false } };
+export function receipt(x:LocalExchange,state='completed',extra:Row={}){
+  return {receipt_id:x.request_id,state,effect:state==='completed'?'applied':'admitted',...extra};
+}
+export function entry(native_handle:string,workspace_id:string,title:string,read_only=false,occupancy='external_unknown'){
+  return {native_handle,workspace_id,title,read_only,occupancy,state:occupancy==='managed_active'?'busy':
+    ['managed_cooling','detached_idle'].includes(occupancy)?'idle':'unknown',pending_interactions_summary:summary()};
+}
+export function status(capabilities:Manifest,head:string,occupancy:string,write:boolean,fields:Row={},controls:Row={}){
+  const active=occupancy==='managed_active';
+  const info={head,occupancy,capabilities,profile_epoch:capabilities.profile_epoch,
+    state:active?'busy':['managed_cooling','detached_idle'].includes(occupancy)?'idle':'unknown',
+    pending_interactions_summary:summary(),truncated:false,...fields,
+    controls:{source:active?'panel':'unknown',can_submit:write&&!active&&occupancy!=='external_locked',
+      can_cancel:false,can_steer:false,can_respond:false,can_release:false,...controls}};
+  return {...info,revision:alias(info)};
+}
+export async function respond(x:LocalExchange,run:()=>object|Promise<object>){
+  const header={revision:3,op:x.op,request_id:x.request_id};
+  try{return {...header,result:await run()}}
+  catch(err){
+    if(!(err instanceof Rejection))throw err;
+    if(err.message==='stale_cursor'&&x.route?.import)return {...header,result:{resync_required:true,reason:'history_reverted',head:'unknown'}};
+    const unknown=['outcome_unknown','release_pending'].includes(err.message);
+    return {...header,error:{code:err.message,message:err.message,stage:unknown?'recovery':'validation',
+      effect:unknown?'unknown':'none',retryable:err.message==='backpressure',...err.extra}};
   }
 }
 
 // Private connector checkpoint. The remote cursor belongs to the Core view.
 // Fix a cut for each scan and check both boundaries on resume.
 export function page<T>(x: LocalExchange, entries: readonly T[], project: (item: T) => Row[]): Row {
-  const { after, limit } = x.body;
+  const { after, limit } = x.route?.import?{after:x.route.checkpoint??'0',limit:256}:x.body;
   if (typeof after !== 'string' || typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 256) {
     throw new Rejection('invalid_request');
   }
@@ -61,7 +86,7 @@ export function page<T>(x: LocalExchange, entries: readonly T[], project: (item:
   let bytes = 0;
   const stop = Math.min(cut, i + 1024);
   outer: for (; i < stop; i++) {
-    const rows = project(entries[i]!);
+    const rows = project(entries[i]!).map(durable);
     for (; offset < rows.length; offset++) {
       const entry = rows[offset]!;
       bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
@@ -73,7 +98,7 @@ export function page<T>(x: LocalExchange, entries: readonly T[], project: (item:
     }
     offset = 0;
   }
-  return { records, next: [i, offset, cut, digest(i), digest(cut)].join('.'), has_more: i < cut };
+  return { records, checkpoint: [i, offset, cut, digest(i), digest(cut)].join('.'), has_more: i < cut };
 }
 
 export function usage(id: string, value: Row, fields: Record<string, string>, cache: string): Row {
@@ -111,6 +136,7 @@ export function state(x: LocalExchange, busy: boolean | undefined, watermark: st
 function bounded(value: unknown, allowed: boolean) {
   if (value == null) return 'not_recorded';
   if (!allowed) return 'restricted';
+  if(!fits(value,32768))return 'restricted';
   const encoded = JSON.stringify(value);
   if (Buffer.byteLength(encoded) > 32768 ||
       /(?:authorization|api[_-]?key|access[_-]?token|password|secret)[^a-z0-9]{0,5}[:=]|bearer\s+\S+|sk-[a-z0-9_-]{16,}/i.test(encoded)) return 'restricted';
@@ -126,8 +152,7 @@ export function toolOutput(parts: unknown, details: unknown, failure: unknown, a
   const content = (Array.isArray(parts) ? parts : []).flatMap(p =>
     row(p) && p.type === 'text' && typeof p.text === 'string' ? [{ type: 'text', text: p.text }] : []);
   const data = row(details) ? Object.fromEntries(Object.entries(details)
-    .filter(([k]) => ['diff', 'patch', 'firstChangedLine', 'truncation', 'fullOutputPath',
-      'fullOutputError', 'imageUnsupportedByModel', 'matchLimitReached', 'linesTruncated',
+    .filter(([k]) => ['diff', 'patch', 'firstChangedLine', 'truncation', 'imageUnsupportedByModel', 'matchLimitReached', 'linesTruncated',
       'resultLimitReached', 'entryLimitReached'].includes(k))) : {};
   const error = row(failure) ? Object.fromEntries(Object.entries(failure)
     .filter(([k,v]) => ['name','code','reason'].includes(k) && ['string','number'].includes(typeof v))) : {};
@@ -137,4 +162,50 @@ export function toolOutput(parts: unknown, details: unknown, failure: unknown, a
     ? (Array.isArray(parts) && parts.length || details != null ? 'restricted' : 'not_recorded')
     : bounded(result, allowed);
   return { availability, ...(availability === 'available' ? result : { content: [] }) };
+}
+
+export function fits(value:unknown,bytes:number):boolean{
+  function visit(v:unknown,depth:number):boolean{
+    if(depth>32||--bytes<0)return false;
+    if(typeof v==='string')return (bytes-=Buffer.byteLength(v))>=0;
+    if(v&&typeof v==='object')for(const k in v){
+      if(!Object.hasOwn(v,k)||!visit(k,depth+1)||!visit((v as Row)[k],depth+1))return false;
+    }
+    return true;
+  }
+  return visit(value,0);
+}
+function durable(r:Row):Row{
+  const p=r.payload as Row;
+  const revision=String(p.revision??'1');
+  if(r.kind==='message.committed'&&Array.isArray(p.content)){
+    const blocks=p.content.filter(row).map((v,i)=>{
+      const kind=['text','reasoning','tool_call'].includes(String(v.type))?v.type:'text';
+      const block={block_id:v.id,kind,order:String(i),revision,truncated:false};
+      if(kind==='tool_call')return {...block,availability:'restricted',tool:{
+        name:v.name??'tool',phase:'start',call_id:v.call_id,status:'proposed',arguments_state:'restricted'}};
+      return {...block,...(typeof v.text==='string'?{text:v.text,availability:'available'}:{availability:'restricted'})};
+    });
+    return {...r,payload:{message_id:p.message_id,role:p.role,blocks}};
+  }
+  if(r.kind==='usage.reported'){
+    const {usage_id,subject_id,scope,aggregation}=p;
+    const {cache_write_1h,...tokens}=p.tokens as Row;
+    return {...r,kind:'usage.updated',payload:{usage_id,subject_id,scope,aggregation,revision,tokens,
+      accounting:{input_cache:(p.accounting as Row).input_cache,output_reasoning:'unknown'}}};
+  }
+  if(['tool.changed','tool.result'].includes(String(r.kind))&&p.call_id){
+    const end=r.kind==='tool.result';
+    const output=Array.isArray(p.content)?p.content.filter(row).map(v=>v.text).join(''):'';
+    return {...r,payload:{block_id:r.entity_id,order:'0',revision,truncated:false,kind:end?'tool_result':'tool_call',
+      availability:p.availability==='restricted'?'restricted':'available',tool:{call_id:p.call_id,name:p.name??'tool',
+        phase:end?'end':'start',status:p.status??'unknown',arguments_state:p.arguments_state==='available'?'available':'restricted',
+        ...(p.arguments_state==='available'?{arguments:JSON.stringify(p.arguments)}:{}),...(output?{output}:{})}}};
+  }
+  if(r.kind==='projection.changed'&&p.key==='native_turn'&&row(p.value))
+    return {...r,kind:'turn.changed',payload:{turn_id:r.entity_id,status:p.value.phase==='started'?'running':'completed'}};
+  if(!['turn.changed','message.committed','usage.updated','changes.updated','tool.execution','interaction.closed'].includes(String(r.kind)))
+    return {...r,kind:'gap.recorded',payload:{path:p.path??'/'+String(p.key??r.kind),code:'adaptation_incomplete',
+      disposition:'restricted',required:false,recoverable:false}};
+  return r;
 }

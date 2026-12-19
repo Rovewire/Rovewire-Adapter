@@ -1,6 +1,6 @@
+import {capabilities} from '../src/dsh-host.js';
 import { projectDsh } from '../src/dsh-exchange.js';
-import { deepStrictEqual, equal, match, doesNotMatch, rejects } from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { deepStrictEqual, equal, match, doesNotMatch, rejects, throws } from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
@@ -10,7 +10,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import type { Context } from '@deepseek-ai/cordis';
 import { apply } from '../src/dsh-host.js';
-import { DshFrames } from '../src/dsh-image-frame.js';
+import { DshFrames, promptContent } from '../src/dsh-image-frame.js';
 
 const token = 'a'.repeat(64);
 type FixtureEvent = { seq: number; time?: number; type: string; data: unknown };
@@ -75,151 +75,22 @@ async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLi
   try { await apply(ctx, { tokenFile, port }); }
   catch (error) { cleanup?.(); await rm(dir, { recursive: true, force: true }); throw error; }
   return {
-    port,
     async read(after?: number, request?: object): Promise<ReadResult> {
-      return send(port, frame(request ?? { op: 'read', session_id: 'test', after }));
+      const frame = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64),
+        revision: 3, command: request ?? { op: 'read', session_id: 'test', after } }));
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(frame.length);
+      const socket = connect({ port, host: '127.0.0.1' });
+      socket.end(Buffer.concat([length, frame]));
+      const chunks: Buffer[] = [];
+      for await (const chunk of socket) chunks.push(chunk as Buffer);
+      const reply = Buffer.concat(chunks);
+      equal(reply.readUInt32BE(), reply.length - 4);
+      return JSON.parse(reply.subarray(4).toString()) as ReadResult;
     },
     async close() { cleanup?.(); await rm(dir, { recursive: true, force: true }); },
   };
 }
-
-function frame(command: object, key = token) {
-  const header = Buffer.from(JSON.stringify({ token: key, peer: 'b'.repeat(64), revision: 2, command }));
-  const size = Buffer.alloc(4);
-  size.writeUInt32BE(header.length);
-  return Buffer.concat([size, header]);
-}
-
-async function send(port: number, ...chunks: Buffer[]) {
-  const socket = connect({ port, host: '127.0.0.1' });
-  for (const chunk of chunks) {
-    if (!socket.write(chunk)) await once(socket, 'drain');
-  }
-  socket.end();
-  const reply: Buffer[] = [];
-  for await (const chunk of socket) reply.push(chunk as Buffer);
-  const bytes = Buffer.concat(reply);
-  equal(bytes.readUInt32BE(), bytes.length - 4);
-  return JSON.parse(bytes.subarray(4).toString());
-}
-
-function image(data: Buffer, id = 'image') {
-  return { type: 'image', id, resource_id: 'resource-' + id, media_type: 'image/png',
-    bytes: String(data.length), sha256: createHash('sha256').update(data).digest('hex'), name: id + '.png' };
-}
-
-function raw(content: object[]) {
-  return { op: 'host_exchange', image_transport: 'raw_v1', exchange: {
-    method: 'host_exchange', revision: 2, request_id: randomUUID(), op: 'message.submit',
-    target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' },
-    body: { mode: 'queue', client_message_id: 'echo', content },
-  } };
-}
-
-test('DSH opts in to raw image frames and respects the native aggregate and count ceilings', async t => {
-  const prompts: object[] = [];
-  const limits = { maxImageBytes: 7, maxMessageImageBytes: 5, maxImagesPerMessage: 2 };
-  const host = await startHost([], prompts, limits);
-  t.after(host.close);
-  const base = { revision: 2, capability: 'host_session_v1_r2' };
-  deepStrictEqual(await host.read(undefined, { op: 'hello' }), { status: 'ok', body: base });
-  const hello = () => send(host.port, frame({ op: 'hello', image_transport: 'raw_v1' }));
-  deepStrictEqual((await hello()).body, { ...base, image_transport: 'raw_v1', image_bytes: 5, image_count: 2 });
-  limits.maxMessageImageBytes = 12;
-  equal((await hello()).body.image_bytes, 7);
-  const part = Buffer.from('abcd');
-  const one = Buffer.of(1);
-  for (const parts of [[part, part], [one, one, one]]) {
-    const request = raw(parts.map((b, index) => image(b, String(index))));
-    equal((await send(host.port, frame(request), ...parts)).body.code, 'payload_too_large');
-  }
-  equal(prompts.length, 0);
-});
-
-test('DSH reassembles ordered raw images at the byte boundary and admits a replay only once', async t => {
-  const prompts: object[] = [];
-  const host = await startHost([], prompts);
-  t.after(host.close);
-  const hello = await send(host.port, frame({ op: 'hello', image_transport: 'raw_v1' }));
-  equal(hello.body.image_bytes, 8 * 1024 * 1024);
-  equal(hello.body.image_count, 8);
-  const first = Buffer.alloc(32769, 42);
-  const second = Buffer.alloc(hello.body.image_bytes - first.length, 5);
-  const request = raw([image(first, 'first'), { type: 'text', id: 't', text: 'between' }, image(second, 'second')]);
-  const header = frame(request);
-  const result = await send(host.port, header.subarray(0, 1), header.subarray(1, 9), header.subarray(9),
-    first.subarray(0, 1), first.subarray(1), second);
-  equal(result.body.result.state, 'queued');
-  deepStrictEqual(await send(host.port, header, first, second), result);
-  equal(prompts.length, 1);
-  const { content } = prompts[0] as { content: { data: string; name: string }[] };
-  equal(content[0]!.name, 'first.png');
-  equal(content[0]!.data, first.toString('base64'));
-  deepStrictEqual(content[1], { type: 'text', text: 'between' });
-  equal(content[2]!.name, 'second.png');
-  equal(content[2]!.data, second.toString('base64'));
-  const over = raw([...request.exchange.body.content, image(Buffer.of(1), 'last')]);
-  equal((await send(host.port, frame(over))).body.code, 'payload_too_large');
-  equal(prompts.length, 1);
-});
-
-test('DSH holds the byte budget through admission and releases it after failure', async () => {
-  const receiver = new DshFrames(Buffer.from(token), () => undefined);
-  const data = Buffer.alloc(8 * 1024 * 1024);
-  const header = frame(raw([image(data)]));
-  const source = () => Readable.from([header.subarray(0, 3), header.subarray(3, 23), header.subarray(23), data]);
-  let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
-  let ready!: () => void;
-  const both = new Promise<void>(resolve => { ready = resolve; });
-  let count = 0;
-  const hold = async () => {
-    if (++count === 2) ready();
-    await held;
-    throw new Error('submission failed');
-  };
-  const pending = Promise.allSettled([receiver.receive(source(), hold), receiver.receive(source(), hold)]);
-  await both;
-  try {
-    await rejects(receiver.receive(source(), async () => ({})), { code: 'backpressure' });
-  } finally { release(); }
-  deepStrictEqual((await pending).map(r => r.status), ['rejected', 'rejected']);
-  deepStrictEqual(await receiver.receive(source(), async () => ({ queued: true })), { queued: true });
-});
-
-test('DSH rejects malformed, unauthenticated and incomplete raw frames before admission', async t => {
-  const prompts: object[] = [];
-  const host = await startHost([], prompts);
-  t.after(host.close);
-  const bytes = Buffer.from('abc');
-  const part = image(bytes);
-  const request = raw([part]);
-  const header = frame(request);
-  equal((await send(host.port, frame(request, '0'.repeat(64)))).body.code, 'authentication');
-  for (const extra of [{ bytes: '03' }, { bytes: 3 }, { bytes: '0' }, { media_type: 'text/plain' },
-    { sha256: part.sha256.toUpperCase() }, { resource_id: '' }, { data: 'YWJj' }]) {
-    equal((await send(host.port, frame(raw([{ ...part, ...extra }])), bytes)).body.code, 'invalid_request');
-  }
-  for (const payload of [Buffer.from('ab'), Buffer.from('abc!'), Buffer.from('abd')]) {
-    equal((await send(host.port, header, payload)).body.code, 'invalid_request');
-  }
-  equal((await send(host.port, frame({ op: 'hello' }), bytes)).body.code, 'invalid_request');
-  equal((await send(host.port, frame({ op: 'hello', padding: 'x'.repeat(66 * 1024) }))).body.code, 'payload_too_large');
-  const oversized = Buffer.alloc(4);
-  oversized.writeUInt32BE(80 * 1024 + 1);
-  equal((await send(host.port, oversized)).body.code, 'payload_too_large');
-  equal(prompts.length, 0);
-  equal((await send(host.port, header, bytes)).body.result.state, 'queued');
-  equal(prompts.length, 1);
-});
-
-test('a raw image header has separate room for metadata without raising the control frame limit', async t => {
-  const host = await startHost([]);
-  t.after(host.close);
-  const data = Buffer.of(1);
-  const request = raw([{ type: 'text', id: 't', text: 'x'.repeat(65536) }, image(data)]);
-  equal((await send(host.port, frame(request), data)).body.result.state, 'queued');
-});
 
 test('the authenticated DSH host sends only explicitly projected presentation fields', async t => {
   const events: FixtureEvent[] = [hidden(0), user(1), hidden(2, 'unknown/private'), assistant(3), {
@@ -275,40 +146,40 @@ test('the projected DSH cursor stays contiguous across multiple pages and an all
   doesNotMatch(JSON.stringify(live), /private-time-context|approval\/request/);
 });
 
-test('R2 authenticated history isolates private sources and preserves pure media', async t => {
+test('R3 authenticated history isolates private sources and preserves pure media', async t => {
   const image = { ...user(4).data as object, content: [{ type: 'image', data: 'private-bytes' }] };
   const host = await startHost([user(0), hidden(1), internalUser(2, 'runtime-context'), assistant(3),
     { type: 'user/message', seq: 4, data: image }]);
   t.after(host.close);
   const pull = async (after: string) => (await host.read(undefined, { op: 'host_exchange', exchange: {
-    method: 'host_exchange', revision: 2, request_id: '8cc5afc1-2244-4fe8-b33f-200eb4071da1',
-    op: 'sync.pull', target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' }, body: { after, limit: 2 }
-  } })) as unknown as { body: { result: { records: WireEvent[]; next: string; has_more: boolean } } };
+    method: 'host_exchange', revision: 3, request_id: '8cc5afc1-2244-4fe8-b33f-200eb4071da1',
+    op: 'sync.pull', target:{session_id:'test',binding_id:'bound'}, route:{workspace_id:'ws',session:'test',mode:'continue',import:true,checkpoint:after},body:{view_id:'view',after:'0',limit:2}
+  } })) as unknown as { body: { result: { records: WireEvent[]; checkpoint: string; has_more: boolean } } };
   const first = (await pull('0')).body.result;
-  equal(first.records.length, 2);
-  equal(first.has_more, true);
-  const second = (await pull(first.next)).body.result;
+  equal(first.records.length,4);
+  equal(first.has_more,false);
+  const second = (await pull(first.checkpoint)).body.result;
   equal(second.has_more, false);
   const wire = JSON.stringify([...first.records, ...second.records]);
-  match(wire, /resource.changed/);
-  doesNotMatch(wire, /gap.recorded/);
-  match(wire, /"type":"reasoning","text":"private-reasoning"/);
+  match(wire,/gap.recorded/);
+  match(wire, /"kind":"reasoning".*"text":"private-reasoning"/);
   doesNotMatch(wire, /private-(?:stream|token|provider|arguments|context|property|bytes)|runtime-context/);
-  equal((await pull(second.next)).body.result.records.length, 0);
+  equal((await pull(second.checkpoint)).body.result.records.length, 0);
 });
 
-test('R2 DSH keeps interleaved media, deduplicates prompts and returns passive wait reasons', async t => {
+test('R3 DSH keeps interleaved media, deduplicates prompts and returns passive wait reasons', async t => {
   const prompts: object[] = [];
   const host = await startHost([], prompts);
   t.after(host.close);
   const call = (op: string, body: object) => host.read(undefined, { op: 'host_exchange', exchange: {
-    method: 'host_exchange', revision: 2, request_id: 'c10d87c0-dd80-4336-a691-4049c23e419e',
-    op, target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' }, body,
+    method: 'host_exchange', revision: 3, request_id: 'c10d87c0-dd80-4336-a691-4049c23e419e',
+    op, target:{session_id:'test',binding_id:'bound'}, route:{workspace_id:'ws',session:'test',mode:'continue'},body,...(op==='message.submit'?{if_match:{profile_epoch:capabilities().profile_epoch,head:'0'},
+      resources:{i:{media_type:'image/png',data:'eA=='}}}:{}),
   } });
   const content = [{ type: 'text', text: 'before' },
     { type: 'image', media_type: 'image/png', data: 'eA==' }, { type: 'text', text: 'after' }];
   for (let n = 0; n < 2; n++) {
-    const result = await call('message.submit', { client_message_id: 'echo', mode: 'queue', content, client_time_zone: 'UTC' });
+    const result = await call('message.submit', { client_message_id:'echo',mode:'start',content:[{...content[0],id:'a'},{id:'i',type:'image',resource_id:'image'},{...content[2],id:'b'}], client_time_zone: 'UTC' });
     equal(result.status, 'ok');
     match(JSON.stringify(result), /queued/);
   }
@@ -316,10 +187,116 @@ test('R2 DSH keeps interleaved media, deduplicates prompts and returns passive w
   deepStrictEqual((prompts[0] as { content: object[] }).content, [
     content[0], { type: 'image', mediaType: 'image/png', data: 'eA==' }, content[2],
   ]);
-  match(JSON.stringify(await call('state.wait', { timeout_ms: 15 })), /input_required/);
+  match(JSON.stringify(await call('state.wait', {after:'0',timeout_ms:15})), /question/);
 });
 
-test('R2 DSH links nested tools and exposes only historical approval state', () => {
+const imagePart = (id: string) => ({ type: 'image', id, resource_id: 'resource-' + id });
+const png = (data: string) => ({ media_type: 'image/png', data });
+const submit = (content: object[], resources: object) => ({ op: 'host_exchange', exchange: {
+  method: 'host_exchange', revision: 3, request_id: '3df2261f-2b85-4739-b0fe-9a082db4f91d',
+  op: 'message.submit', target: { session_id: 'test', binding_id: 'bound' },
+  route: { workspace_id: 'ws', session: 'test', mode: 'continue' },
+  if_match: { profile_epoch: capabilities().profile_epoch, head: '0' },
+  body: { client_message_id: 'media', mode: 'start', content }, resources,
+} });
+
+test('R3 rejects mismatched resources and invalid base64 before recording an admission', async t => {
+  const prompts: object[] = [];
+  const host = await startHost([], prompts);
+  t.after(host.close);
+  const part = imagePart('i');
+  const valid = png('eA==');
+  const cases = [
+    submit([part], {}),
+    submit([part], { [part.resource_id]: valid }),
+    submit([part], { i: valid, extra: valid }),
+    submit([part], { i: { ...valid, type: 'text', text: 'private override' } }),
+    submit([part], { i: { ...valid, resource_id: part.resource_id } }),
+    submit([part, part], { i: valid }),
+    submit([{ type: 'text', id: 'i', text: 'hello' }, part], { i: valid }),
+    submit([part, { ...part, id: 'j' }], { i: valid, j: png('YQ==') }),
+    ...['', 'eA', 'eA= ', 'eA===', 'eB==', 'eA==eA==', 'eA__', 'eA-+AAAA'].map(data => submit([part], { i: png(data) })),
+  ];
+  for (const command of cases) {
+    const result = await host.read(undefined, command);
+    equal(result.status, 'ok');
+    match(JSON.stringify(result), /"code":"invalid_request".*"effect":"none"/);
+    doesNotMatch(JSON.stringify(result), /private override|eA==/);
+  }
+  equal(prompts.length, 0);
+  const data = Buffer.alloc(96 * 1024, 42).toString('base64');
+  const request = submit([part], { i: png(data) });
+  for (let i = 0; i < 2; i++) match(JSON.stringify(await host.read(undefined, request)), /queued/);
+  equal(prompts.length, 1);
+  deepStrictEqual((prompts[0] as { content: object[] }).content, [{ type: 'image', mediaType: 'image/png', data }]);
+});
+
+test('R3 applies the native DSH image policy before prompt dispatch', async t => {
+  const prompts: object[] = [];
+  const host = await startHost([], prompts, {
+    mediaTypes: ['image/png'], maxImagesPerMessage: 2, maxImageBytes: 3, maxMessageImageBytes: 4,
+  });
+  t.after(host.close);
+  const parts = ['i', 'j', 'k'].map(imagePart);
+  const one = png('eA==');
+  const three = png('YWJj');
+  for (const media_type of ['image/webp', 'application/octet-stream']) {
+    const reply = await host.read(undefined, submit(parts.slice(0, 1), { i: { ...one, media_type } }));
+    match(JSON.stringify(reply), /unsupported_capability/);
+  }
+  for (const command of [submit(parts.slice(0, 1), { i: png('YWJjZA==') }),
+    submit(parts.slice(0, 2), { i: three, j: three }), submit(parts, { i: one, j: one, k: one })]) {
+    match(JSON.stringify(await host.read(undefined, command)), /payload_too_large/);
+  }
+  equal(prompts.length, 0);
+  match(JSON.stringify(await host.read(undefined, submit(parts.slice(0, 2), { i: one, j: three }))), /queued/);
+  equal(prompts.length, 1);
+});
+
+test('R3 enforces exact decoded image count, single and aggregate ceilings', () => {
+  const parts = Array.from({ length: 9 }, (_, i) => imagePart(String(i)));
+  const small = png('eA==');
+  const data = Buffer.alloc(8 * 1024 * 1024).toString('base64');
+  const max = png(data);
+  const tooLarge = /payload_too_large/;
+  equal(promptContent(parts.slice(0, 2), { 0: max, 1: max }).length, 2);
+  throws(() => promptContent(parts.slice(0, 1), { 0: png(data.slice(0, -1) + 'A') }), tooLarge);
+  throws(() => promptContent(parts.slice(0, 3), { 0: max, 1: max, 2: small }), tooLarge);
+  const images = (count: number) => Object.fromEntries(parts.slice(0, count).map(p => [p.id, small]));
+  equal(promptContent(parts.slice(0, 8), images(8)).length, 8);
+  throws(() => promptContent(parts, images(9)), tooLarge);
+});
+
+function prefix(size: number) {
+  const value = Buffer.alloc(4);
+  value.writeUInt32BE(size);
+  return value;
+}
+
+test('fragmented R3 frames authenticate, require exact EOF and bound concurrent reservations', async () => {
+  const frames = new DshFrames(Buffer.from(token));
+  const json = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64), revision: 3, command: { op: 'hello' } }));
+  const header = prefix(json.length);
+  const receive = (...chunks: Buffer[]) => frames.receive(Readable.from(chunks), async (_, command) => command);
+  deepStrictEqual(await receive(header.subarray(0, 1), header.subarray(1), json.subarray(0, 7), json.subarray(7)), { op: 'hello' });
+  await rejects(receive(header, json.subarray(1)), { code: 'invalid_request' });
+  await rejects(receive(header, json, Buffer.of(0)), { code: 'invalid_request' });
+  const broken = Buffer.from(json);
+  broken[broken.indexOf('hello')] = 0xff;
+  await rejects(receive(header, broken), { code: 'invalid_request' });
+  await rejects(receive(header, Buffer.from(json.toString().replace(token, 'c'.repeat(64)))), { code: 'authentication' });
+  const MiB = 1024 * 1024;
+  await rejects(receive(prefix(24 * MiB + 1)), { code: 'payload_too_large' });
+  const padded = Buffer.alloc(9 * MiB, 32);
+  json.copy(padded);
+  await frames.receive(Readable.from([prefix(padded.length), padded]), async () => {
+    await rejects(receive(prefix(24 * MiB)), { code: 'backpressure' });
+    return receive(header, json);
+  });
+  await rejects(receive(prefix(24 * MiB)), { code: 'invalid_request' });
+});
+
+test('R3 DSH links nested tools and exposes only historical approval state', () => {
   const event = (seq: number, type: string, data: object) => projectDsh('binding', { seq, type, data });
   const call = { rootCallId: 'root', parentCallId: 'parent', subCallId: 'child', name: 'echo' };
   const start = event(1, 'tool/ptc-dispatch-start', { ...call, arguments: 'private' });
@@ -350,15 +327,15 @@ test('DSH plain text rejects legacy submit, deduplicates replay and separates st
     const legacy = () => host.read(undefined, {
       op: 'submit', request_id: request_id.replaceAll('-', ''), session_id: 'test', prompt: 'same'
     });
-    const exchange = (mode = 'queue') => host.read(undefined, { op: 'host_exchange', exchange: {
-      method: 'host_exchange', revision: 2, request_id, op: 'message.submit',
-      target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' },
-      body: { mode, client_message_id: 'echo', content: [{ id: 't', type: 'text', text: 'same' }] }
+    const exchange = (mode = 'start') => host.read(undefined, { op: 'host_exchange', exchange: {
+      method: 'host_exchange', revision: 3, request_id, op: 'message.submit',
+      target:{session_id:'test',binding_id:'bound'}, route:{workspace_id:'ws',session:'test',mode:'continue'},
+      if_match:{profile_epoch:capabilities().profile_epoch,head:'0',turn_id:'t',attempt_id:'a'},body: { mode, client_message_id: 'echo', content: [{ id: 't', type: 'text', text: 'same' }] }
     } });
     equal((await legacy()).status, 'error');
     equal((await exchange()).status, 'ok');
     equal((await exchange()).status, 'ok');
-    match(JSON.stringify(await exchange('steer')), /conflict/);
+    match(JSON.stringify(await exchange('steer')), /stale_revision/);
     equal(prompts.length, order + 1);
   }
 });

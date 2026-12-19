@@ -1,0 +1,27 @@
+{
+  "name": "@rovewire-labs/codex-rovewire",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "codex-rovewire": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "build": "tsc -p tsconfig.build.json",
+    "compile:tests": "tsc -p tsconfig.test.json",
+    "test": "npm run compile:tests && node --test \".test-dist/tests/**/*.test.js\"",
+    "test:real": "npm run compile:tests && node --test .test-dist/tests/real.test.js",
+    "prebuild": "node ../prepare.mjs",
+    "precompile:tests": "node ../prepare.mjs",
+    "pretypecheck": "node ../prepare.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3"
+  }
+}

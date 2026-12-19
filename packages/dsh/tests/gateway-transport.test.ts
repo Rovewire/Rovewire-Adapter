@@ -71,7 +71,7 @@ test('negotiates the Hello and reports the accepted capabilities', async () => {
   const transport = attachTransport(core);
   try {
     const session = await transport.connect();
-    assert.deepEqual(session.capabilities, ['host_session_v1_r2']);
+    assert.deepEqual(session.capabilities, ['host_session_v1_r3']);
     assert.equal(session.identity, FAKE_IDENTITY);
     assert.equal(session.revision, '1');
     assert.equal(core.calls[0]?.method, 'hello');
@@ -98,7 +98,7 @@ test('uses owned Gateway readiness identities to scope DSH submissions', async (
 
 test('connect fails with unsupported_capability when a required name is rejected', async () => {
   const core = new FakeCore();
-  const transport = attachTransport(core, { capabilities: ['host_session_v1_r2', 'fixture.extra'] });
+  const transport = attachTransport(core, { capabilities: ['host_session_v1_r3', 'fixture.extra'] });
   try {
     await assert.rejects(transport.connect(), (error: unknown) => {
       assert.ok(isGatewayError(error));
@@ -167,7 +167,7 @@ const describe = {
   op: 'host.describe', request_id: 'aa112233-4455-4677-8899-aabbccddeeff', body: {}, target: {},
 };
 
-test('R2 rejects a mismatched response and never retries a lost call on another method', async t => {
+test('R3 rejects a mismatched response and never retries a lost call on another method', async t => {
   const core = new FakeCore();
   const transport = attachTransport(core);
   t.after(() => transport.close());
@@ -177,20 +177,20 @@ test('R2 rejects a mismatched response and never retries a lost call on another 
     const frame = JSON.parse(text);
     if (!frame.method) return handle(text);
     assert.equal(frame.method, 'host_exchange');
-    assert.equal(frame.revision, 2);
+    assert.equal(frame.revision, 3);
     calls++;
-    const data = { ...describe, revision: calls === 1 ? 1 : 2, result: {} };
+    const data = { ...describe, revision: calls === 1 ? 1 : 3, result: {} };
     return JSON.stringify({status:'ok',body:{method: frame.method, data}});
   };
   await assert.rejects(transport.hostExchange(describe), {code:'protocol_error'});
-  assert.equal((await transport.hostExchange(describe)).revision, 2);
+  assert.equal((await transport.hostExchange(describe)).revision, 3);
   core.handle = handle;
   core.dropNext('host_exchange');
   await assert.rejects(transport.hostExchange(describe), {code:'disconnected'});
   assert.deepEqual(core.calls.filter(x => x.method !== 'hello').map(x => x.method), ['host_exchange']);
 });
 
-test('a silent R2 peer is bounded and cannot accumulate pending calls', async t => {
+test('a silent R3 peer is bounded and cannot accumulate pending calls', async t => {
   const core = new FakeCore();
   const transport = attachTransport(core, { maxPendingCalls: 1 });
   t.after(() => transport.close());

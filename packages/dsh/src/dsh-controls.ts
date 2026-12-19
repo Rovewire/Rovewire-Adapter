@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { alias, row, Rejection, type LocalExchange, type Row } from './session-exchange.js';
 
 type Event = { seq: number; type: string; data: unknown };
@@ -75,7 +74,7 @@ function head(binding: string, events: Event[]) {
 }
 function activeTurn(host: Services, x: LocalExchange, events: Event[]) {
   const agent = host.agents?.get(x.target.session_id);
-  if (!host.sessionController.cancel || agent?.status !== 'running' || agent.session.seq !== events.length ||
+  if (!host.sessionController.cancel || agent?.status !== 'running' ||
       agent.session.id !== x.target.session_id || typeof agent.session.snapshotEvents !== 'function') return;
   const start = events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end');
   if (start?.type !== 'turn/start' || !row(start.data) || !Number.isSafeInteger(start.data.turn)) return;
@@ -141,12 +140,14 @@ export async function control(host: Services, x: LocalExchange, events: Event[],
   if (op === 'attempt.cancel') {
     const current = activeTurn(host, x, events);
     check(current && current.id === body.attempt_id, 'stale_revision');
-    const offset = events.length;
+    const offset=current.agent.session.seq;
+    const later=current.agent.session.snapshotEvents(events.length);
+    check(!later.some(e=>e.type==='turn/end'||e.type==='turn/start'),'stale_revision');
     signal.throwIfAborted();
     // The native controller selects and interrupts synchronously in this same JS turn.
     try {
       check(host.sessionController.cancel!({ sessionId }).accepted, 'outcome_unknown');
-      for (let i = 0; i < 80; i++) {
+      {
         const end = current.agent.session.snapshotEvents(offset).find(e => e.type === 'turn/end' || e.type === 'turn/start');
         if (end) {
           check(end.type === 'turn/end' && row(end.data) && end.data.turn === current.turn &&
@@ -155,7 +156,7 @@ export async function control(host: Services, x: LocalExchange, events: Event[],
           return { receipt_id: x.request_id, state: 'cancelled', attempt_id: current.id,
             evidence: { attempt_id: current.id, agent_settled_aborted: true } };
         }
-        await delay(25, undefined, { signal });
+        return {receipt_id:x.request_id,state:'accepted',attempt_id:current.id};
       }
     } catch { throw new Rejection('outcome_unknown'); }
     throw new Rejection('outcome_unknown');

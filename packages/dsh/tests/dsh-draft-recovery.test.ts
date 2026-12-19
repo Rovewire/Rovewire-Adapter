@@ -40,7 +40,7 @@ function requester() {
     crypto: { randomUUID: () => 'request-' + ++request },
     setTimeout: () => 1, clearTimeout() {}, piFileStagers: new Map(), unsupported() {},
   });
-  const binding = create(ctx, { sessionId: 'pc' }, { kind: 'host', revision: 2, confirmedCursor: '0', rows: [], running: false }, null, () => {}, sender);
+  const binding = create(ctx, { sessionId: 'pc' }, { kind: 'host', revision: 3, confirmedCursor: '0', rows: [], running: false }, null, () => {}, sender);
   function retryButton() {
     const render = runInNewContext(notice + '\nDraftRetryButton', {
       document: { documentElement: { lang: 'en' } },

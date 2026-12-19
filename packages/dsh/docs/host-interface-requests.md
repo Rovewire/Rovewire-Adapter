@@ -135,3 +135,7 @@ rendered by the plugin's host Session view.
 See [interactive Pi Sessions](https://github.com/Rovewire/Rovewire/blob/main/docs/design/dsh2pi-interaction-and-streaming.md)
 for the wire contract and [real-chain acceptance](dsh2pi-real-chain-acceptance.md)
 for verification scope.
+
+## R3 ownership
+
+The connector observes the installed controller. Independent desktop processes have no implied control channel. A summary never reserves an approval. Only interaction.claim takes the short response lease, and timed and intent-bearing questions stay native. Independent reasoning selection remains disabled.

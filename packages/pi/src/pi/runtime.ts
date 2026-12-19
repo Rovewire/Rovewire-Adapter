@@ -11,6 +11,7 @@ export interface PiRuntime {
   compact?(instructions?: string): Promise<unknown>;
   rename?(name: string): Promise<void>;
   models?(): Promise<{ provider: string; model_id: string }[]>;
+  selectThinking?(level:string):Promise<void>;
   selectModel?(provider: string, id: string): Promise<void>;
   commands?(): Promise<PiCommand[]>;
   state(): Promise<PiSessionState>;
@@ -95,6 +96,7 @@ export class RpcPiRuntime implements PiRuntime {
   compact(instructions?: string) { return this.process.compact(instructions); }
   rename(name: string) { return this.process.setSessionName(name); }
   models() { return this.process.availableModels(); }
+  selectThinking(level:string){return this.process.selectThinking(level)}
   selectModel(provider: string, id: string) { return this.process.selectModel(provider, id); }
 
   commands(): Promise<PiCommand[]> {
