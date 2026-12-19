@@ -20,11 +20,17 @@ const step = fields => write({ event: 'step_update', step_update: {
   conversation_id: id, step_type: 'agent_response', state: 'ACTIVE', ...fields,
 } });
 
+const rejections = {
+  missing: 'private failure',
+  ineligible: 'Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.',
+  eligibilityUnavailable: 'Eligibility check failed: service is not currently available in your location.',
+  resultLogin: 'Eligibility check failed: authentication required.',
+};
 if (mode === 'login') {
   process.stderr.write('Authentication required. private login diagnostic');
   setInterval(() => {}, 60_000);
-} else if (mode === 'missing') {
-  result({ status: 'ERROR', error: 'private failure' });
+} else if (Object.hasOwn(rejections, mode)) {
+  result({ status: 'ERROR', error: rejections[mode] });
   process.exitCode = 1;
 } else {
   const init = { event: 'init', conversation_id: id, init: { model: 'fixture', permission_mode: 'request-review' } };

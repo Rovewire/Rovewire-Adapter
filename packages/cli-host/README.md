@@ -58,6 +58,12 @@ After an ambiguous exit or unclean restart, the affected session stays
 read-only with an unknown outcome. Inspect the native conversation before
 deciding how to proceed. The connector never retries a turn automatically.
 
+When a provider requires login or rejects account eligibility, the host
+records an optional `gap.recorded` event for `/assistant` with disposition
+`not_recorded` immediately before the same turn's `failed` status.
+The `authentication` gap is recoverable. The `provider_ineligible` gap is
+nonrecoverable. Neither event contains provider diagnostics.
+
 ## Verify
 
 Run `npm run typecheck` and `npm test` inside each package. The default suites

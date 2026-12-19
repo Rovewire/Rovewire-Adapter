@@ -45,9 +45,12 @@ The driver limits input to 64 KiB, each NDJSON event to 1 MiB, stdout to 8 MiB
 and diagnostics to 64 KiB. It requests a 15-minute CLI timeout with a 16-minute
 process deadline. Pass an `AbortSignal` as `signal` to stop the local writer.
 Cancellation implies no rollback of earlier native effects. Errors expose a
-bounded `code` of `invalid_request`, `authentication`, `execution_failed`,
-`cancelled` or `outcome_unknown`. Investigate uncertain turns in the native
-conversation before sending another request. There is no automatic replay.
+bounded `code` of `invalid_request`, `authentication`, `provider_ineligible`,
+`execution_failed`, `cancelled` or `outcome_unknown`. Only a structured error
+that explicitly rejects the current account's eligibility yields
+`provider_ineligible`. The driver discards the provider's diagnostic text.
+Investigate uncertain turns in the native conversation before sending
+another request. There is no automatic replay.
 
 Run `npm ci --ignore-scripts` and `npm test` from this directory. The deterministic
 suite uses a local child process and requires no login or model requests.

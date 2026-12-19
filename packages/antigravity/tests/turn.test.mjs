@@ -114,8 +114,17 @@ test('a subscriber exception stops the writer without exposing callback details'
   await assert.rejects(runTurn(options), { code: 'outcome_unknown', message: 'Antigravity turn: outcome_unknown' });
 });
 
+test('a subscriber rejecting the final text cannot report provider ineligibility', async t => {
+  const { options } = writer(t, 'tail');
+  options.onText = delta => {
+    if (delta === 'ne') throw Object.assign(Error('private'), { code: 'provider_ineligible' });
+  };
+  await assert.rejects(runTurn(options), { code: 'outcome_unknown', message: 'Antigravity turn: outcome_unknown' });
+});
+
 const errors = {
   missing: 'execution_failed', cancel: 'cancelled', login: 'authentication',
+  ineligible: 'provider_ineligible', eligibilityUnavailable: 'execution_failed', resultLogin: 'authentication',
   unsafe: 'outcome_unknown', wrongStep: 'outcome_unknown', wrongResult: 'outcome_unknown',
   repeat: 'outcome_unknown', partial: 'outcome_unknown', lost: 'outcome_unknown',
   conflict: 'outcome_unknown', invalid: 'outcome_unknown', utf8: 'outcome_unknown',

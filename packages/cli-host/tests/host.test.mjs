@@ -183,21 +183,37 @@ test('writer pressure spares reads and never evicts a live turn', async t => {
   assert.ok(calls.every(c => !c.signal.aborted));
 });
 
-test('a native authentication failure becomes a durable gap without leaking diagnostics', async t => {
-  const { open, restart } = rig(t, () => {
-    throw Object.assign(Error('sensitive provider details'), { code: 'authentication' });
+for (const [code, recoverable] of Object.entries({ authentication: true, provider_ineligible: false })) {
+  test(code + ' becomes a durable gap without leaking diagnostics', async t => {
+    const { calls, open, restart } = rig(t, () => {
+      throw Object.assign(Error('sensitive provider details'), { code });
+    });
+    const s = await open();
+    const { receipt } = await s.submit('prompt');
+    await setImmediate();
+    await restart();
+    const { records } = await s.history();
+    assert.equal(records.at(-2).kind, 'gap.recorded');
+    assert.deepEqual(records.at(-2).payload, {
+      code, path: '/assistant', disposition: 'not_recorded', required: false, recoverable,
+    });
+    assert.equal(records.at(-2).entity_id, receipt.turn_id);
+    assert.equal(records.at(-1).kind, 'turn.changed');
+    assert.deepEqual(records.at(-1).payload, { turn_id: receipt.turn_id, status: 'failed' });
+    assert.equal(records.at(-1).entity_id, receipt.turn_id);
+    assert.ok(!JSON.stringify(records).includes('sensitive provider details'));
+    assert.equal(calls.length, 1);
   });
+}
+
+test('ordinary execution failures do not claim an account gap', async t => {
+  const { open } = rig(t, () => { throw Object.assign(Error(), { code: 'execution_failed' }); });
   const s = await open();
   await s.submit('prompt');
   await setImmediate();
-  await restart();
   const { records } = await s.history();
-  assert.deepEqual(records.at(-2).payload, {
-    code: 'authentication', path: '/assistant', disposition: 'not_recorded', required: false, recoverable: true,
-  });
+  assert.ok(!records.some(e => e.kind === 'gap.recorded'));
   assert.equal(records.at(-1).payload.status, 'failed');
-  assert.equal(records.at(-2).entity_id, records.at(-1).entity_id);
-  assert.ok(!JSON.stringify(records).includes('sensitive provider details'));
 });
 
 test('stale and unsupported requests cannot start a native process', async t => {
