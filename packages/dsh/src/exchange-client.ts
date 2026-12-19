@@ -356,6 +356,8 @@ export class ExchangePanel {
       const content: Fields[] = [{ id: 'text', type: 'text', text: string(body.prompt) }];
       const attachments = records(body.attachments ?? []);
       checkAttachments(attachments, entry.attachmentLimits);
+      // Executor input requires images before files. Stable-sort the local copy before assigning part IDs.
+      attachments.sort((a, b) => Number(a.media_type === 'application/octet-stream') - Number(b.media_type === 'application/octet-stream'));
       for (const a of attachments) {
         const tag = JSON.stringify([a.transfer_id, a.sha256, a.name, a.media_type, a.bytes]);
         content.push({ id: String(content.length), type: string(a.media_type).startsWith('image/') ? 'image' : 'file',
