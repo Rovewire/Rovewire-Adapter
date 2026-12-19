@@ -1,3 +1,4 @@
+import {capabilities} from '../src/dsh-host.js';
 import { projectDsh } from '../src/dsh-exchange.js';
 import { deepStrictEqual, equal, match, doesNotMatch } from 'node:assert/strict';
 import { once } from 'node:events';
@@ -73,7 +74,7 @@ async function startHost(events: FixtureEvent[], prompts: object[] = []) {
   return {
     async read(after?: number, request?: object): Promise<ReadResult> {
       const frame = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64),
-        revision: 2, command: request ?? { op: 'read', session_id: 'test', after } }));
+        revision: 3, command: request ?? { op: 'read', session_id: 'test', after } }));
       const length = Buffer.alloc(4);
       length.writeUInt32BE(frame.length);
       const socket = connect({ port, host: '127.0.0.1' });
@@ -142,40 +143,40 @@ test('the projected DSH cursor stays contiguous across multiple pages and an all
   doesNotMatch(JSON.stringify(live), /private-time-context|approval\/request/);
 });
 
-test('R2 authenticated history isolates private sources and preserves pure media', async t => {
+test('R3 authenticated history isolates private sources and preserves pure media', async t => {
   const image = { ...user(4).data as object, content: [{ type: 'image', data: 'private-bytes' }] };
   const host = await startHost([user(0), hidden(1), internalUser(2, 'runtime-context'), assistant(3),
     { type: 'user/message', seq: 4, data: image }]);
   t.after(host.close);
   const pull = async (after: string) => (await host.read(undefined, { op: 'host_exchange', exchange: {
-    method: 'host_exchange', revision: 2, request_id: '8cc5afc1-2244-4fe8-b33f-200eb4071da1',
-    op: 'sync.pull', target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' }, body: { after, limit: 2 }
-  } })) as unknown as { body: { result: { records: WireEvent[]; next: string; has_more: boolean } } };
+    method: 'host_exchange', revision: 3, request_id: '8cc5afc1-2244-4fe8-b33f-200eb4071da1',
+    op: 'sync.pull', target:{session_id:'test',binding_id:'bound'}, route:{workspace_id:'ws',session:'test',mode:'continue',import:true,checkpoint:after},body:{view_id:'view',after:'0',limit:2}
+  } })) as unknown as { body: { result: { records: WireEvent[]; checkpoint: string; has_more: boolean } } };
   const first = (await pull('0')).body.result;
-  equal(first.records.length, 2);
-  equal(first.has_more, true);
-  const second = (await pull(first.next)).body.result;
+  equal(first.records.length,4);
+  equal(first.has_more,false);
+  const second = (await pull(first.checkpoint)).body.result;
   equal(second.has_more, false);
   const wire = JSON.stringify([...first.records, ...second.records]);
-  match(wire, /resource.changed/);
-  doesNotMatch(wire, /gap.recorded/);
-  match(wire, /"type":"reasoning","text":"private-reasoning"/);
+  match(wire,/gap.recorded/);
+  match(wire, /"kind":"reasoning".*"text":"private-reasoning"/);
   doesNotMatch(wire, /private-(?:stream|token|provider|arguments|context|property|bytes)|runtime-context/);
-  equal((await pull(second.next)).body.result.records.length, 0);
+  equal((await pull(second.checkpoint)).body.result.records.length, 0);
 });
 
-test('R2 DSH keeps interleaved media, deduplicates prompts and returns passive wait reasons', async t => {
+test('R3 DSH keeps interleaved media, deduplicates prompts and returns passive wait reasons', async t => {
   const prompts: object[] = [];
   const host = await startHost([], prompts);
   t.after(host.close);
   const call = (op: string, body: object) => host.read(undefined, { op: 'host_exchange', exchange: {
-    method: 'host_exchange', revision: 2, request_id: 'c10d87c0-dd80-4336-a691-4049c23e419e',
-    op, target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' }, body,
+    method: 'host_exchange', revision: 3, request_id: 'c10d87c0-dd80-4336-a691-4049c23e419e',
+    op, target:{session_id:'test',binding_id:'bound'}, route:{workspace_id:'ws',session:'test',mode:'continue'},body,...(op==='message.submit'?{if_match:{profile_epoch:capabilities().profile_epoch,head:'0'},
+      resources:{i:{media_type:'image/png',data:'eA=='}}}:{}),
   } });
   const content = [{ type: 'text', text: 'before' },
     { type: 'image', media_type: 'image/png', data: 'eA==' }, { type: 'text', text: 'after' }];
   for (let n = 0; n < 2; n++) {
-    const result = await call('message.submit', { client_message_id: 'echo', mode: 'queue', content, client_time_zone: 'UTC' });
+    const result = await call('message.submit', { client_message_id:'echo',mode:'start',content:[{...content[0],id:'a'},{id:'i',type:'image',resource_id:'image'},{...content[2],id:'b'}], client_time_zone: 'UTC' });
     equal(result.status, 'ok');
     match(JSON.stringify(result), /queued/);
   }
@@ -183,10 +184,10 @@ test('R2 DSH keeps interleaved media, deduplicates prompts and returns passive w
   deepStrictEqual((prompts[0] as { content: object[] }).content, [
     content[0], { type: 'image', mediaType: 'image/png', data: 'eA==' }, content[2],
   ]);
-  match(JSON.stringify(await call('state.wait', { timeout_ms: 15 })), /input_required/);
+  match(JSON.stringify(await call('state.wait', {after:'0',timeout_ms:15})), /question/);
 });
 
-test('R2 DSH links nested tools and exposes only historical approval state', () => {
+test('R3 DSH links nested tools and exposes only historical approval state', () => {
   const event = (seq: number, type: string, data: object) => projectDsh('binding', { seq, type, data });
   const call = { rootCallId: 'root', parentCallId: 'parent', subCallId: 'child', name: 'echo' };
   const start = event(1, 'tool/ptc-dispatch-start', { ...call, arguments: 'private' });
@@ -217,15 +218,15 @@ test('DSH plain text rejects legacy submit, deduplicates replay and separates st
     const legacy = () => host.read(undefined, {
       op: 'submit', request_id: request_id.replaceAll('-', ''), session_id: 'test', prompt: 'same'
     });
-    const exchange = (mode = 'queue') => host.read(undefined, { op: 'host_exchange', exchange: {
-      method: 'host_exchange', revision: 2, request_id, op: 'message.submit',
-      target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' },
-      body: { mode, client_message_id: 'echo', content: [{ id: 't', type: 'text', text: 'same' }] }
+    const exchange = (mode = 'start') => host.read(undefined, { op: 'host_exchange', exchange: {
+      method: 'host_exchange', revision: 3, request_id, op: 'message.submit',
+      target:{session_id:'test',binding_id:'bound'}, route:{workspace_id:'ws',session:'test',mode:'continue'},
+      if_match:{profile_epoch:capabilities().profile_epoch,head:'0',turn_id:'t',attempt_id:'a'},body: { mode, client_message_id: 'echo', content: [{ id: 't', type: 'text', text: 'same' }] }
     } });
     equal((await legacy()).status, 'error');
     equal((await exchange()).status, 'ok');
     equal((await exchange()).status, 'ok');
-    match(JSON.stringify(await exchange('steer')), /conflict/);
+    match(JSON.stringify(await exchange('steer')), /stale_revision/);
     equal(prompts.length, order + 1);
   }
 });

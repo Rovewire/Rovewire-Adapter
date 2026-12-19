@@ -30,3 +30,9 @@ test('the versioned discovery path resolves the public SessionManager identity',
   const full = await import(pathToFileURL(entry).href);
   assert.equal(manager, full.SessionManager);
 });
+
+test('rejects mismatched CLI and SDK paths before importing code',async()=>{
+  const {packageIdentity,resolvePiPackageEntry}=await import('../src/pi/discovery.js');
+  await assert.rejects(packageIdentity(resolvePiPackageEntry(),import.meta.filename),{code:'invalid_host_binary'});
+  await assert.rejects(packageIdentity(import.meta.filename),{code:'invalid_host_binary'});
+});

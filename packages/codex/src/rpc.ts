@@ -1,0 +1,85 @@
+import {launch,type Installation} from './process.js';
+import {Rejection} from './session-exchange.js';
+export type Native=Record<string,any>;
+export type Handler=(method:string,p:Native,id?:number|string)=>void;
+export interface Channel {
+  call(method:string,params:Native):Promise<Native>;
+  reply(id:string|number,result:Native,failed?:boolean):void;
+  exited:Promise<void>;
+  drain(force?:boolean):void;
+}
+let outstanding=0,buffered=0;
+export class Rpc implements Channel{
+  private id=0;
+  private readonly pending=new Map<number,(ok:boolean,data:Native)=>void>();
+  private readonly child;
+  private size=0;
+  private chunks:Buffer[]=[];
+  readonly exited:Promise<void>;
+  private fault=false;
+  constructor(i:Installation,private readonly handle:Handler){
+    const child=this.child=launch(i);
+    this.exited=new Promise(resolve=>child.once('close',()=>{this.fail();resolve()}));
+    child.once('error',()=>this.fail());
+    child.stdin.on('error',()=>this.fail());
+    child.stdout.on('error',()=>this.fail());
+    child.stdout.on('data',(chunk:Buffer)=>{
+      while(chunk.length&&!this.fault){
+        const end=chunk.indexOf(10);
+        const part=end<0?chunk:chunk.subarray(0,end);
+        if(this.size+part.length>8388608||buffered+part.length>33554432)return this.fail();
+        this.size+=part.length;buffered+=part.length;this.chunks.push(part);
+        if(end<0)break;
+        const line=Buffer.concat(this.chunks,this.size);
+        this.clear();
+        try{
+          const value=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(line));
+          if(value.method)this.handle(value.method,value.params??{},value.id);
+          else this.pending.get(value.id)?.(!value.error,value.error??value.result);
+        }catch{return this.fail()}
+        chunk=chunk.subarray(end+1);
+      }
+    });
+  }
+  private clear(){buffered-=this.size;this.size=0;this.chunks=[]}
+  private fail(){
+    this.fault=true;this.clear();
+    for(const settle of this.pending.values())settle(false,{});
+    this.child.stdin.end();
+  }
+  private send(msg:Native){
+    if(this.fault||!this.child.stdin.writable)throw new Rejection('outcome_unknown');
+    const line=JSON.stringify(msg)+'\n';
+    if(Buffer.byteLength(line)+this.child.stdin.writableLength>8388608)throw new Rejection('backpressure');
+    this.child.stdin.write(line);
+  }
+  async initialize(){
+    const r=await this.call('initialize',{clientInfo:{name:'rovewire',title:'Rovewire',version:'0.0.1'},capabilities:null});
+    if(!r?.userAgent)throw new Rejection('incompatible_kernel');
+    this.send({method:'initialized'});
+    return this;
+  }
+  call(method:string,params:Native):Promise<Native>{
+    const control=method==='turn/interrupt';
+    if(this.pending.size>=(control?32:28)||outstanding>=(control?128:124))throw new Rejection('backpressure');
+    const id=++this.id;
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>finish(false,{}),30000);
+      const finish=(ok:boolean,data:Native)=>{
+        clearTimeout(timer);
+        if(!this.pending.delete(id))return;
+        outstanding--;
+        if(ok)resolve(data);
+        else reject(new Rejection(/locked|already in use/i.test(data.message??'')?'external_locked':
+          data.code===-32602?'invalid_request':'outcome_unknown'));
+      };
+      outstanding++;this.pending.set(id,finish);
+      try{this.send({id,method,params})}catch{finish(false,{})}
+    });
+  }
+  reply(id:number|string,result:Native,failed=false){this.send(failed?{id,error:result}:{id,result})}
+  drain(force=false){
+    if(force&&process.platform!=='win32'&&this.child.exitCode===null&&!this.child.signalCode)this.child.kill('SIGTERM');
+    else this.child.stdin.end();
+  }
+}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as nextEvent } from 'node:timers/promises';
 import type { Row } from '../src/session-exchange.js';
 import { client, installedHost, openHost, temporaryRoot } from './support/installed-dsh.js';
 
@@ -61,7 +61,7 @@ test('job cancellation stops the process started by the installed Bash tool', {
       const { agent } = handle;
       const { run } = client(ctx, sessionId, t.signal);
       const job = await ctx.tools.get('bash').execute({
-        command: 'printf "ready:%s\\n" "$$"; exec sleep 30',
+        command: 'printf "ready:%s\\n" "$$"; exec tail -f /dev/null',
         description: 'Report the job PID and wait for cancellation',
         run_in_background: true, workdir: root
       }, { ctx, agent, session: agent.session, sessionId, toolCallId: randomUUID(), signal: t.signal });
@@ -71,7 +71,7 @@ test('job cancellation stops the process started by the installed Bash tool', {
       const ready = AbortSignal.any([t.signal, AbortSignal.timeout(5000)]);
       while (!output.includes('\n')) {
         for (const chunk of ctx.jobs.read(job.jobId, sessionId).chunks) output += chunk.text;
-        if (!output.includes('\n')) await delay(20, undefined, { signal: ready });
+        if (!output.includes('\n')) await nextEvent(undefined, { signal: ready });
       }
       const started = /^ready:([1-9]\d*)$/.exec(output.trim());
       assert.ok(started, 'expected a PID from the live Bash job');

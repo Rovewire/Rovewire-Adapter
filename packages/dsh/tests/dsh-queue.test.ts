@@ -8,7 +8,7 @@ const pending = { id: 'local-id', rpcId: 'private-request', placement: 'queued',
 const sample = { running: true, queue: [pending] };
 const view = readQueue('binding', sample);
 const x: LocalExchange = {
-  method: 'host_exchange', revision: 2, request_id: 'a', op: 'queue.update',
+  method: 'host_exchange', revision: 3, request_id: 'a', op: 'queue.update',
   target: { session_id: 'session', workspace_id: 'ws', binding_id: 'binding' },
   if_match: { head: view.queue_proof, entity_revision: '2' },
   body: { action: 'remove', item_id: (view.queue as Row[])[0]!.queue_id }

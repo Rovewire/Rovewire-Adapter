@@ -49,3 +49,7 @@ and dependency notices, and retain the previous artifact for rollback.
 Desktop DSH and Android x86_64 DSH are different archives with the **same**
 npm name and version: never use just the filename as a cache key. No client
 installer or registry cutover is implemented by this migration.
+
+## Revision 3 cutover
+
+Stop admissions, resolve outstanding request IDs on the original deployment and retain its private ledger. Stage the connectors and the Gateway together. Use new isolated R3 data directories. Confirm host.describe and workspace access before enabling writes. Keep historical data and revert the entire group together if a gate fails. Never replay an uncertain mutation into a different installation.

@@ -1,0 +1,11 @@
+# Codex local connector
+
+Build with Node 24 from this package. Run `npm ci --offline` with the locked compiler packages available, followed by `npm run typecheck`, `npm run build` and `npm test`. Shared R3 sources are generated into src by the package hooks. Runtime dependencies are Node built-ins.
+
+Run `node dist/cli.js /absolute/path/to/installation.json` on the same operating system as the native executable. Keep this private file and its random 64-hex token file outside the repository and outside CODEX_HOME. The installation object needs host, port, token_file, state (private directory), home (explicit existing directory), and workspaces. Each workspace key maps to root, read, write and create. The three grants are arrays of authenticated Gateway peer identities. The Gateway must use the identical host reference and workspace keys. The optional exe override must identify the native executable. A broken override stops discovery.
+
+Use a new empty test home for qualification. For a populated home require independent proof of the last writer and stored generation before supplying verified_writer. Supply known visible thread IDs in known to detect an inconsistent catalog. Unsupported stores and old binaries fail closed. Never patch the native store. The app-server itself maintains native indexes. Production use with an existing desktop still requires independent qualification.
+
+The reader cannot resume a thread. An explicit send starts a separate writer. Unknown external occupancy offers recheck or an explicit continuation attempt. Stop and wait for process exit to hand back a quiet thread. A closed tab does not release a busy writer. Pending session settings apply on a subsequent matching send. Experimental queue, fork, revert and automatic lock detection are disabled.
+
+For isolated testing set ROVEWIRE_CODEX_TEST_ROOT to a private native scratch directory and run npm run test:real. The test creates new empty subdirectories and uses a loopback Responses fixture without credentials. A Windows integration run can additionally set ROVEWIRE_GATEWAY_TEST_BASE to the WSL scratch path containing owned/debug binaries. tests/gateway.mjs relays test frames over child stdio. Native state stays on Windows. No unattended test opens the desktop user's home.

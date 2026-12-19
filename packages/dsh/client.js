@@ -316,7 +316,7 @@ window.__ModuleLoader__.load({
         sessions: [], settings: null, device: null, presets: [], activeSessionId: undefined,
         view: undefined, permission: null, binding: null, panel: 'devices',
         settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '',
-        r2Sessions: false, hostStatus: null, hostDraft: [], hostRunningTools: [],
+        r3Sessions: false, hostStatus: null, hostDraft: [], hostRunningTools: [],
         // Gateway and Pi layers are independent. `gateway: 'stopped'` selects
         // the dedicated stopped view and suppresses every stale list below.
         gateway: 'stopped', pi: 'unavailable', command: null, canStart: false, checking: false,
@@ -374,7 +374,7 @@ window.__ModuleLoader__.load({
           gateway: 'unconfigured', pi: 'unavailable', statusLoaded: true, attach: 'none',
           checking: false, loading: false, canStart: false, command: null, error: '', launchNotice: '',
           sessions: [], settings: null, settingsOpen: false, presets: [], device: null,
-          r2Sessions: false, hostStatus: null,
+          r3Sessions: false, hostStatus: null,
         });
       }
 
@@ -417,7 +417,7 @@ window.__ModuleLoader__.load({
             settings: data.settings || state.settings,
             device: device,
             presets: gateway === 'stopped' ? [] : (data.presets || []).map(clone),
-            r2Sessions: gateway !== 'stopped' && data.r2Sessions === true,
+            r3Sessions: gateway !== 'stopped' && data.r3Sessions === true,
             hostStatus: gateway === 'stopped' ? null : (data.hostStatus || null),
             // A ready Gateway with an attach-only entry has not opened this
             // process's link yet. The panel performs that explicit step (a
@@ -540,7 +540,7 @@ window.__ModuleLoader__.load({
       function loseAccess(error) {
         localSessionSelected();
         device = null;
-        update({ sessions: [], device: null, presets: [], r2Sessions: false, hostStatus: null,
+        update({ sessions: [], device: null, presets: [], r3Sessions: false, hostStatus: null,
           loading: false, checking: false, error: error.message });
       }
 
@@ -598,7 +598,7 @@ window.__ModuleLoader__.load({
           project(activeBinding, result, false);
           installShadows();
           ctx.layout.selectPanel(REMOTE_PANEL);
-          if (creating || state.r2Sessions) return result;
+          if (creating || state.r3Sessions) return result;
           var opened = activeBinding;
           return action('sync', { sessionId: fields.sessionId, sessionRoute: route }).then(function (synced) {
             if (activeBinding === opened && synced.status === 'ok') project(opened, synced, true);
@@ -747,7 +747,7 @@ window.__ModuleLoader__.load({
         if (isHostBinding) {
           admittedRequest = result.settled === false && !result.admittedOnly ? requestId : undefined;
           if (optimistic) optimistic.taskId = result.taskId;
-          if (!admittedRequest || hostSnapshot.revision === 2) optimistic = undefined;
+          if (!admittedRequest || hostSnapshot.revision === 3) optimistic = undefined;
           projectHost(result.view || hostSnapshot);
         } else if (result.view) {
           project(result.view);
@@ -965,7 +965,7 @@ window.__ModuleLoader__.load({
 
       function projectHost(snapshot) {
         if (disposed) return;
-        if (snapshot.revision === 2) {
+        if (snapshot.revision === 3) {
           if (BigInt(snapshot.confirmedCursor) < BigInt(hostSnapshot.confirmedCursor)) return;
         } else if (snapshot.confirmedCursor < hostSnapshot.confirmedCursor) return;
         // Wait for the receipt to identify any durable replacement for the echo.
@@ -1249,10 +1249,10 @@ window.__ModuleLoader__.load({
             cursor: 'pointer', fontWeight: 500 }),
         }, '设备'),
         h('button', {
-          type: 'button', disabled: !(snapshot.r2Sessions), onClick: function () { store.setPanel('workspaces'); },
+          type: 'button', disabled: !(snapshot.r3Sessions), onClick: function () { store.setPanel('workspaces'); },
           style: tokenStyle({ padding: '4px 10px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
             background: snapshot.panel === 'workspaces' ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
-            color: 'var(--dsw-alias-label-tertiary)', cursor: (snapshot.r2Sessions) ? 'pointer' : 'default' }),
+            color: 'var(--dsw-alias-label-tertiary)', cursor: (snapshot.r3Sessions) ? 'pointer' : 'default' }),
         }, '工作空间'),
       );
     }
@@ -1393,7 +1393,7 @@ window.__ModuleLoader__.load({
             workspaces.map(function (item) {
               return h('option', { value: item.id, key: item.id }, item.label || item.id);
             }))),
-        snapshot.r2Sessions ? null : h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
+        snapshot.r3Sessions ? null : h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
           h('select', { value: preset, onChange: function (event) { setPreset(event.target.value); },
             style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
             snapshot.presets.map(function (item) { return h('option', { value: item.id, key: item.id }, item.label || item.id); }))),
@@ -1520,7 +1520,7 @@ window.__ModuleLoader__.load({
           borderBottom: '0.5px solid var(--dsw-alias-border-l3)', flex: 'none' } },
           h(SectionTabs, { snapshot: snapshot }),
           h('div', { style: { flex: 1 } }),
-          snapshot.r2Sessions ? null : h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
+          snapshot.r3Sessions ? null : h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
             style: iconButtonStyle(false) }, '⚙')),
         settingsOpen ? h(SettingsCard, { snapshot: snapshot }) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '8px 12px', flex: 'none' } },
@@ -1535,7 +1535,7 @@ window.__ModuleLoader__.load({
             style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',
               border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)' }) },
             gatewayLayerText(snapshot.gateway, snapshot.pi)),
-        snapshot.r2Sessions && snapshot.hostStatus && snapshot.hostStatus.kind !== 'ready'
+        snapshot.r3Sessions && snapshot.hostStatus && snapshot.hostStatus.kind !== 'ready'
           ? h('div', { role: 'status', 'data-host-status': snapshot.hostStatus.kind,
               style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',
                 border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)' }) },
@@ -1559,7 +1559,7 @@ window.__ModuleLoader__.load({
                 h('div', { style: tokenStyle({ padding: '4px 10px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) },
                   workspace.label || workspace.id,
                   workspace.mode === 'unrestricted' ? h('span', { style: { marginLeft: 6, color: 'var(--dsw-alias-state-error-primary)' } }, 'Full Access') : null,
-                  snapshot.r2Sessions ? h('span', {
+                  snapshot.r3Sessions ? h('span', {
                     'data-host-can-continue': String(workspace.canContinue !== false),
                     'data-host-can-create': String(workspace.canCreate !== false),
                     style: { marginLeft: 6, color: 'var(--dsw-alias-label-caption)' },
@@ -1734,7 +1734,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: browsing ? 'none' : 'flex', gridColumn: 1, gridRow: 2,
           flexDirection: 'column', minWidth: 0, minHeight: 0 } },
           h(RemoteSubmissionNotice, { binding: binding }),
-          snapshot.r2Sessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
+          snapshot.r3Sessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
             ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,
                 padding: '8px 20px', flexShrink: 0, maxHeight: '25%', overflowY: 'auto', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
                 background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }) },

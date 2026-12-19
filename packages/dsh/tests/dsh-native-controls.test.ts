@@ -52,7 +52,7 @@ test('installed DSH Session persists a plan and produces an independent full-hea
   const { source, fork } = await forkFixture(t);
   source.append('turn/start', { turn: 1 });
   const ac = new AbortController();
-  const x: LocalExchange = { method: 'host_exchange', revision: 2, request_id: 'request', op: 'state.read',
+  const x: LocalExchange = { method: 'host_exchange', revision: 3, request_id: 'request', op: 'state.read',
     body: { control_grants: ['plan.update', 'session.clone'] },
     target: { binding_id: 'binding', session_id: 'source', workspace_id: 'workspace' } };
   const agent = { session: source, status: 'running' };
@@ -94,17 +94,17 @@ test('installed Cordis resolves executor dependencies and routes a live approval
   const ctx = new Context();
   const agent = { session: { id: 'source' } };
   const dialogs = new DshInteractions(id => id === 'source' ? agent : undefined);
-  const x: LocalExchange = { method: 'host_exchange', revision: 2, request_id: 'request', op: 'state.read',
+  const x: LocalExchange = { method: 'host_exchange', revision: 3, request_id: 'request', op: 'state.read',
     body: {}, target: { binding_id: 'binding', session_id: 'source', workspace_id: 'workspace' } };
   const off = ctx.on('approval/request', dialogs.listen('approval'));
   const ask = () => ctx.waterfall('approval/request', { agent, toolName: 'test' }, async () => 'native');
   try {
     assert.equal(await ask(), 'native');
-    dialogs.read('peer', x);
+    x.body.claim_id=dialogs.claim('peer',x).claim_id;
     const response = ask();
     const item = dialogs.read('peer', x)[0]!;
-    dialogs.respond('peer', { ...x, op: 'interaction.respond', body: {
-      interaction_id: item.interaction_id, revision: item.revision, decision: 'reject',
+    dialogs.respond('peer', { ...x, op: 'interaction.respond',if_match:{interaction_revision:item.revision},body:{claim_id:x.body.claim_id,
+      interaction_id: item.interaction_id, revision: item.revision, answer:{decision:'decline'},
     } });
     assert.equal(await response, 'rejected');
   } finally { off(); dialogs.close(); await ctx.fiber.dispose(); }

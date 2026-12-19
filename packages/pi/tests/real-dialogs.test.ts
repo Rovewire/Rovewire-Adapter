@@ -62,7 +62,8 @@ test('real Pi consumes dialog answers in its bundled extensions', {
   const exchange = async (op: string, body: object, binding_id = target.binding_id) => {
     const request_id = randomUUID();
     const reply = await host.exchange(peer, {
-      method: 'host_exchange', revision: 2, op, request_id, target: { ...target, binding_id }, body
+      method: 'host_exchange', revision: 3, op, request_id, target:{session_id,binding_id},route:{workspace_id,mode:'continue'},body,
+      ...(op==='interaction.respond'?{if_match:{profile_epoch:host.capabilities().profile_epoch,interaction_revision:(body as {revision:string}).revision}}:{})
     }) as {
       request_id: string;
       result?: {
@@ -75,9 +76,7 @@ test('real Pi consumes dialog answers in its bundled extensions', {
     return reply;
   };
   const list = async () => {
-    const reply = await exchange('state.read', {
-      keys: ['session.interactions'], control_grants: ['interaction.respond']
-    });
+    const reply = await exchange('interaction.read',{});
     assert.ok(reply.result?.pending, JSON.stringify(reply.error));
     return reply.result.pending;
   };
@@ -93,7 +92,7 @@ test('real Pi consumes dialog answers in its bundled extensions', {
       assert.equal(pending.length, 1);
       const dialog = pending[0]!;
       assert.equal(dialog.kind, kind);
-      const response = { interaction_id: dialog.interaction_id, revision: dialog.revision, ...answer };
+      const response = { interaction_id: dialog.interaction_id, revision: dialog.revision, answer };
       const foreign = await exchange('interaction.respond', response, randomUUID());
       assert.equal(foreign.error?.code, 'interaction_expired');
 
@@ -104,7 +103,7 @@ test('real Pi consumes dialog answers in its bundled extensions', {
       const winner = replies.find(reply => reply.result);
       assert.ok(winner);
       assert.deepEqual(winner.result?.receipt, {
-        receipt_id: winner.request_id, state: 'accepted', entity_id: dialog.interaction_id
+        receipt_id: winner.request_id, state:'accepted',effect:'admitted',entity_id:dialog.interaction_id
       });
       assert.equal(replies.find(reply => reply !== winner)?.error?.code, 'interaction_expired');
 

@@ -1,4 +1,4 @@
-import { row, Rejection, type LocalExchange, type Row } from './session-exchange.js';
+import {alias,row, Rejection, type LocalExchange, type Row } from './session-exchange.js';
 
 type Event = { seq: number; type: string; data: unknown };
 type ModelChoice = { provider: string; model: string; reasoningEffort?: string };
@@ -73,41 +73,6 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     const receipt = { receipt_id, state: 'completed' };
     const unsupported = (): never => { throw new Rejection('unsupported_capability'); };
     const invalid = (): never => { throw new Rejection('unsupported_semantics'); };
-    if (x.op === 'extension.invoke') {
-      const { action, value, namespace } = body;
-      if (body.version !== 1 || !row(value)) return invalid();
-      if (namespace === 'rovewire.permissions') {
-        const catalog = permissions();
-        if (!presets || !catalog) return unsupported();
-        if (action === 'catalog') return { receipt, value: catalog };
-        if (action !== 'select' || typeof value.id !== 'string' ||
-            !catalog.items.some(i => i.id === value.id && i.selectable) || !agent) return invalid();
-        if (busy) throw new Rejection('session_busy');
-        const result = presets.setPreset({ sessionId, preset: value.id });
-        if (result.currentValue !== value.id || presets.current(agent.session) !== value.id) {
-          throw new Rejection('outcome_unknown');
-        }
-        return { receipt, value: { current: value.id, scope_effect: 'session' } };
-      }
-      if (namespace !== 'rovewire.workspace.changes' || !changes?.summary) return unsupported();
-      const { seq, index } = value;
-      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) ||
-          !events.some(e => e.seq === seq && e.type === 'workspace/changes')) return invalid();
-      const summary = changes.summary(sessionId, seq);
-      const unavailable = { receipt, value: { lifetime: 'session', availability: 'unavailable' } };
-      if (!summary) return unavailable;
-      let data: Row | undefined;
-      if (action === 'summary') {
-        const { turn, cwd, files, total, added, deleted } = summary;
-        data = { turn, cwd, files, total, added, deleted };
-      } else if (action === 'diff' && changes.diff && typeof index === 'number' &&
-          Number.isSafeInteger(index) && index >= 0 && Array.isArray(summary.files) && index < summary.files.length) {
-        data = await changes.diff(sessionId, seq, index, signal);
-      } else return invalid();
-      if (!data) return unavailable;
-      if (Buffer.byteLength(JSON.stringify(data)) > 262144) throw new Rejection('payload_too_large');
-      return { receipt, value: { availability: 'available', lifetime: 'session', seq, data } };
-    }
     if (x.op === 'model.select') {
       if (!controller?.selectModel) return unsupported();
       const m = body.model;
@@ -143,5 +108,21 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     return { ...receipt, state: result.result.kind === 'success' ? 'completed' : 'failed',
       command_id: name, text: result.result.text?.slice(0, 8192) };
   }
-  return { status, invoke };
+  async function changesFor(x:LocalExchange){
+    const turn_id=String(x.body.turn_id);
+    const change_id=alias(sessionId,turn_id);
+    const event=events.findLast(e=>e.type==='workspace/changes'&&row(e.data)&&String(e.data.turn)===turn_id);
+    const summary=event&&changes?.summary(sessionId,event.seq);
+    const base={turn_id,change_id,lifetime:'session',revision:String(event?.seq??0)};
+    const files=Array.isArray(summary?.files)?summary.files.filter(row).map((f,i)=>({file_id:alias(change_id,i),
+      path:String(f.path??f.file??''),kind:['add','delete','rename','update'].includes(String(f.kind))?f.kind:'unknown'})):[];
+    if(x.op==='changes.summary')return {...base,files,has_more:false,availability:summary?'available':'unavailable'};
+    if(x.body.change_id!==change_id)throw new Rejection('stale_revision');
+    const index=files.findIndex(f=>f.file_id===x.body.file_id);
+    const result=event&&index>=0?await changes?.diff(sessionId,event.seq,index,AbortSignal.timeout(15000)):undefined;
+    const diff=result?.diff??result?.patch;
+    if(typeof diff!=='string'||Buffer.byteLength(diff)>Number(x.body.max_bytes??262144))return {...base,availability:'unavailable',truncated:false};
+    return {...base,diff,truncated:false,availability:'available'};
+  }
+  return {changes:changesFor,status,invoke,selectPreset:async(id:string,busy:boolean)=>{if(!presets||!agent||busy||!permissions()?.items.some(i=>i.id===id&&i.selectable))throw new Rejection('unsupported_semantics');presets.setPreset({sessionId,preset:id});if(presets.current(agent.session)!==id)throw new Rejection('outcome_unknown')}};
 }

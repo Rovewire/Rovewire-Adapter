@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as nextEvent } from 'node:timers/promises';
 import { type DshHost, openHost, temporaryRoot } from './installed-dsh.js';
 
 const model = 'deepseek-flash';
@@ -31,7 +31,7 @@ async function mountSessionController(host: DshHost, root: string, baseURL: stri
 
 export async function waitFor(condition: () => boolean, signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  while (!condition()) await delay(10, undefined, { signal: deadline });
+  while (!condition()) await nextEvent(undefined, { signal: deadline });
 }
 
 export function reply(response: ServerResponse, answer: string) {

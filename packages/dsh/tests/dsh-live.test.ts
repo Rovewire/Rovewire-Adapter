@@ -169,14 +169,15 @@ for (const trace of traces) test('DSH live reconnect and abandonment ' + trace.v
   const reconnect = new DshWindow('scope');
   try {
     live.start({ assistantStream: trace.start });
-    for (const f of trace.frames) live.push(f);
-    const { frames } = live.pull({ epoch: live.epoch, after: '0' }) as { frames: { kind: string; payload: object }[] };
-    assert.deepEqual(frames.map(f => f.kind), ['stream.started', 'content.started', 'content.delta', 'stream.ended']);
-    assert.deepEqual(frames[3]!.payload, { state: 'abandoned' });
+    for(const f of trace.frames.slice(0,-1))live.push(f);
+    assert.match(JSON.stringify(live.baseline()),/"text":"A"/);
+    live.push(trace.frames.at(-1));
+    assert.equal(live.counts.frames,0);
+    assert.equal(live.counts.baseline,0);
     const baseline = reconnect.start({ assistantStream: trace.resume });
     assert.match(JSON.stringify(baseline), /"text":"A"/);
     reconnect.push(trace.frames.at(-1));
-    assert.throws(() => reconnect.pull({ epoch: live.epoch, after: '0' }));
+    assert.equal(reconnect.pull({epoch:live.epoch,after:'0'}).reason,'turn_ended');
     assert.throws(() => reconnect.push(trace.frames.at(-1)));
   } finally {
     live.close();
@@ -196,10 +197,10 @@ test('DSH live stream and resume snapshot publish reasoning text by default', ()
       chunk: { type: 'reasoning-delta', index: 0, text: 'step 1' } });
     live.push({ type: 'chunk', index: 2, time: 3, attemptId: 'r1', revision: 4,
       chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'step 1 done' } } });
-    const { frames } = live.pull({ epoch: live.epoch, after: '0' }) as { frames: { kind: string; payload: { type?: string; text?: string } }[] };
-    assert.equal(frames[2]!.payload.type, 'reasoning');
-    assert.equal(frames[2]!.payload.text, 'step 1');
-    assert.equal(frames[3]!.payload.text, 'step 1 done');
+    const { frames } = live.pull({ epoch: live.epoch, after: '0' }) as { frames: { kind: string; payload: { kind?: string; text?: string } }[] };
+    assert.equal(frames[1]!.payload.kind, 'reasoning');
+    assert.equal(frames[1]!.payload.text, 'step 1');
+    assert.equal(frames[2]!.payload.text, 'step 1 done');
 
     const baseline = reconnect.start({
       assistantStream: {
@@ -213,7 +214,7 @@ test('DSH live stream and resume snapshot publish reasoning text by default', ()
         }
       }
     });
-    assert.match(JSON.stringify(baseline), /"type":"reasoning","text":"step 1"/);
+    assert.match(JSON.stringify(baseline), /"kind":"reasoning".*"text":"step 1"/);
   } finally {
     live.close();
     reconnect.close();

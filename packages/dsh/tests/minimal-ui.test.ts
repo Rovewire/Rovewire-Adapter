@@ -45,7 +45,7 @@ async function boot(core: ScriptedGateway, host: MockHost, extra?: Partial<Plugi
 test('bundle schema preserves defaults and rejects invalid device, profile, and Gateway combinations', async () => {
   const defaults = resolveConfig(Config({}));
   assert.equal(defaults.transport, 'gateway');
-  assert.deepEqual(defaults.capabilities, ['host_session_v1_r2']);
+  assert.deepEqual(defaults.capabilities, ['host_session_v1_r3']);
   assert.equal(defaults.workspaceExposure.mode, 'whitelist');
   assert.deepEqual(defaults.workspaceExposure.directories, []);
   assert.deepEqual(defaults.permissionPresets, [READ_ONLY_PRESET]);
