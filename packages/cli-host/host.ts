@@ -188,7 +188,8 @@ export class Host {
     return { result: {
       receipt: receipt(x), session_id: session.id, binding_id: bindingId, mode,
       session: entry(session.id, workspace, session.title, mode === 'read', occupancy(session)),
-      manifest: this.capabilities, view_id: alias(session.id, peer), persisted: Boolean(session.native), head: head(session),
+      // The journal commits this session and binding before reply, even before the first native turn.
+      manifest: this.capabilities, view_id: alias(session.id, peer), persisted: true, head: head(session),
     } };
   }
 
