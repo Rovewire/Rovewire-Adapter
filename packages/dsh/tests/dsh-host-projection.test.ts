@@ -1,14 +1,16 @@
 import {capabilities} from '../src/dsh-host.js';
 import { projectDsh } from '../src/dsh-exchange.js';
-import { deepStrictEqual, equal, match, doesNotMatch } from 'node:assert/strict';
+import { deepStrictEqual, equal, match, doesNotMatch, rejects, throws } from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import type { Context } from '@deepseek-ai/cordis';
 import { apply } from '../src/dsh-host.js';
+import { DshFrames, promptContent } from '../src/dsh-image-frame.js';
 
 const token = 'a'.repeat(64);
 type FixtureEvent = { seq: number; time?: number; type: string; data: unknown };
@@ -45,7 +47,7 @@ function internalUser(seq: number, kind: string): FixtureEvent {
   } };
 }
 
-async function startHost(events: FixtureEvent[], prompts: object[] = []) {
+async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLimits?: object) {
   const dir = await mkdtemp(join(tmpdir(), 'rovewire-host-test-'));
   const tokenFile = join(dir, 'token');
   await writeFile(tokenFile, token, { mode: 0o600 });
@@ -58,6 +60,7 @@ async function startHost(events: FixtureEvent[], prompts: object[] = []) {
   await new Promise<void>((resolve, reject) => reserve.close(error => error ? reject(error) : resolve()));
   let cleanup: (() => void) | undefined;
   const ctx = {
+    get: (name: string) => name === 'attachments' && imageLimits ? { imageLimits } : undefined,
     fiber: { effect: (start: () => () => void) => { cleanup = start(); } },
     workspaceRegistry: { list: () => [{ id: 'ws', path: 'workspace', sessionIds: ['test'] }], get: () => ({ id: 'ws', path: 'workspace', sessionIds: ['test'] }) },
     sessionQuery: { observeSession: async () => ({ header: {}, events, [Symbol.dispose]() {} }) },
@@ -185,6 +188,112 @@ test('R3 DSH keeps interleaved media, deduplicates prompts and returns passive w
     content[0], { type: 'image', mediaType: 'image/png', data: 'eA==' }, content[2],
   ]);
   match(JSON.stringify(await call('state.wait', {after:'0',timeout_ms:15})), /question/);
+});
+
+const imagePart = (id: string) => ({ type: 'image', id, resource_id: 'resource-' + id });
+const png = (data: string) => ({ media_type: 'image/png', data });
+const submit = (content: object[], resources: object) => ({ op: 'host_exchange', exchange: {
+  method: 'host_exchange', revision: 3, request_id: '3df2261f-2b85-4739-b0fe-9a082db4f91d',
+  op: 'message.submit', target: { session_id: 'test', binding_id: 'bound' },
+  route: { workspace_id: 'ws', session: 'test', mode: 'continue' },
+  if_match: { profile_epoch: capabilities().profile_epoch, head: '0' },
+  body: { client_message_id: 'media', mode: 'start', content }, resources,
+} });
+
+test('R3 rejects mismatched resources and invalid base64 before recording an admission', async t => {
+  const prompts: object[] = [];
+  const host = await startHost([], prompts);
+  t.after(host.close);
+  const part = imagePart('i');
+  const valid = png('eA==');
+  const cases = [
+    submit([part], {}),
+    submit([part], { [part.resource_id]: valid }),
+    submit([part], { i: valid, extra: valid }),
+    submit([part], { i: { ...valid, type: 'text', text: 'private override' } }),
+    submit([part], { i: { ...valid, resource_id: part.resource_id } }),
+    submit([part, part], { i: valid }),
+    submit([{ type: 'text', id: 'i', text: 'hello' }, part], { i: valid }),
+    submit([part, { ...part, id: 'j' }], { i: valid, j: png('YQ==') }),
+    ...['', 'eA', 'eA= ', 'eA===', 'eB==', 'eA==eA==', 'eA__', 'eA-+AAAA'].map(data => submit([part], { i: png(data) })),
+  ];
+  for (const command of cases) {
+    const result = await host.read(undefined, command);
+    equal(result.status, 'ok');
+    match(JSON.stringify(result), /"code":"invalid_request".*"effect":"none"/);
+    doesNotMatch(JSON.stringify(result), /private override|eA==/);
+  }
+  equal(prompts.length, 0);
+  const data = Buffer.alloc(96 * 1024, 42).toString('base64');
+  const request = submit([part], { i: png(data) });
+  for (let i = 0; i < 2; i++) match(JSON.stringify(await host.read(undefined, request)), /queued/);
+  equal(prompts.length, 1);
+  deepStrictEqual((prompts[0] as { content: object[] }).content, [{ type: 'image', mediaType: 'image/png', data }]);
+});
+
+test('R3 applies the native DSH image policy before prompt dispatch', async t => {
+  const prompts: object[] = [];
+  const host = await startHost([], prompts, {
+    mediaTypes: ['image/png'], maxImagesPerMessage: 2, maxImageBytes: 3, maxMessageImageBytes: 4,
+  });
+  t.after(host.close);
+  const parts = ['i', 'j', 'k'].map(imagePart);
+  const one = png('eA==');
+  const three = png('YWJj');
+  for (const media_type of ['image/webp', 'application/octet-stream']) {
+    const reply = await host.read(undefined, submit(parts.slice(0, 1), { i: { ...one, media_type } }));
+    match(JSON.stringify(reply), /unsupported_capability/);
+  }
+  for (const command of [submit(parts.slice(0, 1), { i: png('YWJjZA==') }),
+    submit(parts.slice(0, 2), { i: three, j: three }), submit(parts, { i: one, j: one, k: one })]) {
+    match(JSON.stringify(await host.read(undefined, command)), /payload_too_large/);
+  }
+  equal(prompts.length, 0);
+  match(JSON.stringify(await host.read(undefined, submit(parts.slice(0, 2), { i: one, j: three }))), /queued/);
+  equal(prompts.length, 1);
+});
+
+test('R3 enforces exact decoded image count, single and aggregate ceilings', () => {
+  const parts = Array.from({ length: 9 }, (_, i) => imagePart(String(i)));
+  const small = png('eA==');
+  const data = Buffer.alloc(8 * 1024 * 1024).toString('base64');
+  const max = png(data);
+  const tooLarge = /payload_too_large/;
+  equal(promptContent(parts.slice(0, 2), { 0: max, 1: max }).length, 2);
+  throws(() => promptContent(parts.slice(0, 1), { 0: png(data.slice(0, -1) + 'A') }), tooLarge);
+  throws(() => promptContent(parts.slice(0, 3), { 0: max, 1: max, 2: small }), tooLarge);
+  const images = (count: number) => Object.fromEntries(parts.slice(0, count).map(p => [p.id, small]));
+  equal(promptContent(parts.slice(0, 8), images(8)).length, 8);
+  throws(() => promptContent(parts, images(9)), tooLarge);
+});
+
+function prefix(size: number) {
+  const value = Buffer.alloc(4);
+  value.writeUInt32BE(size);
+  return value;
+}
+
+test('fragmented R3 frames authenticate, require exact EOF and bound concurrent reservations', async () => {
+  const frames = new DshFrames(Buffer.from(token));
+  const json = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64), revision: 3, command: { op: 'hello' } }));
+  const header = prefix(json.length);
+  const receive = (...chunks: Buffer[]) => frames.receive(Readable.from(chunks), async (_, command) => command);
+  deepStrictEqual(await receive(header.subarray(0, 1), header.subarray(1), json.subarray(0, 7), json.subarray(7)), { op: 'hello' });
+  await rejects(receive(header, json.subarray(1)), { code: 'invalid_request' });
+  await rejects(receive(header, json, Buffer.of(0)), { code: 'invalid_request' });
+  const broken = Buffer.from(json);
+  broken[broken.indexOf('hello')] = 0xff;
+  await rejects(receive(header, broken), { code: 'invalid_request' });
+  await rejects(receive(header, Buffer.from(json.toString().replace(token, 'c'.repeat(64)))), { code: 'authentication' });
+  const MiB = 1024 * 1024;
+  await rejects(receive(prefix(24 * MiB + 1)), { code: 'payload_too_large' });
+  const padded = Buffer.alloc(9 * MiB, 32);
+  json.copy(padded);
+  await frames.receive(Readable.from([prefix(padded.length), padded]), async () => {
+    await rejects(receive(prefix(24 * MiB)), { code: 'backpressure' });
+    return receive(header, json);
+  });
+  await rejects(receive(prefix(24 * MiB)), { code: 'invalid_request' });
 });
 
 test('R3 DSH links nested tools and exposes only historical approval state', () => {

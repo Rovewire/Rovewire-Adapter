@@ -1,7 +1,7 @@
 import {manifest,lanes,reads,resources,summary} from './manifest.js';
 import {idle} from './live-window.js';
 import { directory } from './dsh-directory.js';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { resolve } from 'node:path';
@@ -14,14 +14,13 @@ import { projectDsh } from './dsh-exchange.js';
 import { exchange, page, respond as replyR3, receipt,entry,status,alias,Rejection,type Row,type LocalExchange } from './session-exchange.js';
 import { isRecord } from './json.js';
 import { DshSubmissionStateError, DshSubmitJournal } from './dsh-submit-journal.js';
+import { DshFrames, RequestError, promptContent, type PromptPart } from './dsh-image-frame.js';
 
-const REQUEST_LIMIT = 24 * 1024 * 1024;
 const PAGE_BYTES = 4 * 1024 * 1024;
 const PAGE_EVENTS = 128;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const REQUEST_ID = /^[a-f0-9]{32}$/;
 
-type PromptPart = { type: 'text'; text: string } | { type: 'image'; mediaType: string; data: string; name?: string };
 type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
 type Config = {
   port: number;
@@ -60,10 +59,6 @@ type Host = Context & {
     }, signal: AbortSignal): Promise<{ accepted: boolean }>;
   };
 };
-
-class RequestError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
-}
 
 export const name = 'rovewire-dsh-host';
 export const inject = ['workspaceRegistry', 'sessionQuery', 'sessionController'];
@@ -128,6 +123,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   await journal.init();
   const windows = new Map<string, DshWindow>();
   const sockets = new Set<Socket>();
+  const frames = new DshFrames(token);
   const dialogs = new DshInteractions(id => services(host).agents?.get(id));
   const controls = { origins: new TurnOrigins(), dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
   const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>, prepend?: boolean): () => void };
@@ -138,7 +134,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     socket.once('close', () => sockets.delete(socket));
     socket.on('error', () => socket.destroy());
     socket.setTimeout(15000, () => socket.destroy());
-    void respond(socket, host, token, journal, windows, controls);
+    void respond(socket, host, frames, journal, windows, controls);
   });
   server.maxConnections = 32;
   const disable = () => {
@@ -160,22 +156,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   });
 }
 
-async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<void> {
+async function respond(socket: Socket, host: Host, frames: DshFrames, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<void> {
   const controller = new AbortController();
   socket.once('close', () => controller.abort());
   let reply: unknown;
   try {
-    const input = await requestFrame(socket);
-    const supplied = isRecord(input) && typeof input.token === 'string' ? Buffer.from(input.token) : Buffer.alloc(0);
-    if (supplied.length !== token.length || !timingSafeEqual(token, supplied)) {
-      throw new RequestError('authentication', 'DSH adapter authentication failed');
-    }
-    if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || input.revision !== 3 || !isRecord(input.command)) {
-      throw new RequestError('invalid_request', 'Invalid DSH session request');
-    }
-    const body = await dispatch(host, input.peer, input.command, controller.signal, journal, windows, controls);
+    const body = await frames.receive(socket, (peer, command) =>
+      dispatch(host, peer, command, controller.signal, journal, windows, controls));
     reply = { status: 'ok', body };
   } catch (error) {
+    // A rejected prefix can arrive while the Gateway is still writing the body.
+    if (!socket.readableEnded && !socket.destroyed) socket.resume();
     const hostCode = isRecord(error) ? error.code : undefined;
     const typed = error instanceof RequestError || error instanceof DshSubmissionStateError;
     const code = typed ? error.code
@@ -194,20 +185,6 @@ async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSu
   const size = Buffer.alloc(4);
   size.writeUInt32BE(body.length);
   socket.end(Buffer.concat([size, body]));
-}
-
-async function requestFrame(socket: Socket): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of socket.iterator({ destroyOnReturn: false })) {
-    size += chunk.length;
-    if (size > REQUEST_LIMIT + 4) throw new RequestError('payload_too_large', 'DSH session request is too large');
-    chunks.push(chunk as Buffer);
-  }
-  const data = Buffer.concat(chunks, size);
-  if (size < 5 || data.readUInt32BE() !== size - 4) throw new RequestError('invalid_request', 'Invalid DSH session frame');
-  try { return JSON.parse(data.subarray(4).toString('utf8')) as unknown; }
-  catch { throw new RequestError('invalid_request', 'Invalid DSH session JSON'); }
 }
 
 function identifier(value: unknown, pattern: RegExp): string {
@@ -263,8 +240,11 @@ function opened(x:LocalExchange,id:string,title:string,mode:string,head:string){
 async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<object> {
   switch (request.op) {
     case 'host_exchange': {
-      const x = exchange(request.exchange);
+      let x: LocalExchange;
+      try { x = exchange(request.exchange); }
+      catch { throw new RequestError('invalid_request', 'Invalid DSH session exchange'); }
       return replyR3(x, async () => {
+        if (x.op !== 'message.submit' && x.resources && Object.keys(x.resources).length) throw new Rejection('invalid_request');
         const caps=capabilities();
         if(x.op==='host.describe')return {hosts:[caps],failures:[]};
         if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
@@ -409,15 +389,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           if (x.op === 'message.submit') {
             const mode=x.body.mode==='start'?'queue':x.body.mode;
             if ((mode !== 'queue' && mode !== 'steer') || !Array.isArray(x.body.content) || !x.body.content.length) throw new Rejection('unsupported_capability');
-            const content: PromptPart[] = x.body.content.map(part => {
-              if(isRecord(part)&&part.type==='image'&&isRecord(x.resources?.[String(part.id)]))
-                part={...part,...x.resources![String(part.id)] as Row};
-              if (isRecord(part) && part.type === 'text' && typeof part.text === 'string') return { type: 'text', text: part.text };
-              if (isRecord(part) && part.type === 'image' && typeof part.data === 'string' && typeof part.media_type === 'string') {
-                return { type: 'image', mediaType: part.media_type, data: part.data, ...(typeof part.name === 'string' ? { name: part.name } : {}) };
-              }
-              throw new Rejection('unsupported_capability');
-            });
+            const content = promptContent(x.body.content, x.resources, x.resources && host.get?.('attachments'));
             if(x.body.mode==='queue'){
               const q=readQueue(x.target.binding_id,await host.sessionController.state({sessionId},signal));
               if(!q.queue||q.queue_proof!==x.if_match?.queue_revision)throw new Rejection('stale_revision');
