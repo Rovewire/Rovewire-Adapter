@@ -88,7 +88,60 @@ window.__ModuleLoader__.load({
       if (typeof data !== 'string' || data.length > Math.ceil(ATTACHMENT_FILE_LIMIT / 3) * 4) {
         throw new Error('图片超过 8 MiB，或图片数据不可用');
       }
-      return Uint8Array.from(atob(data), function (byte) { return byte.charCodeAt(0); });
+      var binary = atob(data);
+      var bytes = new Uint8Array(binary.length);
+      for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes;
+    }
+
+    function attachmentSize(bytes) {
+      if (bytes && bytes % 1048576 === 0) return bytes / 1048576 + ' MiB';
+      if (bytes && bytes % 1024 === 0) return bytes / 1024 + ' KiB';
+      return bytes + ' B';
+    }
+
+    function checkAttachmentDraft(parts, stagedFiles, limits) {
+      var zh = typeof document === 'undefined' || /^zh\b/i.test(document.documentElement.lang || navigator.language);
+      var items = [];
+      var images = 0, imageBytes = 0, total = 0;
+      if (parts.length > 8) throw new Error(zh ? '每轮最多发送 8 个附件' : 'Send up to 8 attachments per message.');
+      for (var part of parts) {
+        var item;
+        if (part.type === 'image') {
+          item = { data: new Blob([bytesOfImage(part.data)]), mediaType: part.mediaType, name: part.name };
+        } else {
+          item = part.type === 'file' && stagedFiles.get(part.receiptId);
+          if (!item || item.expires <= Date.now()) throw new Error(zh ? '附件草稿已失效，请重新添加' : 'The attachment expired. Add it again.');
+        }
+        // The composer can stage an image as a file receipt or pass it inline.
+        var image = item.mediaType !== 'application/octet-stream';
+        if (image && !['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(item.mediaType)) {
+          throw new Error(zh ? '仅支持 PNG、JPEG、GIF 或 WebP 图片' : 'Use PNG, JPEG, GIF or WebP images.');
+        }
+        if (limits && (image ? !limits.imageCount : limits.fileBytes === null)) {
+          throw new Error(zh ? '当前会话不支持此类附件' : 'This session does not accept this attachment type.');
+        }
+        var fileBytes = limits ? (image ? limits.imageFileBytes : limits.fileBytes) : ATTACHMENT_FILE_LIMIT;
+        if (item.data.size > fileBytes) {
+          throw new Error((zh ? '单个附件大小上限为 ' : 'The per-file limit is ') + attachmentSize(fileBytes));
+        }
+        if (image) {
+          images++;
+          imageBytes += item.data.size;
+          if (limits && images > limits.imageCount) {
+            throw new Error(zh ? '每条消息最多发送 ' + limits.imageCount + ' 张图片' : 'Images per message limited to ' + limits.imageCount);
+          }
+          if (limits && imageBytes > limits.imageBytes) {
+            throw new Error((zh ? '图片合计大小上限为 ' : 'Combined image limit is ') + attachmentSize(limits.imageBytes));
+          }
+        }
+        total += item.data.size;
+        if (total > ATTACHMENT_TOTAL_LIMIT) {
+          throw new Error(zh ? '每轮附件总大小不得超过 16 MiB' : 'Combined attachments cannot exceed 16 MiB.');
+        }
+        items.push(item);
+      }
+      return items;
     }
 
     function createDshMutationSender(send, getStorage) {
@@ -789,18 +842,7 @@ window.__ModuleLoader__.load({
       }
 
       async function uploadAttachments(parts, signal) {
-        if (parts.length > 8) throw new Error('每轮最多发送 8 个附件');
-        var items = parts.map(function (part) {
-          if (part.type === 'image') {
-            return { data: new Blob([bytesOfImage(part.data)]), mediaType: part.mediaType, name: part.name };
-          }
-          var item = part.type === 'file' && stagedFiles.get(part.receiptId);
-          if (!item || item.expires <= Date.now()) throw new Error('附件草稿已失效，请重新添加');
-          return item;
-        });
-        if (items.reduce(function (total, item) { return total + item.data.size; }, 0) > ATTACHMENT_TOTAL_LIMIT) {
-          throw new Error('每轮附件总大小不得超过 16 MiB');
-        }
+        var items = checkAttachmentDraft(parts, stagedFiles, hostSnapshot.attachmentLimits);
         var refs = [];
         for (var item of items) {
           signal.throwIfAborted();
@@ -1114,7 +1156,8 @@ window.__ModuleLoader__.load({
               else signal.addEventListener('abort', abortUpload, { once: true });
             }
             prepare = uploadAttachments(parts, uploadSignal).catch(function (error) {
-              throw new Error(uploadSignal.aborted ? '附件上传超时或已取消，请重试' : '附件上传失败：' + error.message);
+              if (uploadSignal.aborted) throw new Error('附件上传超时或已取消，请重试');
+              throw error;
             }).finally(function () {
               deadline.removeEventListener('abort', abortUpload);
               if (signal) signal.removeEventListener('abort', abortUpload);

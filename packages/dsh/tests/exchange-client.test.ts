@@ -119,3 +119,108 @@ test('live errors discard tentative frames and never mask a revoked grant', asyn
   assert.ok(calls.includes('live.baseline'));
   assert.ok(!calls.includes('history.page'));
 });
+
+async function attachmentPanel(host: string, features: object[], limits: object = {}) {
+  const transfers: string[] = [];
+  const submits: { request_id: string; body: object }[] = [];
+  const transport = {
+    connect: async () => ({ capabilities: ['host_session_v1_r2'], identity: 'a'.repeat(64), address: 'b'.repeat(64) }),
+    hostExchange: async ({ op, body, request_id }: { op: string; body: object; request_id: string }) => {
+      switch (op) {
+        case 'host.describe': return { result: { hosts: [{ host_ref: host }] } };
+        case 'catalog.list': return { result: {
+          workspaces: [{ workspace_id: 'ws', directions: ['read', 'continue'] }],
+          sessions: [{ native_handle: 'native', workspace_id: 'ws' }],
+        } };
+        case 'session.bind': return { result: { binding: { session_id: 's', binding_id: 'b',
+          profile: { epoch: '1', limits, features: [
+            { name: 'message.submit', modes: [host === 'dsh:local' ? 'queue' : 'start'] }, ...features,
+          ] } } } };
+        case 'state.read': return { result: { projections: [] } };
+        case 'history.page': return { result: { cut: '0', records: [] } };
+        case 'message.submit':
+          submits.push({ request_id, body });
+          return { result: { state: 'queued' } };
+        default: return assert.fail('Unexpected operation ' + op);
+      }
+    },
+    transfer: async (op: string, data: Record<string, string>) => {
+      transfers.push(op);
+      if (op === 'begin') return { upload_id: data.transfer_id, offset: '0' };
+      if (op === 'write') return { next_offset: String(Number(data.offset) + Buffer.from(data.data!, 'base64').length) };
+      if (op === 'finish') return { resource_id: data.upload_id };
+      if (op === 'grant') return {};
+      return assert.fail('Unexpected transfer ' + op);
+    },
+  } as unknown as GatewayTransport;
+  const panel = new ExchangePanel(transport, { read: async () => ({}) } as RemoteUiSettingsController);
+  const { sessionRoute } = await panel.state();
+  const route = { sessionRoute, sessionId: 'native' };
+  const opened = await panel.action({ type: 'open', ...route });
+  assert.ok('view' in opened && 'submissionScope' in opened && 'submissionSessionId' in opened);
+  const { attachmentLimits } = opened.view as { attachmentLimits: Record<string, number | null> };
+  const binding = { ...route, submissionScope: opened.submissionScope, submissionSessionId: opened.submissionSessionId };
+  const chunk = (attachment: object, bytes: number, offset = 0) => panel.action({ type: 'attachmentChunk',
+    ...binding, attachment, offset, data: Buffer.alloc(bytes).toString('base64') });
+  const submit = (attachments: object[]) => panel.action({ type: 'submit', ...binding, requestId: 'request', prompt: 'check', attachments });
+  return { transfers, submits, chunk, submit, attachmentLimits };
+}
+
+function image(bytes: number, id = 'a') {
+  return { transfer_id: id, sha256: id.repeat(64), name: 'screen.png', media_type: 'image/png', bytes };
+}
+
+test('old DSH rejects 32 KiB plus one before any upload, including peers missing the limit', async () => {
+  for (const limits of [{ inline_image_bytes: 32768 }, {}]) {
+    const host = await attachmentPanel('dsh:local', [{ name: 'content.image', directions: ['write'], limits }]);
+    assert.equal(host.attachmentLimits.imageBytes, 32768);
+    await assert.rejects(host.chunk(image(32769), 16384), { code: 'payload_too_large', effect: 'none' });
+    assert.deepEqual(host.transfers, []);
+    const item = image(32768);
+    await host.chunk(item, 16384);
+    await host.chunk(item, 16384, 16384);
+    await host.chunk(item, 16384, 16384);
+    await host.submit([item]);
+    assert.deepEqual(host.transfers, ['begin', 'write', 'write', 'finish', 'grant']);
+    assert.equal(host.submits.length, 1);
+  }
+});
+
+test('per-file, aggregate and count caps apply independently before DSH admission', async () => {
+  const host = await attachmentPanel('dsh:local', [
+    { name: 'content.image', limits: { image_bytes: 8388608, image_count: 2 } },
+  ], { image_bytes: 65536, image_count: 4, file_bytes: 40000 });
+  assert.equal(host.attachmentLimits.imageBytes, 65536);
+  assert.equal(host.attachmentLimits.imageCount, 2);
+  await assert.rejects(host.chunk(image(40001), 16384), { code: 'payload_too_large' });
+  await assert.rejects(host.chunk(image(-1), 0), { code: 'invalid_request' });
+  assert.equal(host.transfers.length, 0);
+  const left = image(40000), right = image(25536, 'b'), extra = image(1, 'c');
+  for (const item of [left, right, extra]) {
+    for (let offset = 0; offset < item.bytes; offset += 16384) {
+      await host.chunk(item, Math.min(16384, item.bytes - offset), offset);
+    }
+  }
+  await assert.rejects(host.submit([left, left]), { code: 'payload_too_large', effect: 'none' });
+  await assert.rejects(host.submit([extra, extra, extra]), { code: 'payload_too_large', effect: 'none' });
+  assert.equal(host.submits.length, 0);
+  await host.submit([left, right]);
+  assert.equal(host.submits.length, 1);
+});
+
+test('Pi can receive larger images and files without inheriting the legacy DSH cap', async () => {
+  const host = await attachmentPanel('pi:local', [{ name: 'content.image' }, { name: 'content.file' }]);
+  assert.equal(host.attachmentLimits.imageBytes, 16 * 1024 * 1024);
+  const png = image(32769);
+  const file = { ...image(3, 'b'), media_type: 'application/octet-stream', name: 'note.txt' };
+  await host.chunk(png, 16384);
+  await host.chunk(png, 16384, 16384);
+  await host.chunk(png, 1, 32768);
+  await host.chunk(file, 3);
+  await host.submit([png, file]);
+  assert.deepEqual(host.submits[0]?.body, { client_message_id: 'request', mode: 'start', content: [
+    { id: 'text', type: 'text', text: 'check' },
+    { id: '1', type: 'image', resource_id: 'a' },
+    { id: '2', type: 'file', resource_id: 'b' },
+  ] });
+});

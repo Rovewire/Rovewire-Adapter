@@ -8,7 +8,8 @@ import { webcrypto } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
-async function attachmentBinding(sender: object, timeout: () => AbortSignal = () => new AbortController().signal) {
+async function attachmentBinding(sender: object, timeout: () => AbortSignal = () => new AbortController().signal,
+  attachmentLimits?: object) {
   const bundle = (await text('client.js')).replace(/\r\n/g, '\n');
   const source = bundle.slice(bundle.indexOf('    var ATTACHMENT_FILE_LIMIT'), bundle.indexOf('    /**\n     * Session binding adapter'));
   const binding = bundle.slice(bundle.indexOf('    function createBinding('), bundle.indexOf('    function useStoreValue'));
@@ -16,9 +17,9 @@ async function attachmentBinding(sender: object, timeout: () => AbortSignal = ()
   const ctx = { get: () => fileUpload };
   const rig = runInNewContext(source + binding + `
     installPiFileStaging(ctx);
-    createBinding(ctx, { sessionId: 'pi' }, { kind: 'host' }, null, () => {}, sender, () => {});
+    createBinding(ctx, { sessionId: 'remote' }, { kind: 'host', attachmentLimits }, null, () => {}, sender, () => {});
   `, {
-    ctx, sender, crypto: webcrypto, Blob, Uint8Array, atob, btoa, AbortController,
+    ctx, sender, attachmentLimits, crypto: webcrypto, Blob, Uint8Array, atob, btoa, AbortController,
     AbortSignal: { timeout },
     createScope: () => ({ ctx }), setTimeout: () => 1, clearTimeout: () => {},
     createSnapshotStore: (value: unknown) => ({
@@ -30,6 +31,7 @@ async function attachmentBinding(sender: object, timeout: () => AbortSignal = ()
   });
   return { ...rig, fileUpload: fileUpload as unknown as {
     upload(sessionId: string, data: Blob, name: string): Promise<{ ok: boolean; value: { receiptId: string } }>;
+    uploadImage(sessionId: string, data: Blob, media: string, name: string): Promise<{ ok: boolean; value: { receiptId: string } }>;
   } };
 }
 
@@ -92,6 +94,66 @@ test('an attachment deadline retires the failed turn and allows the next text pr
   const next = rig.session.beginSubmission({});
   assert.equal((await rig.session.prompt([{ type: 'text', text: 'next' }], 'queue', undefined, next.requestId)).ok, true);
   assert.equal(submitCount, 1);
+  rig.release();
+});
+
+test('oversized mixed image selection preserves the draft and its staged receipt without uploading', async () => {
+  const chunks: number[] = [];
+  const prompts: string[] = [];
+  const retired: string[] = [];
+  const rig = await attachmentBinding({
+    pending: () => [],
+    async uploadChunk(_ref: unknown, offset: number, data: string) {
+      chunks.push(offset);
+      return { status: 'ok', nextOffset: offset + Buffer.from(data, 'base64').length };
+    },
+    async submit(prompt: string) { prompts.push(prompt); return { status: 'ok' }; },
+  }, undefined, { imageBytes: 32768, imageCount: 2, imageFileBytes: 8388608, fileBytes: null });
+  const staged = await rig.fileUpload.uploadImage(rig.sessionId, new Blob([new Uint8Array(16384)]), 'image/png', 'a.png');
+  assert.equal(staged.ok, true);
+  const draft = { text: 'review both', receiptId: staged.value.receiptId };
+  const send = (bytes: number) => {
+    const pending = rig.session.beginSubmission({
+      onAccept() { draft.text = ''; },
+      onRetire({ reason }: { reason: string }) { retired.push(reason); },
+    });
+    return rig.session.prompt([{ type: 'text', text: draft.text }, { type: 'file', receiptId: draft.receiptId },
+      { type: 'image', data: Buffer.alloc(bytes).toString('base64'), mediaType: 'image/png' }], 'queue', undefined, pending.requestId);
+  };
+  const failed = await send(16385);
+  assert.equal(failed.ok, false);
+  assert.match(failed.error.message, /32 KiB/);
+  assert.deepEqual(chunks, []);
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(retired, ['failed']);
+  assert.equal(draft.text, 'review both');
+  assert.equal((await send(16384)).ok, true);
+  assert.deepEqual(chunks, [0, 0]);
+  assert.deepEqual(prompts, ['review both']);
+  assert.deepEqual(retired, ['failed', 'observed']);
+  assert.equal(draft.text, '');
+  rig.release();
+});
+
+test('image count, per-file budget and unsupported attachments fail before uploading a valid first item', async () => {
+  let calls = 0;
+  const rig = await attachmentBinding({
+    pending: () => [],
+    async uploadChunk() { calls++; throw new Error('unexpected upload'); },
+    async submit() { calls++; throw new Error('unexpected submit'); },
+  }, undefined, { imageBytes: 65536, imageCount: 2, imageFileBytes: 8192, fileBytes: null });
+  const first = { type: 'image', data: 'YQ==', mediaType: 'image/png' };
+  const receipt = await rig.fileUpload.upload(rig.sessionId, new Blob(['abc']), 'note.txt');
+  const refuse = async (parts: object[], reason: RegExp) => {
+    const pending = rig.session.beginSubmission({});
+    const result = await rig.session.prompt([first, ...parts], 'queue', undefined, pending.requestId);
+    assert.equal(result.ok, false);
+    assert.match(result.error.message, reason);
+  };
+  await refuse([first, first], /2 张/);
+  await refuse([{ ...first, data: Buffer.alloc(8193).toString('base64') }], /8 KiB/);
+  await refuse([{ type: 'file', receiptId: receipt.value.receiptId }], /不支持/);
+  assert.equal(calls, 0);
   rig.release();
 });
 

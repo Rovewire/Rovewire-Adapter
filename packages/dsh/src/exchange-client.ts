@@ -8,7 +8,7 @@ import type { RemoteUiSettingsController } from './remote-ui.js';
 type Fields = Record<string, JsonValue>;
 type Session = { host: string; workspace: string; handle: string; title: string; mode: 'continue' | 'read' };
 type Open = { epoch: string; features: Set<string>; preview?: SessionPreview; live: boolean; scope: string; target: Fields; session: Session; mode: string;
-  uploads: Map<string, string>; resources: Map<string, string> };
+  attachmentLimits: ReturnType<typeof attachmentLimits>; uploads: Map<string, string>; resources: Map<string, string> };
 
 function string(value: unknown): string {
   if (typeof value !== 'string' || !value.length) throw new GatewayError('invalid_request', 'Missing session field');
@@ -21,6 +21,64 @@ function fields(value: unknown): Fields {
 function records(value: unknown): Fields[] {
   if (!Array.isArray(value)) throw new GatewayError('protocol_error', 'Missing session records');
   return value.map(fields);
+}
+
+const MIB = 1024 * 1024;
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+function attachmentLimits(host: string, profile: Fields, features: Fields[]) {
+  const writable = (name: string) => features.find(f => f.name === name &&
+    (f.directions === undefined || (Array.isArray(f.directions) && f.directions.includes('write'))));
+  const image = writable('content.image');
+  const file = writable('content.file');
+  const submit = writable('message.submit');
+  // File size is per resource. Both image limits refer to the whole message.
+  function limit(key: string, feature?: Fields) {
+    let result = Infinity;
+    for (const item of [profile, submit, feature]) {
+      if (!isRecord(item?.limits) || !(key in item.limits)) continue;
+      const value = item.limits[key];
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return 0;
+      result = Math.min(result, value);
+    }
+    return result;
+  }
+  const maxFile = Math.min(8 * MIB, limit('file_bytes', writable('resource.begin')));
+  const imageCap = Math.min(limit('image_bytes', image), limit('inline_image_bytes', image));
+  return {
+    imageCount: image && submit ? Math.min(8, limit('image_count', image)) : 0,
+    imageBytes: host === 'dsh:local' && imageCap === Infinity ? 32 * 1024 : Math.min(16 * MIB, imageCap),
+    imageFileBytes: Math.min(maxFile, limit('file_bytes', image)),
+    fileBytes: file && submit ? Math.min(maxFile, limit('file_bytes', file)) : null,
+  };
+}
+
+function checkAttachments(items: Fields[], limits: Open['attachmentLimits']) {
+  function reject(code: GatewayError['code'], message: string): never {
+    throw Object.assign(new GatewayError(code, message), { effect: 'none' });
+  }
+  if (items.length > 8) reject('payload_too_large', 'At most 8 attachments per message');
+  let images = 0, imageBytes = 0, total = 0;
+  for (const { bytes, media_type: media } of items) {
+    if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
+      reject('invalid_request', 'Invalid attachment size');
+    }
+    if (typeof media === 'string' && IMAGE_TYPES.has(media)) {
+      if (!limits.imageCount) reject('unsupported_capability', 'This session does not accept images');
+      images++;
+      imageBytes += bytes;
+      if (images > limits.imageCount || bytes > limits.imageFileBytes || imageBytes > limits.imageBytes) {
+        reject('payload_too_large', 'Images exceed the session limit');
+      }
+    } else {
+      if (media !== 'application/octet-stream' || limits.fileBytes === null) {
+        reject('unsupported_capability', 'This session does not accept this attachment type');
+      }
+      if (bytes > limits.fileBytes) reject('payload_too_large', 'File exceeds the session limit');
+    }
+    total += bytes;
+    if (total > 16 * MIB) reject('payload_too_large', 'Attachments exceed 16 MiB per message');
+  }
 }
 
 /** Independent of the native DSH renderer. Keep cursor and resource identifiers as strings. */
@@ -187,12 +245,14 @@ export class ExchangePanel {
           { native_handle: key, mode: session.mode }, undefined, scope);
       }
       const binding = fields(opened.binding);
-      const submit = records(fields(binding.profile).features).find(f => f.name === 'message.submit');
+      const profile = fields(binding.profile);
+      const offered = records(profile.features);
+      const submit = offered.find(f => f.name === 'message.submit');
       const mode = Array.isArray(submit?.modes) ? string(submit.modes[0]) : 'read';
       const target = { session_id: string(binding.session_id), binding_id: string(binding.binding_id) };
-      const live = records(fields(binding.profile).features).some(f => f.name === 'live.baseline');
-      const features = new Set(records(fields(binding.profile).features).map(f => string(f.name)));
-      const entry: Open = { epoch: string(fields(binding.profile).epoch), features, live, scope, target, session, mode, uploads: new Map(), resources: new Map() };
+      const features = new Set(offered.map(f => string(f.name)));
+      const entry: Open = { epoch: string(profile.epoch), features, live: features.has('live.baseline'), scope, target, session, mode,
+        attachmentLimits: attachmentLimits(session.host, profile, offered), uploads: new Map(), resources: new Map() };
       if (this.#route !== route) throw this.routeChanged();
       const view = await this.view(key, entry);
       if (this.#route !== route) throw this.routeChanged();
@@ -239,7 +299,9 @@ export class ExchangePanel {
       return { status: 'ok', ...result };
     }
     if (body.type === 'attachmentChunk') {
+      if (entry.mode === 'read') throw new GatewayError('grant_denied', 'Read-only session');
       const a = fields(body.attachment);
+      checkAttachments([a], entry.attachmentLimits);
       const hash = string(a.sha256);
       const data = typeof body.data === 'string' ? body.data : '';
       const offset = body.offset;
@@ -305,7 +367,9 @@ export class ExchangePanel {
     if (body.type === 'submit') {
       if (entry.mode === 'read') throw new GatewayError('grant_denied', 'Read-only session');
       const content: Fields[] = [{ id: 'text', type: 'text', text: string(body.prompt) }];
-      for (const a of records(body.attachments ?? [])) {
+      const attachments = records(body.attachments ?? []);
+      checkAttachments(attachments, entry.attachmentLimits);
+      for (const a of attachments) {
         const tag = JSON.stringify([a.transfer_id, a.sha256, a.name, a.media_type, a.bytes]);
         content.push({ id: String(content.length), type: string(a.media_type).startsWith('image/') ? 'image' : 'file',
           resource_id: string(entry.resources.get(tag)) });
@@ -363,6 +427,7 @@ export class ExchangePanel {
     }
     const rows = render(events);
     return { kind: 'host', revision: 2, sessionId: key, workspaceId: entry.session.workspace,
+      attachmentLimits: entry.attachmentLimits,
       queue: current.queue, queueRevision: current.queue_revision,
       projections: current.projections, pending: current.pending, next: data.next,
       usage: events.filter(e => e.kind === 'usage.reported').map(e => e.payload),
