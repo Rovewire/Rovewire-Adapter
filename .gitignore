@@ -16,3 +16,15 @@ Thumbs.db
 /packages/*/src/contract-data.ts
 /packages/*/src/manifest.ts
 /packages/*/src/live-window.ts
+
+# Generated from packages/cli-host by prepare.mjs --cli.
+/packages/claude-code/src/cli.ts
+/packages/claude-code/src/host.ts
+/packages/claude-code/src/installation.ts
+/packages/claude-code/src/journal.ts
+/packages/claude-code/src/server.ts
+/packages/antigravity/src/cli.ts
+/packages/antigravity/src/host.ts
+/packages/antigravity/src/installation.ts
+/packages/antigravity/src/journal.ts
+/packages/antigravity/src/server.ts

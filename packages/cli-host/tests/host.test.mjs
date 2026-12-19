@@ -1,0 +1,294 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+
+const load = name => import(pathToFileURL(resolve('dist', name + '.js')));
+const { Host } = await load('host');
+const { driverName } = await load('driver');
+const { validReply } = await load('manifest');
+const { alias } = await load('session-exchange');
+const peer = 'a'.repeat(64);
+const stranger = 'b'.repeat(64);
+const host_ref = driverName + ':local';
+const workspace_id = 'local';
+const openTarget = { host_ref, workspace_id };
+
+function rig(t, driver) {
+  const folder = mkdtempSync(join(tmpdir(), 'rw-turns-'));
+  const install = {
+    host: host_ref, name: driverName, version: '1.0', exe: 'unused', home: join(folder, 'user'),
+    state: folder, env: {}, workspaces: { local: {
+      read: [peer, stranger], write: [peer], create: [peer], root: join(folder, 'workspace'),
+    } },
+  };
+  const calls = [];
+  const runTurn = async options => {
+    calls.push(options);
+    return driver(options);
+  };
+  let instance = new Host(install, runTurn);
+  t.after(async () => {
+    await instance.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const match = { profile_epoch: instance.capabilities.profile_epoch };
+  const send = async (op, body, target = {}, opts = {}) => {
+    const request = { method: 'host_exchange', revision: 3, request_id: randomUUID(), op, target, body, ...opts.request };
+    if (opts.match) request.if_match = { ...match, ...opts.match };
+    const reply = await instance.exchange(opts.peer ?? peer, request);
+    assert.equal(reply.op, op);
+    if (!request.route?.import) assert.ok(validReply(reply), op + ': ' + JSON.stringify(reply).slice(0, 340));
+    if (opts.error) {
+      assert.equal(reply.error?.code, opts.error, JSON.stringify(reply.error));
+      return reply.error;
+    }
+    assert.ok(reply.result, JSON.stringify(reply.error));
+    return reply.result;
+  };
+  async function open(s, mode = 'continue', actor = peer) {
+    const out = s ? await send('session.bind', { native_handle: s.session.native_handle, mode }, openTarget, { match: {}, peer: actor })
+      : await send('session.create', { profile: {} }, openTarget, { match: {}, peer: actor });
+    const { binding_id, session_id } = out;
+    async function call(op, body = {}, options = {}) {
+      const route = { session: binding_id, mode, workspace_id, view_id: out.view_id, ...options.route };
+      return send(op, body, { session_id, binding_id }, {
+        peer: actor, ...options, request: { route, ...options.request },
+      });
+    }
+    const submit = (text, opts = {}) => call('message.submit', {
+      client_message_id: opts.client ?? 'client', mode: 'start', content: [{ id: 'text', type: 'text', text }],
+    }, { match: { head: opts.head ?? out.head }, route: { digest: opts.digest ?? alias(text) }, ...opts });
+    const history = checkpoint => call('history.page', {}, { route: { import: true, checkpoint } });
+    return { ...out, call, submit, history };
+  }
+  return { calls, send, open, install, duplicate: () => new Host(install, runTurn),
+    restart: async () => { await instance.close(); instance = new Host(install, runTurn); } };
+}
+
+function finish(options, expected = 'result') {
+  const conversationId = options.conversationId ?? randomUUID();
+  options.onConversation(conversationId);
+  options.onText(expected);
+  return { conversationId, text: expected };
+}
+
+test('catalog and bindings never spawn native writers, cross-peer access stays read-only', async t => {
+  const { send, open, calls } = rig(t, finish);
+  const m = (await send('host.describe', {})).hosts[0];
+  assert.deepEqual(m.content, ['text']);
+  assert.equal(m.operations['model.select'].enabled, false);
+  assert.deepEqual(m.operations['message.submit'].modes, ['start']);
+  const session = await open();
+  const catalog = await send('catalog.list', {}, { host_ref }, { peer: stranger });
+  assert.equal(catalog.sessions[0].read_only, true);
+  assert.equal(catalog.sessions[0].native_handle, session.session.native_handle);
+  const read = await open(session, 'read', stranger);
+  assert.equal((await read.call('state.read')).controls.can_submit, false);
+  await read.submit('forbidden', { error: 'grant_denied' });
+  await session.call('state.read', {}, { peer: stranger, error: 'grant_denied' });
+  await send('session.create', { profile: {} }, openTarget, { match: {}, peer: stranger, error: 'grant_denied' });
+  await session.call('model.list', {}, { error: 'unsupported_capability' });
+  assert.equal(calls.length, 0);
+});
+
+test('a single admission survives restart and resumes the exact native conversation', async t => {
+  const { calls, open, send, restart, duplicate } = rig(t, finish);
+  const session = await open();
+  assert.throws(duplicate);
+  const request_id = randomUUID();
+  const first = await session.submit('first', { request: { request_id } });
+  assert.equal(first.receipt.state, 'accepted');
+  await setImmediate();
+  const events = await session.history();
+  const messages = events.records.filter(e => e.kind === 'message.committed');
+  assert.deepEqual(messages.map(m => m.payload.blocks[0].text), ['first', 'result']);
+  assert.equal(messages[0].payload.client_message_id, 'client');
+  assert.equal(events.records.at(-1).payload.status, 'completed');
+  const next = (await session.call('state.read')).head;
+  await restart();
+  const lookup = await send('request.lookup', { original_request_id: request_id }, {}, {
+    request: { route: { session: session.binding_id, digest: alias('first') } },
+  });
+  assert.deepEqual(lookup.receipt, first.receipt);
+  assert.deepEqual(await session.submit('first', { request: { request_id } }), first);
+  await session.submit('changed', { request: { request_id }, error: 'conflict' });
+  await session.submit('stale', { error: 'stale_revision' });
+  assert.equal(calls.length, 1);
+  const second = await open(session);
+  assert.equal(second.head, next);
+  assert.equal(second.persisted, true);
+  await second.submit('second');
+  await setImmediate();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].conversationId, undefined);
+  assert.match(calls[1].conversationId, /^[0-9a-f-]{36}$/);
+  const more = await second.history(events.checkpoint);
+  assert.equal(more.records.length, 4);
+  assert.equal(more.records[1].payload.blocks[0].text, 'second');
+});
+
+test('live join, writer exclusion, exact cancellation and post-settlement window disposal', async t => {
+  const { calls, open } = rig(t, options => {
+    options.onConversation(randomUUID());
+    options.onText('partial');
+    return new Promise((_, reject) => options.signal.addEventListener('abort', () =>
+      reject(Object.assign(Error('aborted'), { code: 'cancelled' })), { once: true }));
+  });
+  const s = await open();
+  const { receipt } = await s.submit('start');
+  const live = await s.call('live.baseline');
+  assert.equal(live.blocks[0].text, 'partial');
+  const frames = await s.call('live.pull', { epoch: live.epoch, after: '0' });
+  assert.equal(frames.frames.length, 1);
+  assert.equal((await s.call('state.read')).controls.can_cancel, true);
+  await s.submit('again', { error: 'session_busy' });
+  assert.equal(calls.length, 1);
+  const { attempt_id, turn_id } = receipt;
+  await s.call('attempt.cancel', { attempt_id }, { match: { attempt_id, turn_id: randomUUID() }, error: 'stale_revision' });
+  assert.ok(!calls[0].signal.aborted);
+  const cancelled = await s.call('attempt.cancel', { attempt_id }, { match: { attempt_id, turn_id } });
+  assert.equal(cancelled.receipt.state, 'accepted');
+  await setImmediate();
+  assert.equal((await s.history()).records.at(-1).payload.status, 'interrupted');
+  assert.equal((await s.call('live.baseline')).active, false);
+  assert.equal((await s.call('live.pull', { epoch: live.epoch, after: '0' })).reason, 'turn_ended');
+});
+
+test('unknown outcomes fence further turns across restart, retaining the admission', async t => {
+  const { calls, open, restart } = rig(t, () => { throw Object.assign(Error('private detail'), { code: 'outcome_unknown' }); });
+  const s = await open();
+  await s.submit('start');
+  await setImmediate();
+  await restart();
+  const state = await s.call('state.read');
+  assert.equal(state.controls.can_submit, false);
+  assert.equal((await s.history()).records.at(-1).payload.status, 'unknown');
+  await s.submit('different', { head: state.head, error: 'outcome_unknown' });
+  assert.equal(calls.length, 1);
+});
+
+test('writer pressure spares reads and never evicts a live turn', async t => {
+  const { calls, open } = rig(t, options => new Promise((_, reject) =>
+    options.signal.addEventListener('abort', () => reject({ code: 'cancelled' }), { once: true })));
+  for (let i = 0; i < 4; i++) await (await open()).submit('hold');
+  const extra = await open();
+  await extra.submit('overflow', { error: 'backpressure' });
+  assert.equal((await extra.call('state.read')).state, 'idle');
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(c => !c.signal.aborted));
+});
+
+test('a native authentication failure becomes a durable gap without leaking diagnostics', async t => {
+  const { open, restart } = rig(t, () => {
+    throw Object.assign(Error('sensitive provider details'), { code: 'authentication' });
+  });
+  const s = await open();
+  await s.submit('prompt');
+  await setImmediate();
+  await restart();
+  const { records } = await s.history();
+  assert.deepEqual(records.at(-2).payload, {
+    code: 'authentication', path: '/assistant', disposition: 'not_recorded', required: false, recoverable: true,
+  });
+  assert.equal(records.at(-1).payload.status, 'failed');
+  assert.equal(records.at(-2).entity_id, records.at(-1).entity_id);
+  assert.ok(!JSON.stringify(records).includes('sensitive provider details'));
+});
+
+test('stale and unsupported requests cannot start a native process', async t => {
+  const { calls, open } = rig(t, finish);
+  const s = await open();
+  await s.call('message.submit', {
+    client_message_id: 'media', mode: 'start',
+    content: [{ id: 'file', type: 'image', resource_id: 'resource' }],
+  }, { match: { head: s.head }, error: 'unsupported_semantics' });
+  await s.call('state.read', { keys: ['session.permissions'] }, { error: 'unsupported_capability' });
+  await s.submit('stale', { match: { head: s.head, profile_epoch: 'old' }, error: 'stale_revision' });
+  assert.equal(calls.length, 0);
+});
+
+test('the committed assistant block retires the exact live preview', async t => {
+  const ready = Promise.withResolvers();
+  const { open } = rig(t, options => {
+    const conversationId = randomUUID();
+    options.onConversation(conversationId);
+    options.onText('stream');
+    return ready.promise.then(() => {
+      options.onText(' complete');
+      return { conversationId, text: 'stream complete' };
+    });
+  });
+  const s = await open();
+  await s.submit('start');
+  const [preview] = (await s.call('live.baseline')).blocks;
+  assert.equal(preview.text, 'stream');
+  ready.resolve();
+  await setImmediate();
+  const { records } = await s.history();
+  const result = records.find(e => e.payload.role === 'assistant');
+  assert.equal(result.payload.blocks[0].block_id, preview.block_id);
+  assert.equal(result.payload.blocks[0].text, 'stream complete');
+  assert.equal(records.at(-1).payload.status, 'completed');
+});
+
+test('restart fences an unclosed admission without replaying its native writer', async t => {
+  const { Journal } = await load('journal');
+  const folder = mkdtempSync(join(tmpdir(), 'rw-recovery-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const path = join(folder, 'host.sqlite');
+  const turn = randomUUID();
+  const s = { id: randomUUID(), active: turn, root: folder, workspace: workspace_id,
+    title: 'Interrupted', sequence: 0 };
+  const journal = new Journal(path);
+  try {
+    journal.atomic(() => {
+      journal.event(s, 'turn.changed', turn, { turn_id: turn, status: 'running' });
+      journal.message(s, 'user', 'once', 'client');
+      journal.save(s);
+      journal.remember({ turn }, 'receipt', peer, 'request');
+    });
+  } finally {
+    journal.close();
+  }
+  for (let i = 0; i < 2; i++) {
+    const recovered = new Journal(path);
+    try {
+      const current = recovered.session(s.id, folder);
+      assert.equal(current.uncertain, true);
+      assert.equal(current.active, undefined);
+      assert.deepEqual(recovered.find('receipt', peer, 'request'), { turn });
+      const history = recovered.history(current, { view_id: 'view' });
+      assert.deepEqual(history.records.map(e => e.payload.status ?? e.payload.role), ['running', 'user', 'unknown']);
+      assert.equal(history.records.at(-1).payload.turn_id, turn);
+      assert.equal(recovered.history(current, { view_id: 'view', checkpoint: history.checkpoint }).records.length, 0);
+      assert.throws(() => recovered.history(current, { view_id: 'other', checkpoint: history.checkpoint }), /stale_cursor/);
+    } finally {
+      recovered.close();
+    }
+  }
+});
+
+test('escaped text is lossless across serialized R3 block boundaries', async t => {
+  const answer = ('"\0' + String.fromCodePoint(0x1f30d)).repeat(10_000);
+  const { open } = rig(t, options => finish(options, answer));
+  const s = await open();
+  const { receipt } = await s.submit('start');
+  await setImmediate();
+  const { records } = await s.history();
+  const { blocks } = records.find(e => e.payload.role === 'assistant').payload;
+  assert.ok(blocks.length > 1);
+  assert.equal(blocks[0].block_id, receipt.turn_id);
+  assert.equal(new Set(blocks.map(b => b.block_id)).size, blocks.length);
+  for (const [index, b] of blocks.entries()) {
+    assert.equal(b.order, String(index));
+    assert.equal(b.truncated, false);
+    assert.ok(b.text.isWellFormed());
+    assert.ok(Buffer.byteLength(JSON.stringify(b)) <= 64 * 1024);
+  }
+  assert.equal(blocks.map(b => b.text).join(''), answer);
+});

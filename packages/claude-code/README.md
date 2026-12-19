@@ -1,6 +1,10 @@
-# Claude Code turn driver
+# Claude Code connector
 
-This private package runs one text turn in an explicitly selected native Claude Code CLI. It exposes no network listener. The caller qualifies the executable, authorizes the workspace and native session, serializes writers, and owns the Host Session R3 manifest and receipts.
+For Gateway installations, follow the [R3 CLI host setup](../cli-host/README.md). The connector serves text sessions through the local Gateway. The lower-level API below can also be used independently.
+
+## Turn driver
+
+The standalone driver runs one text turn in an explicitly selected native Claude Code CLI. It exposes no network listener. The caller qualifies the executable, authorizes the workspace and native session, serializes writers, and owns the Host Session R3 manifest and receipts.
 
 Use Node 22.19 or newer. Supply absolute native paths for the executable and working directory. The optional trusted child environment replaces the inherited environment. Configure a provider for Claude Code bare mode, such as an Anthropic API key in the child environment. Bare mode does not use a claude.ai interactive login. Keep the same authorized profile and working directory for continuation.
 

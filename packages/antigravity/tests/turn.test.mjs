@@ -82,6 +82,24 @@ test('cancel stops the writer and waits for exit', { timeout: 10000 }, async t =
   assert.ok(calls[0].exitCode !== null || calls[0].signalCode !== null);
 });
 
+for (const mode of ['stream', 'conflict', 'stalled-exit']) {
+  test('late cancellation preserves terminal evidence: ' + mode, { timeout: 12000 }, async t => {
+    const { calls, options } = writer(t, mode);
+    const controller = new AbortController();
+    const pending = runTurn({ ...options, signal: controller.signal });
+    // Observe the same pipe after the driver has parsed the complete result line.
+    let output = '';
+    calls[0].stdout.on('data', chunk => {
+      output += chunk;
+      if (output.includes('"event":"result"') && output.endsWith('\n')) controller.abort();
+    });
+    if (mode === 'stream') assert.equal((await pending).text, 'gogo 🌕');
+    else await assert.rejects(pending, { code: 'outcome_unknown' });
+    assert.equal(controller.signal.aborted, true);
+    assert.ok(calls[0].exitCode !== null || calls[0].signalCode !== null);
+  });
+}
+
 test('a resumed writer must announce the same conversation before publishing output', async t => {
   const { text, ids, options } = writer(t, 'mismatch');
   options.conversationId = 'different';

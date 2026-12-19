@@ -8,7 +8,18 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "test": "node --test tests/turn.test.mjs",
-    "test:real": "node --test tests/real.mjs"
+    "test": "npm run build && node --test tests/turn.test.mjs && node --test \"../cli-host/tests/*.test.mjs\"",
+    "test:real": "node --test tests/real.mjs",
+    "pretypecheck": "node ../prepare.mjs --cli",
+    "prebuild": "node ../prepare.mjs --cli",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.json"
+  },
+  "bin": {
+    "claude-code-rovewire": "./dist/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3"
   }
 }

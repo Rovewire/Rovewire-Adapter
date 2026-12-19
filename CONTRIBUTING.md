@@ -16,6 +16,9 @@ Rovewire-Adapter/
 │   ├── prepare.mjs                          # Pre-build/typecheck sync script into each package
 │   ├── pi/                                  # Pi coding agent adapter (@rovewire-labs/pi-rovewire)
 │   ├── dsh/                                 # DeepSeek Harness adapter (@rovewire-labs/dsh-rovewire)
+│   ├── cli-host/                            # Shared R3 server and journal for text CLI connectors
+│   ├── claude-code/                         # Claude Code CLI connector
+│   ├── antigravity/                         # Antigravity CLI connector
 │   └── codex/                               # OpenAI Codex CLI / Desktop adapter (@rovewire-labs/codex-rovewire)
 ├── docs/
 │   ├── adapter-authoring-guide.md           # Full guide to authoring and qualifying an R3 adapter
@@ -36,7 +39,7 @@ Rovewire-Adapter/
 
 ## Local development and verification
 
-Run checks inside each affected package (or all three when changing shared `packages/*` files):
+Run checks inside each affected package (or all five when changing shared `packages/*` files):
 
 ```sh
 # Pi
@@ -57,14 +60,21 @@ npm --prefix packages/codex ci --ignore-scripts
 npm --prefix packages/codex run typecheck
 npm --prefix packages/codex run build
 npm --prefix packages/codex test
+
+# Text CLI connectors (test runs the build)
+for package in claude-code antigravity; do
+  npm --prefix "packages/$package" ci --ignore-scripts
+  npm --prefix "packages/$package" run typecheck
+  npm --prefix "packages/$package" test
+done
 ```
 
 For real-host and paired Gateway qualification (using isolated temporary homes and loopback mock models), follow [docs/acceptance.md](docs/acceptance.md).
 
 ## Pull request checklist
 
-- [ ] Shared `packages/*.ts` or schema edits have been verified across **all three** packages (`pi`, `dsh`, `codex`).
+- [ ] Shared `packages/*.ts` or schema edits have been verified across **all five** packages (`pi`, `dsh`, `codex`, `claude-code`, `antigravity`).
 - [ ] Any new capability is reflected in the adapter `Manifest`, schema/fixtures, negative authorization/rejection tests, and package `README.md`.
 - [ ] No credentials, private paths, or fixed `sleep` synchronization were introduced.
-- [ ] `git diff --check` passes cleanly and CI workflows (`.github/workflows/{pi,dsh,codex,dependency-policy}.yml`) pass.
+- [ ] `git diff --check` passes cleanly and CI workflows (`.github/workflows/{pi,dsh,codex,cli-hosts,dependency-policy}.yml`) pass.
 - [ ] For new adapters, read and satisfy all requirements in [docs/adapter-authoring-guide.md](docs/adapter-authoring-guide.md).
