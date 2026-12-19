@@ -7,6 +7,7 @@ const maxOutput = 8 * maxEvent;
 const maxDiagnostics = 64 * KiB;
 const exitGraceMs = 5_000;
 const needsLogin = /authentication required|not (?:logged|signed) in|unauthenticated|please (?:log|sign) in/i;
+const ineligibleAccount = /^Eligibility check failed: Your current account is not eligible for Antigravity(?:[,.]|$)/i;
 const counters = ['input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens', 'total_tokens'];
 
 function failure(code) {
@@ -67,7 +68,9 @@ function reader({ conversationId, onConversation, onText }, onResult) {
 
   function finish(code) {
     if (result?.status === 'ERROR') {
-      throw failure(needsLogin.test(result.error) ? 'authentication' : 'execution_failed');
+      if (needsLogin.test(result.error)) throw failure('authentication');
+      if (typeof result.error === 'string' && ineligibleAccount.test(result.error)) throw failure('provider_ineligible');
+      throw failure('execution_failed');
     }
     if (['CANCELED', 'INTERRUPTED'].includes(result?.status)) throw failure('cancelled');
     if (code !== 0 && code !== null && !id && !result) throw failure('execution_failed');
@@ -78,7 +81,10 @@ function reader({ conversationId, onConversation, onText }, onResult) {
     // result.response can repeat the complete stream or supply its missing tail.
     if (!result.response.startsWith(text)) throw failure('outcome_unknown');
     const tail = result.response.slice(text.length);
-    if (tail) onText?.(tail);
+    if (tail) {
+      // Subscriber errors cannot establish a provider outcome.
+      try { onText?.(tail); } catch { throw failure('outcome_unknown'); }
+    }
     const turn = { conversationId: id, text: result.response };
     if (model) turn.model = model;
     const usage = {};
@@ -191,7 +197,9 @@ export async function runTurn(options = {}) {
   try {
     return stream.finish(code);
   } catch (cause) {
-    if (['authentication', 'cancelled', 'execution_failed'].includes(cause?.code)) throw failure(cause.code);
+    if (['authentication', 'provider_ineligible', 'cancelled', 'execution_failed'].includes(cause?.code)) {
+      throw failure(cause.code);
+    }
     throw failure('outcome_unknown');
   }
 }

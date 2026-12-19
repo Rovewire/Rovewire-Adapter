@@ -224,7 +224,7 @@ export class Host {
 
   private async execute(writer: Active, session: Session, prompt: string) {
     let outcome: 'completed' | 'failed' | 'interrupted' | 'unknown' = 'unknown';
-    let missingAuth = false;
+    let gap: 'authentication' | 'provider_ineligible' | undefined;
     let bytes = 0;
     let text = '';
     try {
@@ -248,15 +248,15 @@ export class Host {
     } catch (error) {
       const code = row(error) ? error.code : undefined;
       if (code === 'cancelled') outcome = 'interrupted';
-      missingAuth = code === 'authentication';
-      if (missingAuth || code === 'execution_failed') outcome = 'failed';
+      if (code === 'authentication' || code === 'provider_ineligible') gap = code;
+      if (gap || code === 'execution_failed') outcome = 'failed';
     }
     try {
       this.journal.atomic(() => {
         if (outcome === 'completed') this.journal.message(session, 'assistant', text);
-        if (missingAuth) {
+        if (gap) {
           this.journal.event(session, 'gap.recorded', writer.window.turn, {
-            code: 'authentication', path: '/assistant', disposition: 'not_recorded', required: false, recoverable: true,
+            code: gap, path: '/assistant', disposition: 'not_recorded', required: false, recoverable: gap === 'authentication',
           });
         }
         this.journal.end(session, outcome);
