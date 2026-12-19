@@ -1,6 +1,6 @@
 # Local R3 acceptance
 
-Build both packages from one checkout as described in the [repository guide](../README.md). Use isolated profiles, model endpoints and workspace grants. For each run record both commit IDs, actual versions, checksums and the complete test summaries.
+Build all three packages (`pi`, `dsh`, `codex`) from one checkout as described in the [repository guide](../README.md) and [contributing guide](../CONTRIBUTING.md). For new host implementations, see the [adapter authoring guide](adapter-authoring-guide.md). Use isolated profiles, model endpoints and workspace grants. For each run record both commit IDs, actual versions, checksums and the complete test summaries.
 
 1. In `packages/pi` run `PI_ROVEWIRE_REAL=1 npm test`. These tests use the installed CLI and a loopback model.
 2. In `packages/dsh` set `ROVEWIRE_OWNED_UPSTREAM` to a local Rovewire checkout and `ROVEWIRE_OWNED_REVISION` to its reviewed full commit. Run `bash native/owned-gateway/build.sh` to build the Gateway and test bridge from that revision.
