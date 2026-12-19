@@ -65,6 +65,10 @@ if (mode === 'login') {
     case 'unsafe': result({ response: 'ok' }); break;
     case 'lost': process.exitCode = 1; break;
     case 'conflict': result({ response: 'ok' }); process.exitCode = 1; break;
+    case 'stalled-exit':
+      result({ response: 'ok' });
+      setInterval(() => {}, 60_000);
+      break;
     case 'cancel': result({ status: 'CANCELED' }); break;
     default: process.stdout.write(JSON.stringify({ event: 'result',
       result: { conversation_id: id, status: 'SUCCESS', response: 'complete' } }));

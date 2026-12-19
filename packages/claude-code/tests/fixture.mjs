@@ -63,6 +63,10 @@ switch (scenario) {
   case 'wrong-result': finish(diagnostic, { session_id: other }); break
   case 'duplicate': finish('answer'); finish('answer'); break
   case 'failed-exit': finish('answer'); process.exitCode = 1; break
+  case 'stalled-exit':
+    finish('answer')
+    new MessageChannel().port1.on('message', () => {})
+    break
   case 'oversize': out(delta('🧭'.repeat(16_385))); break
   case 'huge-line': process.stdout.write('a'.repeat(1_048_577)); break
   case 'huge-stderr': process.stderr.write('a'.repeat(8_388_609)); break

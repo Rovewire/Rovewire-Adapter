@@ -116,3 +116,22 @@ test('a failed projection stops the writer without propagating callback details'
   }), error => error.code === 'outcome_unknown' && !error.message.includes('private-callback'))
   assert.ok(launch.child.exitCode !== null || launch.child.signalCode !== null)
 })
+
+for (const scenario of ['normal', 'failed-exit', 'stalled-exit']) {
+  test('late cancellation preserves terminal evidence: ' + scenario, { timeout: 12_000 }, async t => {
+    const launch = intercept(t, scenario)
+    const controller = new AbortController()
+    const pending = runTurn({ ...turn, signal: controller.signal })
+    // Observe the same pipe after the driver has parsed the complete result line.
+    let output = ''
+    launch.child.stdout.on('data', chunk => {
+      output += chunk
+      if (output.includes('"type":"result"') && output.endsWith('\n')) controller.abort()
+    })
+    if (scenario === 'normal') assert.equal((await pending).text, 'aa🧭')
+    else await assert.rejects(pending, { code: 'outcome_unknown' })
+    assert.equal(controller.signal.aborted, true)
+    assert.ok(launch.child.exitCode !== null || launch.child.signalCode !== null)
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+  })
+}

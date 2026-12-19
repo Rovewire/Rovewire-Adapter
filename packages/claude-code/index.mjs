@@ -13,6 +13,7 @@ const maxText = 64 * KiB
 const maxLine = 1024 * KiB
 const maxOutput = 8 * maxLine
 const deadlineMs = 5 * 60_000
+const exitGraceMs = 5_000
 const messages = {
   invalid_request: 'Invalid Claude Code turn parameters.',
   authentication: 'Claude Code requires a configured provider for bare mode.',
@@ -54,7 +55,7 @@ function tokenCounts(usage) {
 
 // A turn consists of one native session, optional partials, and a matching terminal result.
 // Assistant snapshots repeat the partials and can also contain private provider diagnostics.
-function transcript({ conversationId: resume, onConversation, onText }) {
+function transcript({ conversationId: resume, onConversation, onText }, onResult) {
   let conversationId, model, result
   let text = ''
   let bytes = 0
@@ -96,6 +97,7 @@ function transcript({ conversationId: resume, onConversation, onText }) {
         if (message.is_error !== false || typeof final !== 'string' || !final.startsWith(text)) {
           throw failure('outcome_unknown')
         }
+        onResult()
         append(final.slice(text.length))
         const usage = tokenCounts(message.usage)
         result = { conversationId, text, ...(model && { model }), ...(usage && { usage }) }
@@ -110,7 +112,6 @@ export async function runTurn(options) {
   validate(options)
   const { executable, cwd, prompt, conversationId, signal, env } = options
   const args = conversationId ? [...instructions, '--resume', conversationId] : [...instructions]
-  const response = transcript(options)
   // Keep the user message as a content block for native history and explicit resume.
   const input = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: prompt }] } }
   let child
@@ -124,7 +125,7 @@ export async function runTurn(options) {
   }
 
   return new Promise((resolve, reject) => {
-    let error, escalation
+    let error, escalation, exitDeadline
     const decoder = new TextDecoder('utf-8', { fatal: true })
     let outputBytes = 0, pendingBytes = 0
     const fragments = []
@@ -151,6 +152,11 @@ export async function runTurn(options) {
     const abort = () => stop('cancelled')
     const unknown = () => stop('outcome_unknown')
     const timeout = setTimeout(unknown, deadlineMs)
+    const response = transcript(options, () => {
+      // A late abort cannot undo a terminal result. Still require a clean exit.
+      signal?.removeEventListener('abort', abort)
+      exitDeadline = setTimeout(unknown, exitGraceMs)
+    })
     signal?.addEventListener('abort', abort, { once: true })
     child.once('error', () => stop(child.pid ? 'outcome_unknown' : 'execution_failed'))
     child.stdin.on('error', unknown)
@@ -187,6 +193,7 @@ export async function runTurn(options) {
     child.stdout.once('end', readLine)
     child.once('close', code => {
       clearTimeout(timeout)
+      clearTimeout(exitDeadline)
       clearTimeout(escalation)
       signal?.removeEventListener('abort', abort)
       if (error) reject(error)

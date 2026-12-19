@@ -5,6 +5,7 @@ const KiB = 1024;
 const maxEvent = 1024 * KiB;
 const maxOutput = 8 * maxEvent;
 const maxDiagnostics = 64 * KiB;
+const exitGraceMs = 5_000;
 const needsLogin = /authentication required|not (?:logged|signed) in|unauthenticated|please (?:log|sign) in/i;
 const counters = ['input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens', 'total_tokens'];
 
@@ -30,7 +31,7 @@ function stop(child) {
   }
 }
 
-function reader({ conversationId, onConversation, onText }) {
+function reader({ conversationId, onConversation, onText }, onResult) {
   let id, model, result;
   let text = '';
 
@@ -58,6 +59,7 @@ function reader({ conversationId, onConversation, onText }) {
       result = frame.result;
       if (!result || typeof result.status !== 'string' ||
           (id && result.conversation_id !== id)) throw failure('outcome_unknown');
+      onResult();
     } else {
       throw failure('outcome_unknown');
     }
@@ -116,14 +118,13 @@ export async function runTurn(options = {}) {
     throw failure('execution_failed');
   }
 
-  const stream = reader(options);
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let outputBytes = 0;
   let line = '';
   let lineBytes = 0;
   let diagnostic = '';
   let diagnosticBytes = 0;
-  let error;
+  let error, exitDeadline;
   const terminate = code => {
     if (error) return;
     error = failure(code);
@@ -131,6 +132,11 @@ export async function runTurn(options = {}) {
   };
   const abort = () => terminate('cancelled');
   const timeout = setTimeout(() => terminate('outcome_unknown'), 16 * 60_000);
+  const stream = reader(options, () => {
+    // A late abort cannot undo a terminal result. Still require a clean exit.
+    signal?.removeEventListener('abort', abort);
+    exitDeadline = setTimeout(() => terminate('outcome_unknown'), exitGraceMs);
+  });
   signal?.addEventListener('abort', abort, { once: true });
   const closed = new Promise(resolve => child.once('close', resolve));
   child.on('error', () => terminate('execution_failed'));
@@ -167,14 +173,22 @@ export async function runTurn(options = {}) {
       terminate('outcome_unknown');
     }
   });
+  child.stdout.once('end', () => {
+    if (error) return;
+    try {
+      line += decoder.decode();
+      if (line.trim()) stream.event(line);
+    } catch {
+      terminate('outcome_unknown');
+    }
+  });
   child.stdin.end(JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n');
   const code = await closed;
   clearTimeout(timeout);
+  clearTimeout(exitDeadline);
   signal?.removeEventListener('abort', abort);
   if (error) throw error;
   try {
-    line += decoder.decode();
-    if (line.trim()) stream.event(line);
     return stream.finish(code);
   } catch (cause) {
     if (['authentication', 'cancelled', 'execution_failed'].includes(cause?.code)) throw failure(cause.code);
