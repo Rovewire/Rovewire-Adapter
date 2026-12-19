@@ -8,7 +8,7 @@ import type { RemoteUiSettingsController } from './remote-ui.js';
 type Fields = Record<string, JsonValue>;
 type Session = { host: string; workspace: string; handle: string; title: string; mode: 'continue' | 'read' };
 type Open = {head:string;current:Fields;epoch:string; features: Set<string>; preview?: SessionPreview; live: boolean; scope: string; target: Fields; session: Session; mode: string;
-  uploads: Map<string, string>; resources: Map<string, string> };
+  attachmentLimits: ReturnType<typeof attachmentLimits>; uploads: Map<string, string>; resources: Map<string, string> };
 
 function string(value: unknown): string {
   if (typeof value !== 'string' || !value.length) throw new GatewayError('invalid_request', 'Missing session field');
@@ -21,6 +21,48 @@ function fields(value: unknown): Fields {
 function records(value: unknown): Fields[] {
   if (!Array.isArray(value)) throw new GatewayError('protocol_error', 'Missing session records');
   return value.map(fields);
+}
+
+const MIB = 1024 * 1024;
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+function attachmentLimits(manifest: Fields, mode: string) {
+  const { content, limits } = manifest;
+  if (mode === 'read' || !Array.isArray(content) || !isRecord(limits)) return null;
+  const operations = fields(manifest.operations);
+  for (const op of ['message.submit', 'resource.begin', 'resource.write', 'resource.finish']) {
+    const rule = operations[op];
+    if (!isRecord(rule) || rule.enabled !== true || !Array.isArray(rule.directions) || !rule.directions.includes('write')) return null;
+  }
+  const { kinds } = fields(operations['resource.begin']);
+  const { modes } = fields(operations['message.submit']);
+  if (!Array.isArray(kinds) || !Array.isArray(modes) || !modes.includes(mode)) return null;
+  // transfer_count limits concurrent transfers. The composer sends resources sequentially.
+  const { transfer_bytes: bytes, transfer_count: count } = limits;
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0 ||
+      typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0) return null;
+  const allowed = (kind: string) => content.includes(kind) && kinds.includes(kind);
+  return { image: allowed('image'), file: allowed('file'), transferBytes: Math.min(8 * MIB, bytes) };
+}
+
+function checkAttachments(items: Fields[], limits: Open['attachmentLimits']) {
+  function reject(code: GatewayError['code'], message: string): never {
+    throw Object.assign(new GatewayError(code, message), { effect: 'none' });
+  }
+  if (items.length > 8) reject('payload_too_large', 'At most 8 attachments per message');
+  let total = 0;
+  for (const { bytes, media_type: media } of items) {
+    if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
+      reject('invalid_request', 'Invalid attachment size');
+    }
+    const image = typeof media === 'string' && IMAGE_TYPES.has(media);
+    if (!limits || !(image ? limits.image : media === 'application/octet-stream' && limits.file)) {
+      reject('unsupported_capability', 'This session does not accept this attachment type');
+    }
+    if (bytes > limits.transferBytes) reject('payload_too_large', 'Attachment exceeds the session transfer limit');
+    total += bytes;
+    if (total > 16 * MIB) reject('payload_too_large', 'Attachments exceed 16 MiB per message');
+  }
 }
 
 /** Independent of the native DSH renderer. Keep cursor and resource identifiers as strings. */
@@ -190,7 +232,8 @@ export class ExchangePanel {
       const mode=session.mode==='continue'&&features.has('message.submit')?'start':'read';
       const target={session_id:string(binding.session_id),binding_id:string(binding.binding_id)};
       const live=features.has('live.baseline');
-      const entry:Open={head:string(opened.head),current:{},epoch:string(profile.profile_epoch),features, live, scope, target, session, mode, uploads: new Map(), resources: new Map() };
+      const entry:Open={head:string(opened.head),current:{},epoch:string(profile.profile_epoch),features, live, scope, target, session, mode,
+        attachmentLimits: attachmentLimits(profile, mode), uploads: new Map(), resources: new Map() };
       if (this.#route !== route) throw this.routeChanged();
       const view = await this.view(key, entry);
       if (this.#route !== route) throw this.routeChanged();
@@ -243,7 +286,9 @@ export class ExchangePanel {
       return { status: 'ok', ...result };
     }
     if (body.type === 'attachmentChunk') {
+      if (entry.mode === 'read') throw new GatewayError('grant_denied', 'Read-only session');
       const a = fields(body.attachment);
+      checkAttachments([a], entry.attachmentLimits);
       const hash = string(a.sha256);
       const data = typeof body.data === 'string' ? body.data : '';
       const offset = body.offset;
@@ -309,7 +354,9 @@ export class ExchangePanel {
     if (body.type === 'submit') {
       if (entry.mode === 'read') throw new GatewayError('grant_denied', 'Read-only session');
       const content: Fields[] = [{ id: 'text', type: 'text', text: string(body.prompt) }];
-      for (const a of records(body.attachments ?? [])) {
+      const attachments = records(body.attachments ?? []);
+      checkAttachments(attachments, entry.attachmentLimits);
+      for (const a of attachments) {
         const tag = JSON.stringify([a.transfer_id, a.sha256, a.name, a.media_type, a.bytes]);
         content.push({ id: String(content.length), type: string(a.media_type).startsWith('image/') ? 'image' : 'file',
           resource_id: string(entry.resources.get(tag)) });
@@ -337,6 +384,8 @@ export class ExchangePanel {
   private async view(key: string, entry: Open) {
     const call = (op: string, body: Fields) => this.#client.call(op, entry.target, body, undefined, entry.scope);
     const current = await call('state.read', {});
+    // Only a fresh binding can authorize uploads under a different manifest.
+    if (current.profile_epoch !== entry.epoch) entry.attachmentLimits = null;
     entry.head=string(current.head);entry.current=current;entry.epoch=string(current.profile_epoch);
     const projection={key:'session.state',value:current.state};
     const busy = projection?.value === 'busy';
@@ -369,6 +418,7 @@ export class ExchangePanel {
     }
     const rows = render(events);
     return { kind: 'host', revision: 3, sessionId: key, workspaceId: entry.session.workspace,
+      attachmentLimits: entry.attachmentLimits,
       queue: current.queue, queueRevision: current.queue_revision,
       projections:[projection], pending: current.pending, next: data.next,
       usage: events.filter(e => e.kind === 'usage.updated').map(e => e.payload),
