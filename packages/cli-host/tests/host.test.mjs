@@ -96,6 +96,52 @@ test('catalog and bindings never spawn native writers, cross-peer access stays r
   assert.equal(calls.length, 0);
 });
 
+test('an empty session is durable and rebinds after restart without launching a writer', async t => {
+  const { calls, open, send, restart } = rig(t, finish);
+  const first = await open();
+  assert.equal(first.persisted, true);
+  assert.equal(first.receipt.state, 'completed');
+  assert.equal(first.receipt.effect, 'applied');
+  await restart();
+  const catalog = () => send('catalog.list', {}, { host_ref });
+  assert.deepEqual((await catalog()).sessions, [first.session]);
+  assert.equal((await first.call('state.read')).state, 'idle');
+  const replay = await send('session.create', { profile: {} }, openTarget, {
+    match: {}, request: { request_id: first.receipt.receipt_id },
+  });
+  assert.deepEqual(replay.receipt, first.receipt);
+  assert.equal(replay.session_id, first.session_id);
+  assert.equal(replay.binding_id, first.binding_id);
+  assert.equal(replay.persisted, true);
+  const rebound = await open(first);
+  assert.equal(rebound.persisted, true);
+  assert.equal(rebound.session_id, first.session_id);
+  assert.equal(rebound.head, first.head);
+  assert.deepEqual((await rebound.history()).records, []);
+  assert.deepEqual((await catalog()).sessions, [first.session]);
+  assert.equal(calls.length, 0);
+});
+
+test('a failed receipt write cannot publish an empty session', async t => {
+  const { Journal } = await load('journal');
+  const { calls, send, restart } = rig(t, finish);
+  const request_id = randomUUID();
+  const create = () => send('session.create', { profile: {} }, openTarget, { match: {}, request: { request_id } });
+  const remember = Journal.prototype.remember;
+  const write = t.mock.method(Journal.prototype, 'remember', function (value, ...key) {
+    if (key[0] === 'receipt') throw new Error('receipt write failed');
+    return remember.call(this, value, ...key);
+  });
+  await assert.rejects(create(), /receipt write failed/);
+  write.mock.restore();
+  await restart();
+  assert.deepEqual((await send('catalog.list', {}, { host_ref })).sessions, []);
+  const saved = await create();
+  assert.equal(saved.persisted, true);
+  assert.deepEqual((await send('catalog.list', {}, { host_ref })).sessions, [saved.session]);
+  assert.equal(calls.length, 0);
+});
+
 test('a single admission survives restart and resumes the exact native conversation', async t => {
   const { calls, open, send, restart, duplicate } = rig(t, finish);
   const session = await open();
