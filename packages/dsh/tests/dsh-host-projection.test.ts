@@ -159,8 +159,8 @@ test('R2 authenticated history isolates private sources and preserves pure media
   const wire = JSON.stringify([...first.records, ...second.records]);
   match(wire, /resource.changed/);
   doesNotMatch(wire, /gap.recorded/);
-  match(wire, /"type":"reasoning","availability":\["restricted"\]/);
-  doesNotMatch(wire, /private-|runtime-context/);
+  match(wire, /"type":"reasoning","text":"private-reasoning"/);
+  doesNotMatch(wire, /private-(?:stream|token|provider|arguments|context|property|bytes)|runtime-context/);
   equal((await pull(second.next)).body.result.records.length, 0);
 });
 

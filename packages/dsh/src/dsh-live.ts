@@ -22,16 +22,19 @@ function unpack(stream: unknown): Row[] {
       if (chunk.type === 'block-start') {
         const position = index(chunk.index);
         const kind = type(chunk.blockType);
-        blocks.set(position, { type: kind, ...(kind === 'text' ? { text: '' } : { availability: ['restricted'] }) });
-      } else if (chunk.type === 'block-end' && row(chunk.block) && chunk.block.type === 'text') {
-        if (typeof chunk.block.text !== 'string') return stale();
-        blocks.set(index(chunk.index), { type: 'text', text: chunk.block.text });
+        blocks.set(position, { type: kind, ...(kind === 'text' || kind === 'reasoning' ? { text: '' } : { availability: ['restricted'] }) });
+      } else if (chunk.type === 'block-end' && row(chunk.block) && (chunk.block.type === 'text' || chunk.block.type === 'reasoning')) {
+        const kind = type(chunk.block.type);
+        if (typeof chunk.block.text === 'string') blocks.set(index(chunk.index), { type: kind, text: chunk.block.text });
+        else if (kind === 'reasoning') blocks.set(index(chunk.index), { type: kind, availability: ['restricted'] });
+        else return stale();
       } else if (!['block-end', 'usage', 'finish'].includes(String(chunk.type))) return stale();
-    } else if (item.type === 'text-chunks') {
+    } else if (item.type === 'text-chunks' || item.type === 'reasoning-chunks') {
+      const expected = item.type === 'text-chunks' ? 'text' : 'reasoning';
       const block = blocks.get(index(item.index));
-      if (!block || block.type !== 'text' || !Array.isArray(item.texts) || item.texts.some(t => typeof t !== 'string')) return stale();
-      block.text = String(block.text) + item.texts.join('');
-    } else if (!['tool-call-chunks', 'reasoning-chunks'].includes(String(item.type))) return stale();
+      if (!block || block.type !== expected || !Array.isArray(item.texts) || item.texts.some(t => typeof t !== 'string')) return stale();
+      block.text = String(block.text ?? '') + item.texts.join('');
+    } else if (item.type !== 'tool-call-chunks') return stale();
   }
   return [...blocks.entries()].map(([position, value]) => ({ ...value, position }));
 }
@@ -111,22 +114,30 @@ export class DshWindow {
       this.next++;
       switch (c.type) {
         case 'block-start': kind = 'content.started'; payload.type = type(c.blockType);
-          if (payload.type === 'reasoning') payload.availability = ['restricted'];
           break;
         case 'block-end': {
           if (!row(c.block)) return stale();
           kind = 'content.completed';
           payload.type = type(c.block.type);
-          if (payload.type === 'reasoning') payload.availability = ['restricted'];
-          if (payload.type === 'text' && typeof c.block.text === 'string') payload.text = c.block.text;
+          if ((payload.type === 'text' || payload.type === 'reasoning') && typeof c.block.text === 'string') {
+            payload.text = c.block.text;
+          } else if (payload.type === 'reasoning') {
+            payload.availability = ['restricted'];
+          }
           break;
         }
         case 'text-delta':
           if (typeof c.text !== 'string') return stale();
           kind = 'content.delta'; payload = { type: 'text', text: c.text }; break;
-        case 'reasoning-delta': case 'tool-call-delta':
+        case 'reasoning-delta':
           kind = 'content.delta';
-          payload = { type: c.type === 'reasoning-delta' ? 'reasoning' : 'tool_call', availability: ['restricted'] };
+          payload = typeof c.text === 'string'
+            ? { type: 'reasoning', text: c.text }
+            : { type: 'reasoning', availability: ['restricted'] };
+          break;
+        case 'tool-call-delta':
+          kind = 'content.delta';
+          payload = { type: 'tool_call', availability: ['restricted'] };
           break;
         case 'usage':
           if (!row(c.usage)) return stale();

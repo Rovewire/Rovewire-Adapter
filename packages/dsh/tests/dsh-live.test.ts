@@ -183,3 +183,39 @@ for (const trace of traces) test('DSH live reconnect and abandonment ' + trace.v
     reconnect.close();
   }
 });
+
+test('DSH live stream and resume snapshot publish reasoning text by default', () => {
+  const live = new DshWindow('scope');
+  const reconnect = new DshWindow('scope');
+  try {
+    live.start({ assistantStream: { revision: 0 } });
+    live.push({ type: 'start', turn: 1, step: 1, attemptId: 'r1', revision: 1, startedAfterSeq: 0 });
+    live.push({ type: 'chunk', index: 0, time: 1, attemptId: 'r1', revision: 2,
+      chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } });
+    live.push({ type: 'chunk', index: 1, time: 2, attemptId: 'r1', revision: 3,
+      chunk: { type: 'reasoning-delta', index: 0, text: 'step 1' } });
+    live.push({ type: 'chunk', index: 2, time: 3, attemptId: 'r1', revision: 4,
+      chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'step 1 done' } } });
+    const { frames } = live.pull({ epoch: live.epoch, after: '0' }) as { frames: { kind: string; payload: { type?: string; text?: string } }[] };
+    assert.equal(frames[2]!.payload.type, 'reasoning');
+    assert.equal(frames[2]!.payload.text, 'step 1');
+    assert.equal(frames[3]!.payload.text, 'step 1 done');
+
+    const baseline = reconnect.start({
+      assistantStream: {
+        revision: 3,
+        activeAttempt: {
+          attemptId: 'r1', startedAfterSeq: 0, turn: 1, step: 1, nextIndex: 2,
+          stream: [
+            { type: 'chunk', time: 1, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+            { type: 'reasoning-chunks', time0: 2, index: 0, dt: [], texts: ['step 1'] }
+          ]
+        }
+      }
+    });
+    assert.match(JSON.stringify(baseline), /"type":"reasoning","text":"step 1"/);
+  } finally {
+    live.close();
+    reconnect.close();
+  }
+});

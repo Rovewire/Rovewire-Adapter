@@ -1004,7 +1004,7 @@ export class PiHostService {
         }
       }
       return page(x, cached.entries, entry =>
-        projectPi(x.target.binding_id, entry, this.config.publishReasoning === true,
+        projectPi(x.target.binding_id, entry, this.config.publishReasoning !== false,
           x.body.tool_details === true && binding.write_peer === peer));
     });
   }
@@ -1778,7 +1778,7 @@ export class PiHostService {
       if (this.runtimes.get(sessionId) !== runtime) return;
       queue.capture(record);
       dialogs.capture(record, this.activeAttempts.get(sessionId));
-      this.windows.current(sessionId)?.push(record, this.config.publishReasoning === true);
+      this.windows.current(sessionId)?.push(record, this.config.publishReasoning !== false);
       const event = projectLive(record);
       if (!event) return;
       const buffer = this.liveHints.get(sessionId) ?? [];

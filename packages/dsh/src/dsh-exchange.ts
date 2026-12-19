@@ -18,7 +18,8 @@ export function projectDsh(scope: string, event: { seq: number; time?: number; t
       if (row(part) && part.type === 'text' && typeof part.text === 'string') {
         content.push({ id: block, type: 'text', text: part.text });
       } else if (!user && row(part) && part.type === 'reasoning') {
-        content.push({ id: block, type: 'reasoning', availability: ['restricted'] });
+        content.push({ id: block, type: 'reasoning',
+          ...(typeof part.text === 'string' ? { text: part.text } : { availability: ['restricted'] }) });
       } else if (!user && row(part) && part.type === 'tool-call' && typeof part.id === 'string') {
         content.push({ id: block, type: 'tool_call', call_id: ref('call', part.id) });
       } else if (row(part) && (part.type === 'image' || part.type === 'file')) {
