@@ -209,7 +209,6 @@ async function readStreamFrame(
             streams.readable.destroy();
           }, options.timeoutMs)
         : undefined;
-    timer?.unref();
     if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
     streams.readable.on('data', onData);
     streams.readable.on('end', onEnd);
