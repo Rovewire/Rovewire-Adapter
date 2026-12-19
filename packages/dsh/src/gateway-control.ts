@@ -109,7 +109,12 @@ export async function probeGatewayControl(dataDir: string, timeoutMs = PROBE_TIM
       resolve(value);
     };
     const socket = connect({ host: address.host, port: address.port });
-    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    const timer = setTimeout(() => {
+      // The peer may have already written its line while this event loop was
+      // busy; timers run before socket polling, so give pending I/O one turn
+      // before treating the deadline as an unanswered probe.
+      setImmediate(() => finish(undefined));
+    }, timeoutMs);
     timer.unref();
     let buffer = '';
     socket.setEncoding('utf8');

@@ -1,5 +1,9 @@
 # dsh2pi Windows acceptance checklist
 
+> Historical record only. These launch, transport and distribution instructions were retired on 2026-12-18. Follow the [current local R2 guide](../README.md) and [paired checks](../../../docs/acceptance.md).
+
+<details><summary>Archived procedure</summary>
+
 Status: **requester-side host-session implementation complete; the real Windows
 DSH Web UI now renders and drives host sessions against a host-serving lab
 gateway in all three modes (enabled / continue-only / disabled), and the
@@ -464,3 +468,5 @@ until the Gateway/Core implements the approved `host_session_v1` contract:
 Until that exists, the requester's scripted-Gateway tests are the evidence, and
 the Windows Web UI run above is a regression of the existing local-only path
 only.
+
+</details>

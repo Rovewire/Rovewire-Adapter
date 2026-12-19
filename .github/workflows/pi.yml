@@ -6,13 +6,13 @@ on:
     paths:
       - 'packages/pi/**'
       - '.github/workflows/pi.yml'
-      - 'scripts/check-pack.sh'
+      - 'packages/session-exchange.ts'
   push:
     branches: [main]
     paths:
       - 'packages/pi/**'
       - '.github/workflows/pi.yml'
-      - 'scripts/check-pack.sh'
+      - 'packages/session-exchange.ts'
 
 defaults:
   run:
@@ -60,6 +60,3 @@ jobs:
         env:
           PI_ROVEWIRE_REAL: '1'
         run: npm test
-
-      - name: Install the archive and smoke-test the bin and public exports
-        run: bash ../../scripts/check-pack.sh pi

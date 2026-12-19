@@ -1,5 +1,9 @@
 # R1-A minimal DSH New Session surface
 
+> Historical record only. These launch, transport and distribution instructions were retired on 2026-12-18. Follow the [current local R2 guide](../README.md) and [paired checks](../../../docs/acceptance.md).
+
+<details><summary>Archived procedure</summary>
+
 The P2G bundle is prepared at version `0.0.1`. Its npm manifest points DSH to
 `cordis.patch.yml`, which mounts the plugin with the exported Cordis
 `Config` schema. Loading and re-enabling register the service without starting
@@ -117,3 +121,5 @@ Pi adapter is not attached, the panel shows the layer explicitly, for example
 Because a stopped Gateway has no live link, `/state` answers from the status
 registry alone. The optional `gatewayStatusPath` config points at the registry
 file; its PID is validated so a stale lock reads as stopped.
+
+</details>

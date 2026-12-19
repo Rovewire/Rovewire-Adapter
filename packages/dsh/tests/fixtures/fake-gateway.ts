@@ -240,7 +240,7 @@ export class FakeCore {
   #hello(request: Record<string, unknown>): string {
     this.connections += 1;
     const required = Array.isArray(request.required) ? request.required : [];
-    const supported = ['native_api', 'session_pull'];
+    const supported = ['host_session_v1_r2'];
     for (const name of required) {
       if (typeof name === 'string' && !supported.includes(name)) {
         return JSON.stringify({ status: 'error', body: { code: 'unsupported_capability', message: name } });

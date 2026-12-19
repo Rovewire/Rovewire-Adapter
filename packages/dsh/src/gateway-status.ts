@@ -19,7 +19,17 @@
  */
 
 import { readFile } from 'node:fs/promises';
-import type { HostUiStatus } from './host-session.js';
+export type HostUiStatus =
+  | { readonly kind: 'ready' }
+  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'no_hosts' }
+  | { readonly kind: 'disabled'; readonly hostRef: string }
+  | { readonly kind: 'unsupported_operation'; readonly operation: string }
+  | { readonly kind: 'grant_denied' }
+  | { readonly kind: 'session_busy'; readonly sessionId?: string }
+  | { readonly kind: 'outcome_unknown'; readonly sessionId?: string }
+  | { readonly kind: 'error'; readonly code: string; readonly message: string };
+
 
 /** Gateway layer as shown in the sidebar. */
 export type GatewayLayerState = 'stopped' | 'ready';
@@ -75,7 +85,6 @@ export interface GatewayStatusCheckerOptions {
    */
   readonly startCommand?: string;
   readonly startArgs?: readonly string[];
-  readonly hostSessions?: boolean;
   /** Registry/lock file path. Absent means only the live link is observable. */
   readonly registryPath?: string;
   /** Upper bound for one check. The sidebar budget is one second. */
@@ -340,7 +349,6 @@ export class GatewayStatusChecker implements GatewayStatusProvider {
   }
 
   #piState(gateway: GatewayLayerState, reported: PiLayerState | undefined): PiLayerState {
-    if (this.#options.hostSessions !== true) return 'disabled';
     if (gateway === 'stopped') return 'unavailable';
     return reported ?? 'unavailable';
   }

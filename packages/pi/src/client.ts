@@ -138,7 +138,7 @@ export class PiHostClient {
 
   private call<T>(request: HostSessionRequest): Promise<T> {
     return this.exchange(
-      { token: this.options.token, peer: this.options.peer, request },
+      { token: this.options.token, peer: this.options.peer, revision: 2, command: request },
       (body) => this.parseResponse<T>(body)
     );
   }

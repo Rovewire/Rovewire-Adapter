@@ -1,6 +1,6 @@
-import { alias, gap, record, row, usage, type Row } from './session-exchange.js';
+import { toolArguments, toolOutput, alias, gap, record, row, usage, type Row } from './session-exchange.js';
 
-export function projectDsh(scope: string, event: { seq: number; time?: number; type: string; data: unknown }): Row[] {
+export function projectDsh(scope: string, event: { seq: number; time?: number; type: string; data: unknown }, details = false): Row[] {
   const { type, data, time } = event;
   if (!row(data)) return [];
   const key = alias(scope, event.seq, type);
@@ -17,6 +17,9 @@ export function projectDsh(scope: string, event: { seq: number; time?: number; t
       const block = alias(id, index);
       if (row(part) && part.type === 'text' && typeof part.text === 'string') {
         content.push({ id: block, type: 'text', text: part.text });
+      } else if (!user && row(part) && part.type === 'reasoning') {
+        content.push({ id: block, type: 'reasoning',
+          ...(typeof part.text === 'string' ? { text: part.text } : { availability: ['restricted'] }) });
       } else if (!user && row(part) && part.type === 'tool-call' && typeof part.id === 'string') {
         content.push({ id: block, type: 'tool_call', call_id: ref('call', part.id) });
       } else if (row(part) && (part.type === 'image' || part.type === 'file')) {
@@ -44,11 +47,12 @@ export function projectDsh(scope: string, event: { seq: number; time?: number; t
     rows.push(record(key, 'message.committed', id, message, time));
   } else if (type === 'tool/call' && typeof data.callId === 'string' && typeof data.name === 'string') {
     const call_id = ref('call', data.callId);
-    rows.push(record(key, 'tool.changed', call_id, { call_id, name: data.name, status: 'running', arguments_state: 'withheld' }, time));
+    rows.push(record(key, 'tool.changed', call_id, { call_id, name: data.name, status: 'running', ...toolArguments(data.arguments, details) }, time));
   } else if (type === 'tool/result' && row(data.message) && typeof data.message.toolCallId === 'string') {
     const result_id = ref('result', data.message.id ?? key);
     rows.push(record(key, 'tool.result', result_id, { result_id, call_id: ref('call', data.message.toolCallId),
-      status: data.message.isError === true ? 'failed' : 'completed', content: [], availability: ['restricted'] }, time));
+      status: data.message.isError === true || data.error ? 'failed' : 'completed',
+      ...toolOutput(data.message.content, undefined, data.error, details) }, time));
   } else if ((type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch') &&
       typeof data.subCallId === 'string' && typeof data.rootCallId === 'string' && typeof data.parentCallId === 'string') {
     const call_id = ref('call', data.subCallId);
@@ -73,6 +77,9 @@ export function projectDsh(scope: string, event: { seq: number; time?: number; t
         freshness: 'cached', value: { id, ...value } }, time));
     };
     switch (type) {
+      case 'workspace/changes':
+        update('workspace.changes', { turn: data.turn, seq: event.seq, lifetime: 'session' }, event.seq);
+        break;
       case 'session/title': update('session.title', { title: label(data.title) }); break;
       case 'model/selection': update('model', { provider: label(data.provider), model_id: label(data.model),
         effort: label(data.reasoningEffort), source: 'effective' }); break;

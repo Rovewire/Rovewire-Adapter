@@ -73,7 +73,7 @@ async function startHost(events: FixtureEvent[], prompts: object[] = []) {
   return {
     async read(after?: number, request?: object): Promise<ReadResult> {
       const frame = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64),
-        request: request ?? { op: 'read', session_id: 'test', after } }));
+        revision: 2, command: request ?? { op: 'read', session_id: 'test', after } }));
       const length = Buffer.alloc(4);
       length.writeUInt32BE(frame.length);
       const socket = connect({ port, host: '127.0.0.1' });
@@ -155,14 +155,13 @@ test('R2 authenticated history isolates private sources and preserves pure media
   equal(first.records.length, 2);
   equal(first.has_more, true);
   const second = (await pull(first.next)).body.result;
-  equal(second.has_more, true);
-  const third = (await pull(second.next)).body.result;
-  equal(third.has_more, false);
-  const wire = JSON.stringify([...first.records, ...second.records, ...third.records]);
+  equal(second.has_more, false);
+  const wire = JSON.stringify([...first.records, ...second.records]);
   match(wire, /resource.changed/);
-  match(wire, /gap.recorded/);
-  doesNotMatch(wire, /private-|runtime-context/);
-  equal((await pull(third.next)).body.result.records.length, 0);
+  doesNotMatch(wire, /gap.recorded/);
+  match(wire, /"type":"reasoning","text":"private-reasoning"/);
+  doesNotMatch(wire, /private-(?:stream|token|provider|arguments|context|property|bytes)|runtime-context/);
+  equal((await pull(second.next)).body.result.records.length, 0);
 });
 
 test('R2 DSH keeps interleaved media, deduplicates prompts and returns passive wait reasons', async t => {
@@ -210,7 +209,7 @@ test('R2 DSH links nested tools and exposes only historical approval state', () 
   match(raw, /"shadowed_tokens":"12"/);
 });
 
-test('DSH plain text deduplicates in either route order and separates steering', async t => {
+test('DSH plain text rejects legacy submit, deduplicates replay and separates steering', async t => {
   const prompts: object[] = [];
   const host = await startHost([], prompts);
   t.after(host.close);
@@ -223,9 +222,24 @@ test('DSH plain text deduplicates in either route order and separates steering',
       target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' },
       body: { mode, client_message_id: 'echo', content: [{ id: 't', type: 'text', text: 'same' }] }
     } });
-    equal((await (order ? exchange() : legacy())).status, 'ok');
-    equal((await (order ? legacy() : exchange())).status, 'ok');
+    equal((await legacy()).status, 'error');
+    equal((await exchange()).status, 'ok');
+    equal((await exchange()).status, 'ok');
     match(JSON.stringify(await exchange('steer')), /conflict/);
     equal(prompts.length, order + 1);
+  }
+});
+
+test('R3 DSH tool details are bounded, explicit and omit host metadata', () => {
+  const call = { type: 'tool/call', seq: 1, data: { callId: '1', name: 'any', arguments: { command: 'example' } } };
+  const output = { type: 'tool/result', seq: 2, data: { message: { toolCallId: '1', content: [{ type: 'text', text: 'visible' }] },
+    error: { name: 'bad', code: 'E', reason: 'why', stack: 'private' }, meta: { private: true } } };
+  doesNotMatch(JSON.stringify([call, output].map(e => projectDsh('scope', e))), /example|visible|why/);
+  const wire = JSON.stringify([call, output].map(e => projectDsh('scope', e, true)));
+  match(wire, /example.*visible.*why/);
+  doesNotMatch(wire, /private/);
+  for (const command of ['x'.repeat(33000), 'Authorization: Bearer test']) {
+    call.data.arguments.command = command;
+    match(JSON.stringify(projectDsh('scope', call, true)), /restricted/);
   }
 });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from '../src/web-host.js';
-import { RovewirePlugin, type RemoteUiBridge, type RemoteUiSettingsController, type RovewireConnectionService } from '../src/index.js';
+import { RovewirePlugin, type ExchangePanel, type RemoteUiSettingsController, type RovewireConnectionService } from '../src/index.js';
 
 function request(method: string, url: string, headers: Record<string, string>, body = '') {
   return {
@@ -38,7 +38,7 @@ test('a default bundle exposes read-only setup status for the lifetime of its we
   try {
     await fiber;
     const service = ctx.get('rovewire') as RovewireConnectionService;
-    assert.equal(service.config.transport, 'stdio');
+    assert.equal(service.config.transport, 'gateway');
     const route = routes.get('/rovewire-connect');
     assert.ok(route);
     const host = '127.0.0.1:18471';
@@ -71,11 +71,12 @@ test('the remote UI route rejects foreign hosts, missing origins, and oversized 
   const calls: string[] = [];
   const bridge = {
     async state() { calls.push('state'); return { sessions: [] }; },
-    async createSession(selection: unknown, options: { confirmed?: boolean }) {
+    async action(options: {selection?: unknown; confirmed?: boolean}) {
+      const selection = options.selection;
       calls.push('create');
       return { status: 'ok', selection, confirmed: options.confirmed === true };
     },
-  } as unknown as RemoteUiBridge;
+  } as unknown as ExchangePanel;
   const settings = { async read() { return { mode: 'whitelist' }; } } as unknown as RemoteUiSettingsController;
   registerRemoteUiRoutes(server, bridge, settings);
   assert.ok(handler);

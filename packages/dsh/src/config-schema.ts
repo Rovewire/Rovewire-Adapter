@@ -24,9 +24,7 @@ const profile = Schema.object({
 });
 
 export const Config = Schema.object({
-  transport: Schema.union(['stdio', 'gateway']).default('stdio'),
-  command: Schema.string().description('R0 probe command. Defaults to the packaged Android probe.'),
-  args: Schema.array(Schema.string()),
+  transport: Schema.const('gateway').default('gateway'),
   cwd: text(),
   env: Schema.dict(Schema.string()),
   storage: Schema.union(['auto', 'memory', 'file', 'cordis-kv']).default('auto'),
@@ -35,10 +33,7 @@ export const Config = Schema.object({
   requesterId: Schema.string().pattern(/^[0-9a-f]{64}$/),
   requestTimeoutMs: Schema.natural().min(1).max(600_000).default(15_000),
   capabilities: Schema.union([Schema.array(Schema.string())]),
-  gatewayMode: Schema.union(['owned', 'attached']).default('owned'),
-  remoteDshSessions: Schema.boolean().default(false).description('Use the authenticated DSH session catalog and executor on the peer.'),
-  hostSessionR2: Schema.boolean().default(false).description('Offer optional host session revision 2 for a qualified Gateway.'),
-  hostSessions: Schema.boolean().default(false).description('Offer the optional host_session_v1 capability (dsh2pi Pi host sessions). Never required; absent when disabled.'),
+  gatewayMode: Schema.union(['owned', 'attached']),
   gatewayCommand: text().description('Required in owned Gateway mode.'),
   gatewayArgs: Schema.array(Schema.string()),
   identity: Schema.string().pattern(/^[0-9a-f]{64}$/),

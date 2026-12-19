@@ -10,3 +10,6 @@ coverage/
 !.env.example
 .DS_Store
 Thumbs.db
+
+# Generated from the shared R2 implementation before TypeScript compilation.
+/packages/*/src/session-exchange.ts

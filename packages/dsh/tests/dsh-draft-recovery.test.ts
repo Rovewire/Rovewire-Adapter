@@ -26,7 +26,7 @@ function requester() {
     },
     async retry(id: string) {
       assert.ok(pending.delete(id));
-      return { status: 'ok', admission: 'accepted' };
+      return { status: 'ok', settled: true };
     },
   };
   let request = 0;
@@ -35,12 +35,12 @@ function requester() {
     createSnapshotStore: (value: unknown) => ({
       getSnapshot: () => value, set: (next: unknown) => { value = next; },
     }),
-    MutableSessionEventSource: class {},
+    MutableSessionEventSource: class { replace() {} },
     sessionBindingAdapter: { register: () => () => {} },
     crypto: { randomUUID: () => 'request-' + ++request },
     setTimeout: () => 1, clearTimeout() {}, piFileStagers: new Map(), unsupported() {},
   });
-  const binding = create(ctx, { sessionId: 'pc' }, { kind: 'dsh' }, null, () => {}, sender);
+  const binding = create(ctx, { sessionId: 'pc' }, { kind: 'host', revision: 2, confirmedCursor: '0', rows: [], running: false }, null, () => {}, sender);
   function retryButton() {
     const render = runInNewContext(notice + '\nDraftRetryButton', {
       document: { documentElement: { lang: 'en' } },

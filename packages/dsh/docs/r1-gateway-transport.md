@@ -1,5 +1,9 @@
 # R1 Gateway transport and persistent session replica
 
+> Historical record only. These launch, transport and distribution instructions were retired on 2026-12-18. Follow the [current local R2 guide](../README.md) and [paired checks](../../../docs/acceptance.md).
+
+<details><summary>Archived procedure</summary>
+
 This document describes the R1 transport stage of the DSH plugin: a Gateway
 transport behind the existing `ConnectionTransport` abstraction, the seven
 P2B Native API methods it exposes, and the request-side Session replica that
@@ -360,3 +364,5 @@ A transient chunk failure retries the same bytes and offset up to twice.
 Persisted pending submissions contain the prompt and attachment references.
 After a lost submit reply, recovery checks the original Gateway receipt
 before retrying the same request ID and manifest.
+
+</details>

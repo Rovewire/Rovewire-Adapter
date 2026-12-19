@@ -1,7 +1,7 @@
 import { isRecord } from './json.js';
 
 type Generation = {
-  message: string; next: number; blocks: Map<string, { kind: string; text: string }>;
+  message: string; next: number; chars: number; blocks: Map<string, { kind: string; text: string }>;
 };
 const invalid = (): never => { throw new Error('Live baseline required'); };
 function id(value: unknown): string {
@@ -42,7 +42,7 @@ export class SessionPreview {
   baseline(input: Record<string, unknown>): void {
     const epoch = id(input.epoch);
     const revision = cursor(input.revision);
-    if (this.epoch === epoch && revision < this.revision) return;
+    if (this.epoch === epoch && revision <= this.revision) return;
     if (!Array.isArray(input.active)) return invalid();
     const next = new Map<string, Generation>();
     for (const item of input.active) {
@@ -55,14 +55,16 @@ export class SessionPreview {
         if (!isRecord(part)) return invalid();
         blocks.set(id(part.id), { kind: id(part.type), text: typeof part.text === 'string' ? part.text : '' });
       }
-      next.set(stream, { message, next: Number(item.next_index), blocks });
+      next.set(stream, { message, next: Number(item.next_index), blocks,
+        chars: [...blocks.values()].reduce((n, b) => n + (b.kind === 'text' ? [...b.text].length : 0), 0) });
     }
     this.active = next;
     this.epoch = epoch;
     this.revision = revision;
   }
 
-  apply(input: Record<string, unknown>): void {
+  apply(input: Record<string, unknown>) {
+    const accepted: { frame: Record<string, unknown>; chars?: number }[] = [];
     if (!this.epoch || input.epoch !== this.epoch || !Array.isArray(input.frames)) return invalid();
     for (const frame of input.frames) {
       if (!isRecord(frame) || frame.epoch !== this.epoch || !isRecord(frame.payload)) return invalid();
@@ -76,10 +78,15 @@ export class SessionPreview {
       const end = Number(frame.through_index ?? frame.index);
       if (!Number.isSafeInteger(end) || !Number.isSafeInteger(frame.index) || end < Number(frame.index) ||
           BigInt(end - Number(frame.index)) !== last - first) return invalid();
+      if (frame.kind === 'tool.execution') {
+        accepted.push({ frame });
+        this.revision = last;
+        continue;
+      }
       if (!this.committed.has(stream) && !this.committed.has(message)) {
         if (frame.kind === 'stream.started') {
           if (frame.index !== 0 || this.active.has(stream)) return invalid();
-          this.active.set(stream, { message, next: 0, blocks: new Map() });
+          this.active.set(stream, { message, next: 0, chars: 0, blocks: new Map() });
         }
         const gen = this.active.get(stream);
         if (!gen || gen.next !== frame.index || gen.message !== message) return invalid();
@@ -92,14 +99,26 @@ export class SessionPreview {
           const block = gen.blocks.get(id(frame.block_id));
           if (!block || block.kind !== frame.payload.type) return invalid();
           if (typeof frame.payload.text === 'string') {
+            if (frame.kind === 'content.completed' && block.text.length > frame.payload.text.length &&
+                block.text.startsWith(frame.payload.text)) return invalid();
+            if (block.kind === 'text') {
+              const delta = frame.payload.text;
+              if (frame.kind === 'content.completed') gen.chars += [...delta].length - [...block.text].length;
+              else {
+                gen.chars += [...delta].length;
+                if (/[\ud800-\udbff]$/.test(block.text) && /^[\udc00-\udfff]/.test(delta)) gen.chars--;
+              }
+            }
             block.text = frame.kind === 'content.delta' ? block.text + frame.payload.text : frame.payload.text;
             if (block.text.length > 1048576) return invalid();
           }
         }
+        accepted.push({ frame, chars: gen.chars });
       }
       this.revision = last;
     }
     if (cursor(input.next) > this.revision) return invalid();
+    return accepted;
   }
 
   drafts() {

@@ -1318,3 +1318,64 @@ test('submit uses the Gateway attempt id as the adapter attempt id', { skip: nee
   const record = await host.lookup('alice', sessionId, attemptId);
   assert.equal(record?.attempt_id, attemptId);
 });
+
+test('sync.pull observes first JSONL created during runtime state RPC', { skip: needsPi }, async t => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory();
+  const host = hostFor(env, factory);
+  t.after(async () => { await host.close(); await rm(env.root, { recursive: true, force: true }); });
+  const created = await host.create('alice', { workspace_id: 'ws-a', request_id: 'race-history' });
+  const runtime = factory.lastRuntime!;
+  const info = await runtime.state();
+  runtime.state = async () => {
+    await writeSessionFixture(info.session_file!, info.session_id, factory.calls[0]!.workspace,
+      [userEntry('first', 'first persisted question')]);
+    return { ...info, message_count: 1 };
+  };
+  const result = await host.exchange('alice', {
+    method: 'host_exchange', revision: 2, op: 'sync.pull',
+    request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
+    target: { session_id: created.session_id, binding_id: 'race', workspace_id: 'ws-a' },
+    body: { after: '0', limit: 256 }
+  });
+  assert.match(JSON.stringify(result), /first persisted question/);
+});
+
+test('Pi R2 sync.pull publishes thinking text by default while honoring redacted and explicit opt-out', { skip: needsPi }, async t => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory();
+  const host = hostFor(env, factory);
+  t.after(async () => { await host.close(); await rm(env.root, { recursive: true, force: true }); });
+  const created = await host.create('alice', { workspace_id: 'ws-a', request_id: 'reasoning-default' });
+  const runtime = factory.lastRuntime!;
+  const info = await runtime.state();
+  await writeSessionFixture(info.session_file!, info.session_id, factory.calls[0]!.workspace, [
+    userEntry('u1', 'think about it'),
+    {
+      type: 'message',
+      id: 'a1',
+      parentId: 'u1',
+      timestamp: '2026-04-12T00:00:02.000Z',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'visible default chain of thought' },
+          { type: 'thinking', thinking: 'redacted secret', redacted: true },
+          { type: 'text', text: 'final answer' }
+        ],
+        stopReason: 'stop',
+        timestamp: 2
+      }
+    }
+  ]);
+  const res = await host.exchange('alice', {
+    method: 'host_exchange', revision: 2, op: 'sync.pull',
+    request_id: '6b968cd8-2440-43dd-8f98-25202035200d',
+    target: { session_id: created.session_id, binding_id: 'reason-default', workspace_id: 'ws-a' },
+    body: { after: '0', limit: 256 }
+  });
+  const raw = JSON.stringify(res);
+  assert.match(raw, /visible default chain of thought/);
+  assert.doesNotMatch(raw, /redacted secret/);
+  assert.match(raw, /final answer/);
+});

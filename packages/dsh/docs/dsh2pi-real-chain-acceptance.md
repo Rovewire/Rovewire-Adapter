@@ -1,5 +1,9 @@
 # dsh2pi real-chain acceptance (DSH → Rust Gateway → Pi)
 
+> Historical record only. These launch, transport and distribution instructions were retired on 2026-12-18. Follow the [current local R2 guide](../README.md) and [paired checks](../../../docs/acceptance.md).
+
+<details><summary>Archived procedure</summary>
+
 Status: **WSL-hosted real-chain acceptance passed** without a wire-compat shim.
 A **Windows browser lab** pass against a scripted in-process gateway is a
 separate evidence set. A **Windows-native real-stack** run was not performed.
@@ -118,3 +122,5 @@ WSL only.
 History, live frames, and detail were checked for credentials, absolute host
 paths, and reasoning text. Detail is only served through the authorized path and
 the reader verifies the SHA-256 digest; a forged reference is refused.
+
+</details>

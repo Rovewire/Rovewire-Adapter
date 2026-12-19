@@ -75,7 +75,8 @@ test('Pi assistant event variants preserve ordering, enforce reasoning and argum
     send('error');
     const page = win.pull({ epoch: start.epoch, after: start.revision });
     const frames = page.frames as { kind: string; revision: string }[];
-    assert.equal(frames.length, grant ? 13 : 10);
+    assert.equal(frames.length, 13);
+    if (!grant) assert.match(snapshot, /restricted/);
     assert.deepEqual(frames.map(f => f.revision), frames.map((_, i) => String(i + 1)));
     for (const raw of [snapshot, JSON.stringify(page)]) {
       assert.ok(raw.includes('text-secret'));
@@ -194,4 +195,25 @@ test('Pi entry variants distinguish usage, context boundaries and restricted cus
   assert.match(raw, /"tokens_before":"55"/);
   assert.match(raw, /"action":"replace"/);
   assert.equal(raw.split(String(rows[0]!.entity_id)).length - 1, 7);
+});
+
+test('Pi system, redaction, edit and tool execution do not leak native envelopes', () => {
+  assert.deepEqual(projectPi('s', { id: 's', type: 'message', message: { role: 'system', content: 'private' } }, true), []);
+  const rows = projectPi('s', { id: 'm', type: 'message', message: { role: 'assistant',
+    content: [{ type: 'thinking', redacted: true, thinking: 'private' }] } }, true);
+  assert.doesNotMatch(JSON.stringify(rows), /private|gap.recorded/);
+  const result = { id: 'r', type: 'message', message: { role: 'toolResult' as const, toolCallId: 'c',
+    content: 'edited', details: { diff: 'change', patch: 'patch', private: 'private' } } };
+  assert.match(JSON.stringify(projectPi('s', result, false, true)), /edited.*change.*patch/);
+  assert.doesNotMatch(JSON.stringify(projectPi('s', result, false)), /edited|patch/);
+  const win = new LiveWindow();
+  for (const phase of ['start','update','end']) win.push({ type: 'tool_execution_' + phase,
+    toolName: 'plugin', toolCallId: 'c', durationMs: 5, args: 'private' }, false);
+  const wire = JSON.stringify(win.pull({ epoch: win.baseline().epoch, after: '0' }));
+  const live = (binding: string) => JSON.stringify(win.pull({ epoch: win.baseline().epoch, after: '0' }, binding));
+  const call = String((projectPi('s', result, false, true)[0]!.payload as Record<string,unknown>).call_id);
+  assert.equal(live('s').split(call).length, 4);
+  assert.ok(!live('other').includes(call));
+  assert.match(wire, /start.*update.*end.*duration_ms/);
+  assert.doesNotMatch(wire, /private/);
 });

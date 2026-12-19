@@ -26,3 +26,15 @@ test('live replay, stale baseline, commit before or after deltas and hole repair
   assert.deepEqual(early.drafts(), []);
   assert.throws(() => early.apply({ ...page, epoch: 'other' }));
 });
+
+test('reconnect counts accepted text once, including baseline and emoji', () => {
+  const view = new SessionPreview();
+  view.baseline({ ...baseline, active: [{ ...baseline.active[0], blocks: [{ id: 'p', type: 'text', text: '茶🍵' }] }] });
+  assert.deepEqual(view.apply(page).map(x => x.chars), [3, 4]);
+  assert.deepEqual(view.apply(page), []);
+  view.baseline({ ...baseline, revision: '12' });
+  assert.equal(view.drafts()[0]?.text, '茶🍵AB');
+  const end = { ...frames[1], revision: '13', index: 4, kind: 'stream.ended', payload: {} };
+  assert.equal(view.apply({ ...page, frames: [end], next: '13' })[0]?.chars, 4);
+  assert.deepEqual(view.drafts(), []);
+});

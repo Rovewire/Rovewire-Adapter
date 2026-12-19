@@ -11,13 +11,13 @@ on:
     paths:
       - 'packages/dsh/**'
       - '.github/workflows/dsh.yml'
-      - 'scripts/check-pack.sh'
+      - 'packages/session-exchange.ts'
   push:
     branches: [main]
     paths:
       - 'packages/dsh/**'
       - '.github/workflows/dsh.yml'
-      - 'scripts/check-pack.sh'
+      - 'packages/session-exchange.ts'
 
 defaults:
   run:
@@ -60,21 +60,8 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Test relay probe lifecycle
-        if: matrix.node-version == '24'
-        run: cargo test --locked --manifest-path native/relay-probe/Cargo.toml
-
-      - name: Check desktop archive without an Android probe
-        run: bash ../../scripts/check-pack.sh dsh-desktop
-
-      - name: Build Android relay probe
-        run: |
-          rustup target add x86_64-linux-android
-          mkdir -p bin
-          sh native/relay-probe/build.sh bin/relay-probe
-
-      - name: Verify Android archive and isolated Cordis installs
-        run: bash ../../scripts/check-pack.sh dsh-android
+      - name: Build local adapter
+        run: npm run build
 
   paired:
     if: github.event_name == 'workflow_dispatch' && inputs.gateway_revision != ''
@@ -100,10 +87,9 @@ jobs:
           npm run build
       - name: Run owned Gateway and paired Pi tests
         env:
-          ROVEWIRE_RUN_OWNED_E2E: '1'
           ROVEWIRE_RUN_PI_HOST_E2E: '1'
           ROVEWIRE_R2_E2E: '1'
         run: |
           npm ci
           npm run compile:tests
-          node --test .test-dist/tests/owned-gateway-e2e.test.js .test-dist/tests/pi-host-e2e.test.js
+          node --test .test-dist/tests/pi-host-e2e.test.js

@@ -1,37 +1,19 @@
 /** Cordis entry point for the Rovewire connection and optional host adapter. */
-import { defaultProbePath } from './bridge.js';
 import { Service, type Context, type Plugin } from '@deepseek-ai/cordis';
-import { createPeerClient, type PeerClient } from './client.js';
 import { isInteger, isNonEmptyString, isRecord, isStringArray } from './json.js';
-import {
-  CordisKvRequestStore,
-  FileRequestStore,
-  MemoryRequestStore,
-  isStorageHub,
-  type RequestStateStore,
-  type StorageHub,
-} from './storage.js';
 import { REQUESTER_ID_PATTERN } from './receipts.js';
-import { DEFAULT_CAPABILITIES } from './client.js';
-import { StdioNdjsonTransport } from './transport.js';
 import { GATEWAY_CAPABILITIES } from './gateway-wire.js';
 import { ExchangePanel } from './exchange-client.js';
-export { ExchangeClient } from './exchange-client.js';
+export { ExchangeClient, ExchangePanel } from './exchange-client.js';
 import { GatewayTransport, type GatewayAttach } from './gateway-transport.js';
-import { FileReplicaStore, MemoryReplicaStore, SessionReplica, type ReplicaStore } from './session-replica.js';
 
 import { Config as configSchema } from './config-schema.js';
 import { ConfigError, parseDevice, parseExposure, parsePresets } from './session-config.js';
-import { RovewireConnect, type RovewireConnectHost } from './rovewire-connect.js';
-import { SessionCatalog, FileSessionCatalogStore, MemorySessionCatalogStore } from './session-catalog.js';
-import { RemoteUiBridge, RemoteUiSettingsController } from './remote-ui.js';
+import { RemoteUiSettingsController } from './remote-ui.js';
 import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote-ui-settings.js';
-import { registerRemoteUiRoutes, registerStdioUiRoutes, type RemoteUiWebServer } from './web-host.js';
+import { registerRemoteUiRoutes, registerSetupRoutes, type RemoteUiWebServer } from './web-host.js';
 import { GatewayStatusChecker, PiStatusRegistry } from './gateway-status.js';
 import { probeGatewayControl } from './gateway-control.js';
-import { DshRequesterUi } from './dsh-requester.js';
-import { HostSessionRequester } from './host-session.js';
-import { HostSessionRequesterUi } from './host-session-ui.js';
 import { RemoteLifecycleGate } from './remote-lifecycle.js';
 import {
   authorizeWorkspace, type AgentPermissionPreset, type RemoteDevice, type WorkspaceExposure, type WorkspacePolicyHost,
@@ -40,20 +22,14 @@ import {
 export { ConfigError };
 export * from './workspace-policy.js';
 export * from './remote-lifecycle.js';
-export * from './rovewire-connect.js';
 export type { ConversationRow, ConversationView } from './conversation-view.js';
-export * from './bridge.js';
 export * from './json.js';
 export * from './receipts.js';
 export * from './storage.js';
-export * from './transport.js';
-export * from './client.js';
 export * from './gateway-wire.js';
 export * from './gateway-transport.js';
 export * from './session-replica.js';
 export * from './session-catalog.js';
-export * from './host-session.js';
-export * from './host-session-ui.js';
 export * from './remote-ui.js';
 export * from './remote-ui-settings.js';
 export * from './web-host.js';
@@ -68,15 +44,9 @@ export type StoreKind = 'cordis-kv' | 'file' | 'memory';
 
 /** Plugin configuration accepted from the host. */
 export interface Config {
-  /**
-   * Wire the plugin talks over. 'stdio' is the R0 probe; 'gateway' is the R1
-   * Gateway transport with a persistent session replica.
-   */
-  readonly transport?: 'stdio' | 'gateway';
-  /** Peer executable to spawn for this connection. */
-  readonly command?: string;
-  readonly args?: readonly string[];
   readonly cwd?: string;
+  readonly transport?: 'gateway';
+  readonly gatewayMode?: 'owned' | 'attached';
   /** Extra environment entries merged over `process.env`. */
   readonly env?: Readonly<Record<string, string>>;
   /** Store selection; `auto` prefers the host KV backend. */
@@ -89,11 +59,6 @@ export interface Config {
   readonly requesterId?: string;
   readonly requestTimeoutMs?: number;
   readonly capabilities?: readonly string[];
-  readonly gatewayMode?: 'owned' | 'attached';
-  readonly remoteDshSessions?: boolean;
-  /** Offer the optional host_session_v1 capability (dsh2pi Pi host sessions). */
-  readonly hostSessions?: boolean;
-  readonly hostSessionR2?: boolean;
   readonly device?: RemoteDevice;
   readonly workspaceExposure?: WorkspaceExposure;
   readonly permissionPresets?: readonly AgentPermissionPreset[];
@@ -134,8 +99,6 @@ export interface Config {
 
 /** Validated configuration with every default resolved. */
 export interface ResolvedConfig {
-  readonly command: string;
-  readonly args: readonly string[];
   readonly cwd: string | undefined;
   readonly env: Readonly<Record<string, string>> | undefined;
   readonly storage: 'auto' | 'memory' | 'file' | 'cordis-kv';
@@ -144,11 +107,8 @@ export interface ResolvedConfig {
   readonly requesterId: string | undefined;
   readonly requestTimeoutMs: number;
   readonly capabilities: readonly string[];
-  readonly transport: 'stdio' | 'gateway';
+  readonly transport: 'gateway';
   readonly gatewayMode: 'owned' | 'attached';
-  readonly remoteDshSessions: boolean;
-  readonly hostSessions: boolean;
-  readonly hostSessionR2?: boolean;
   readonly device: RemoteDevice | undefined;
   readonly workspaceExposure: WorkspaceExposure;
   readonly permissionPresets: readonly AgentPermissionPreset[];
@@ -182,12 +142,6 @@ const BACKEND_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
  */
 export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (!isRecord(config)) throw new ConfigError('Plugin config must be an object');
-  const command = config.command === undefined ? defaultProbePath() : config.command;
-  if (!isNonEmptyString(command)) throw new ConfigError('config.command must be a non-empty string');
-  const args = config.args;
-  if (args !== undefined && !isStringArray(args)) {
-    throw new ConfigError('config.args must be an array of strings');
-  }
   const cwd = config.cwd;
   if (cwd !== undefined && !isNonEmptyString(cwd)) throw new ConfigError('config.cwd must be a non-empty string');
   const env = config.env;
@@ -219,22 +173,9 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (!isInteger(requestTimeoutMs, 1, 600_000)) {
     throw new ConfigError('config.requestTimeoutMs must be an integer between 1 and 600000');
   }
-  const transport = config.transport ?? 'stdio';
-  if (transport !== 'stdio' && transport !== 'gateway') {
-    throw new ConfigError("config.transport must be 'stdio' or 'gateway'");
-  }
+  const transport = 'gateway';
+  if (config.transport !== undefined && config.transport !== transport) throw new ConfigError('Gateway required');
   const gatewayMode = config.gatewayMode === undefined ? 'owned' : config.gatewayMode;
-  const remoteDshSessions = config.remoteDshSessions ?? false;
-  if (typeof remoteDshSessions !== 'boolean' || (remoteDshSessions && transport !== 'gateway')) {
-    throw new ConfigError('remoteDshSessions requires the Gateway transport');
-  }
-  if (config.hostSessionR2 !== undefined && (typeof config.hostSessionR2 !== 'boolean' || (config.hostSessionR2 && transport !== 'gateway'))) {
-    throw new ConfigError('hostSessionR2 requires the Gateway transport');
-  }
-  const hostSessions = config.hostSessions ?? false;
-  if (typeof hostSessions !== 'boolean' || (hostSessions && transport !== 'gateway')) {
-    throw new ConfigError('hostSessions requires the Gateway transport');
-  }
   if (gatewayMode !== 'owned' && gatewayMode !== 'attached') {
     throw new ConfigError("config.gatewayMode must be 'owned' or 'attached'");
   }
@@ -242,7 +183,7 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (gatewayCommand !== undefined && !isNonEmptyString(gatewayCommand)) {
     throw new ConfigError('config.gatewayCommand must be a non-empty string');
   }
-  if (transport === 'gateway' && gatewayMode === 'owned' && gatewayCommand === undefined) {
+  if (config.gatewayMode === 'owned' && gatewayCommand === undefined) {
     throw new ConfigError("config.gatewayCommand is required when config.transport is 'gateway'");
   }
   const gatewayArgs = config.gatewayArgs;
@@ -284,11 +225,9 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     throw new ConfigError('config.gatewayAttachOnly must be a boolean');
   }
   const capabilities =
-    config.capabilities ?? (transport === 'gateway' ? GATEWAY_CAPABILITIES : DEFAULT_CAPABILITIES);
+    config.capabilities ?? GATEWAY_CAPABILITIES;
   if (!isStringArray(capabilities)) throw new ConfigError('config.capabilities must be an array of strings');
   return {
-    command,
-    args: args ?? [],
     cwd,
     env: env as Readonly<Record<string, string>> | undefined,
     storage,
@@ -299,9 +238,6 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     capabilities,
     transport,
     gatewayMode,
-    remoteDshSessions,
-    hostSessions,
-    ...(config.hostSessionR2 ? { hostSessionR2: true } : {}),
     device: parseDevice(config.device),
     workspaceExposure: parseExposure(config.workspaceExposure),
     permissionPresets: parsePresets(config.permissionPresets),
@@ -325,21 +261,10 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
  * withdrawn from the context.
  */
 export class RovewireConnectionService extends Service {
-  readonly client: PeerClient;
-  readonly storeKind: StoreKind;
   readonly config: ResolvedConfig;
-  /** Gateway transport in 'gateway' mode; null for the R0 stdio probe. */
   readonly gateway: GatewayTransport | null;
-  /** Durable session replica in 'gateway' mode; null for the R0 stdio probe. */
-  readonly replica: SessionReplica | null;
-
-  readonly connect: RovewireConnect | null;
-  /** Three-column management bridge; null outside gateway mode. */
-  readonly ui: RemoteUiBridge | null;
+  readonly panel: ExchangePanel | null;
   readonly uiSettings: RemoteUiSettingsController | null;
-  readonly catalog: SessionCatalog | null;
-  /** Optional host-session requester (dsh2pi); null unless hostSessions is on. */
-  readonly hostSessions: HostSessionRequester | null;
   readonly lifecycle = new RemoteLifecycleGate();
 
   constructor(ctx: Context, config: ResolvedConfig, attach?: GatewayAttach) {
@@ -351,8 +276,11 @@ export class RovewireConnectionService extends Service {
       throw new ConfigError('Gateway attachment identity does not match config.identity');
     }
     super(ctx, ROVEWIRE_SERVICE_NAME);
-    const { store, kind } = createRequestStore(ctx, config);
-    if (config.transport === 'gateway') {
+    this.config = config;
+    if (config.gatewayMode === 'owned' && !config.gatewayCommand) {
+      this.gateway = this.panel = this.uiSettings = null;
+      return;
+    }
       const endpoint = config.gatewayMode === 'attached' && attach !== undefined
         ? { attach }
         : {
@@ -365,69 +293,21 @@ export class RovewireConnectionService extends Service {
         ...endpoint,
         ...(config.identity === undefined ? {} : { identity: config.identity }),
         capabilities: config.capabilities,
-        remoteDshSessions: config.remoteDshSessions,
-        hostSessions: config.hostSessions,
-        hostSessionR2: config.hostSessionR2 === true,
         requestTimeoutMs: config.requestTimeoutMs,
       });
       this.gateway = transport;
-      this.replica = new SessionReplica({ store: createReplicaStore(ctx, config), transport });
-      this.connect = new RovewireConnect(transport, this.replica, config.device, config.permissionPresets);
-      this.catalog = new SessionCatalog(createCatalogStore(config));
       this.uiSettings = new RemoteUiSettingsController(config, createUiSettingsStore(config));
-      this.ui = new RemoteUiBridge({
-        connect: this.connect,
-        replica: this.replica,
-        catalog: this.catalog,
-        config,
-        settings: this.uiSettings,
-      });
-      this.hostSessions = config.hostSessions
-        ? new HostSessionRequester(transport, this.replica, { enabled: true }) : null;
-      this.client = createPeerClient({
-        transport,
-        store,
-        capabilities: config.capabilities,
-        ...(config.identity === undefined ? {} : { requesterId: config.identity }),
-      });
-    } else {
-      const transport = new StdioNdjsonTransport({
-        command: config.command,
-        args: config.args,
-        ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
-        ...(config.env === undefined ? {} : { env: config.env }),
-        requestTimeoutMs: config.requestTimeoutMs,
-      });
-      this.gateway = null;
-      this.replica = null;
-      this.connect = null;
-      this.catalog = null;
-      this.uiSettings = null;
-      this.ui = null;
-      this.hostSessions = null;
-      this.client = createPeerClient({
-        transport,
-        store,
-        capabilities: config.capabilities,
-        ...(config.requesterId === undefined ? {} : { requesterId: config.requesterId }),
-      });
-    }
-    this.storeKind = kind;
-    this.config = config;
+    this.panel = new ExchangePanel(transport, this.uiSettings);
   }
 
   /** True while the peer process is alive. */
   get connected(): boolean {
-    const transport = this.client.transport;
-    return transport.running;
+    return this.gateway?.running ?? false;
   }
 
   /** Peer process id, when a peer has been spawned. */
   get pid(): number | undefined {
-    const transport = this.client.transport;
-    if (transport instanceof StdioNdjsonTransport) return transport.pid;
-    if (transport instanceof GatewayTransport) return transport.pid;
-    return undefined;
+    return this.gateway?.pid;
   }
 
   async authorizeWorkspace(workspaceId: string, profile: unknown, host: WorkspacePolicyHost) {
@@ -437,45 +317,10 @@ export class RovewireConnectionService extends Service {
   /** Close the host registrations, peer, and stores. Idempotent. */
   async dispose(): Promise<void> {
     this.lifecycle.close();
-    try {
-      this.connect?.close();
-    } finally {
-      try {
-        await this.client.close();
-      } finally {
-        try {
-          await this.replica?.close();
-        } finally {
-          await this.catalog?.close();
-          await this.uiSettings?.close();
-        }
-      }
-    }
+    try { await this.gateway?.close(); } finally { await this.uiSettings?.close(); }
   }
 }
 
-/**
- * Replica storage for 'gateway' mode.
- *
- * A configured directory survives a restart; without one the replica still
- * works but stays process-local, which is a correctness downgrade rather than
- * a failure, so it is logged instead of refused.
- */
-function createReplicaStore(ctx: Context, config: ResolvedConfig): ReplicaStore {
-  if (config.replicaPath !== undefined) return new FileReplicaStore(config.replicaPath);
-  ctx
-    .logger('rovewire')
-    .warn('Gateway mode without replicaPath; the session replica will not survive a restart');
-  return new MemoryReplicaStore();
-}
-
-/** The management catalog shares the replica directory's lifetime. */
-function createCatalogStore(config: ResolvedConfig) {
-  if (config.replicaPath !== undefined) return new FileSessionCatalogStore(config.replicaPath);
-  return new MemorySessionCatalogStore();
-}
-
-/** Runtime settings survive only with a durable replica directory. */
 function createUiSettingsStore(config: ResolvedConfig) {
   if (config.replicaPath !== undefined) return new FileRemoteUiSettingsStore(config.replicaPath);
   return new MemoryRemoteUiSettingsStore();
@@ -491,58 +336,29 @@ function readWebServer(ctx: Context): RemoteUiWebServer | undefined {
   return server as RemoteUiWebServer;
 }
 
-function createRequestStore(ctx: Context, config: ResolvedConfig): { store: RequestStateStore; kind: StoreKind } {
-  const hub = readStorageHub(ctx);
-  if (config.storage === 'memory') return { store: new MemoryRequestStore(), kind: 'memory' };
-  if (config.storage === 'file') {
-    if (config.storagePath === undefined) throw new ConfigError('File storage requires config.storagePath');
-    return { store: new FileRequestStore(config.storagePath), kind: 'file' };
-  }
-  if (config.storage === 'cordis-kv') {
-    if (hub === undefined) throw new ConfigError('Cordis KV storage requires the ctx.storage service');
-    return { store: new CordisKvRequestStore(hub, config.backendName), kind: 'cordis-kv' };
-  }
-  if (hub !== undefined) return { store: new CordisKvRequestStore(hub, config.backendName), kind: 'cordis-kv' };
-  if (config.storagePath !== undefined) {
-    return { store: new FileRequestStore(config.storagePath), kind: 'file' };
-  }
-  ctx.logger('rovewire').warn('No ctx.storage service and no storagePath; request bindings will not survive a restart');
-  return { store: new MemoryRequestStore(), kind: 'memory' };
-}
-
-function readStorageHub(ctx: Context): StorageHub | undefined {
-  const candidate = ctx.reflect.get('storage', false);
-  return isStorageHub(candidate) ? candidate : undefined;
-}
-
 export interface RovewireHostAdapters {
   readonly attach?: GatewayAttach;
-  readonly connect?: RovewireConnectHost;
+  readonly connect?: { registerNavigation(entry: { id: string; label: string; open(): ExchangePanel }): () => void };
 }
 
 function install(ctx: Context, config: Config | undefined, host?: RovewireHostAdapters): void {
   const service = new RovewireConnectionService(ctx, resolveConfig(config), host?.attach);
   ctx.fiber.effect(() => () => service.dispose(), 'rovewire:connection');
-  if (host?.connect !== undefined) service.connect?.mount(host.connect);
+  const panel = service.panel;
+  if (host?.connect && panel) ctx.fiber.effect(() => host.connect!.registerNavigation({
+    id: 'rovewire-connect', label: 'Rovewire Connect', open: () => panel,
+  }));
   // The Web host is optional: Desktop profiles without a local web server keep
   // the service usable through the host adapter only.
   ctx.inject(['webServer'], (scope) => {
     const server = readWebServer(scope);
     if (server === undefined) return;
-    if (service.config.transport === 'stdio') {
-      scope.fiber.effect(() => registerStdioUiRoutes(server), 'rovewire:web-host');
+    const settings = service.uiSettings;
+    if (!panel || !settings) {
+      scope.fiber.effect(() => registerSetupRoutes(server), 'rovewire:web-host');
       return;
     }
-    const bridge = service.ui;
-    const settings = service.uiSettings;
-    if (bridge === null || settings === null) return;
     const piStatus = new PiStatusRegistry();
-    const dsh = service.config.remoteDshSessions && service.gateway !== null
-      ? new DshRequesterUi(service.gateway, service.config.device, settings) : undefined;
-    const legacy = dsh === undefined && service.hostSessions !== null
-      ? new HostSessionRequesterUi(service.hostSessions, settings, piStatus) : undefined;
-    const hostUi = service.config.hostSessionR2 && service.gateway !== null
-      ? new ExchangePanel(service.gateway, settings, dsh ?? legacy) : legacy;
     const gateway = service.gateway;
     const status = gateway === null ? undefined : new GatewayStatusChecker({
       transport: gateway,
@@ -551,7 +367,6 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
       gatewayArgs: service.config.gatewayArgs,
       ...(service.config.gatewayStartCommand === undefined ? {} : { startCommand: service.config.gatewayStartCommand }),
       ...(service.config.gatewayStartArgs.length === 0 ? {} : { startArgs: service.config.gatewayStartArgs }),
-      hostSessions: service.config.hostSessions,
       ...(service.config.gatewayStatusPath === undefined ? {} : { registryPath: service.config.gatewayStatusPath }),
       // Read-only: this is a getter over the last gated host read, and it is
       // consulted only after the transport reports a live link.
@@ -577,7 +392,7 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
       // one-second status read and the panel requests it after `attach:
       // required`. An owned entry stays store-only.
       service.config.gatewayAttachOnly ? async () => { await gateway.connect(); } : undefined);
-    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh, hostUi, status), 'rovewire:web-host');
+    scope.fiber.effect(() => registerRemoteUiRoutes(server, panel, settings, status), 'rovewire:web-host');
   });
 }
 

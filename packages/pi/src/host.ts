@@ -1,3 +1,4 @@
+import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
 import { alias, exchange, page, respond, row, state, Rejection } from './session-exchange.js';
 import { projectPi } from './pi-exchange.js';
@@ -35,7 +36,7 @@ import {
 import { PiDialogs } from './pi/dialogs.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
 import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
-import { fileCandidates, resolveReferences } from './pi/references.js';
+import { fileCandidates } from './pi/references.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
 import type {
   AttemptOutcome,
@@ -211,6 +212,7 @@ export class PiHostService {
   private readonly lease: SessionLease;
   private readonly outbox: Outbox;
   private readonly factory: RuntimeFactory;
+  private readonly queues = new WeakMap<PiRuntime, PiQueue>();
   private readonly dialogs = new WeakMap<PiRuntime, PiDialogs>();
   private readonly managing = new Set<string>();
   private readonly activeAttempts = new Map<string, string>();
@@ -293,7 +295,10 @@ export class PiHostService {
             busy = false;
           }
         }
-        sessions.push(toSummary(info, workspace.id, busy));
+        const binding = await this.loadBinding(sessionId);
+        const owned = !!binding?.create_fingerprint && binding.write_peer === peer &&
+          binding.attestation === 'adapter_created' && samePath(binding.workspace_path, workspace.path);
+        sessions.push({ ...toSummary(info, workspace.id, busy), owned });
       }
     }
     return { workspaces, sessions };
@@ -754,6 +759,12 @@ export class PiHostService {
     };
   }
 
+  private observed(runtime: PiRuntime, info: PiSessionState) {
+    return { ...this.queues.get(runtime)?.view(info.pending_message_count),
+      model: info.model ? { provider: info.provider, model_id: info.model, source: 'effective' } : null,
+      thinking_level: info.thinking_level };
+  }
+
   async exchange(peer: string, input: unknown): Promise<object> {
     const x = exchange(input);
     return respond(x, async () => {
@@ -795,7 +806,7 @@ export class PiHostService {
         const attempt = this.activeAttempts.get(session);
         if (x.op === 'state.read') {
           if (!Array.isArray(x.body.control_grants) || !x.body.control_grants.includes('interaction.respond') ||
-              !Array.isArray(x.body.keys) || x.body.keys.some(k => !['session.state','session.interactions'].includes(k))) {
+              !Array.isArray(x.body.keys) || x.body.keys.some(k => !['session.state','session.interactions','session.queue','session.model'].includes(k))) {
             throw new Rejection('unsupported_semantics');
           }
           const result: Record<string, unknown> = { projections: [], truncated: false };
@@ -803,7 +814,7 @@ export class PiHostService {
             const info = await runtime.state();
             Object.assign(result, state({ ...x, body: {} }, info.is_streaming, String(info.message_count ?? 0)));
           }
-          return { ...result, pending: dialogs.list(scope, this.activeAttempts.get(session)) };
+          return { ...result, ...this.observed(runtime, current), pending: dialogs.list(scope, this.activeAttempts.get(session)) };
         }
         const input = dialogs.take(scope, attempt, x);
         try { await runtime.answer(input); } catch { throw new Rejection('outcome_unknown'); }
@@ -832,12 +843,15 @@ export class PiHostService {
         if (!row(result) || (result.disposition !== 'queued' && result.disposition !== 'handled')) {
           throw new Rejection('outcome_unknown');
         }
-        return { receipt_id: x.request_id, client_message_id: x.body.client_message_id, mode,
+        const pending = this.queues.get(runtime)?.view(0);
+        const item = pending?.queue.slice().reverse().find(i => i.placement === (mode === 'steer' ? 'next_step' : 'follow_up'));
+        return { queue_epoch: pending?.queue_epoch, queue_id: item?.queue_id,
+          receipt_id: x.request_id, client_message_id: x.body.client_message_id, mode,
           target_attempt_id: attempt, disposition: result.disposition, state: result.disposition === 'queued' ? 'queued' : 'completed' };
       }
       if (x.op === 'live.baseline' || x.op === 'live.pull') {
         const live = this.windows.acquire(session);
-        return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body);
+        return x.op === 'live.baseline' ? live.baseline() : live.pull(x.body, x.target.binding_id);
       }
       if (['session.resume', 'session.rename', 'model.list', 'model.select', 'context.compact'].includes(x.op)) {
         const workspace = this.workspaceById(binding.workspace_id);
@@ -927,8 +941,18 @@ export class PiHostService {
             ...(current.model ? { model: { provider: current.provider, model_id: current.model, source: 'effective' } } : {}) } };
       }
       if (x.op === 'state.read') {
-        const info = await this.runtimes.get(session)?.state();
-        return state(x, info?.is_streaming, String(info?.message_count ?? 0));
+        const runtime = this.runtimes.get(session);
+        const info = await runtime?.state();
+        if (info && (info.session_id !== binding.native_session_id || runtime !== this.runtimes.get(session))) {
+          throw new Rejection('stale_binding');
+        }
+        const keys = x.body.keys;
+        const base = state({ ...x, body: { ...x.body, ...(Array.isArray(keys) ?
+          { keys: keys.filter(k => k !== 'session.model' && k !== 'session.queue') } : {}) } },
+          info?.is_streaming, String(info?.message_count ?? 0));
+        const writable = binding.write_peer === peer && this.canContinue(peer, this.workspaceById(binding.workspace_id));
+        return { ...base, ...(runtime && info && writable ? this.observed(runtime, info) :
+          { queue: [], queue_status: writable ? 'inactive' : 'restricted' }) };
       }
       if (x.op !== 'sync.pull') throw new Rejection('unsupported_capability');
       const stamp = async () => {
@@ -936,17 +960,40 @@ export class PiHostService {
         return { key: [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join('/'), bytes: Number(info.size) };
       };
       const key = JSON.stringify([peer, session, binding.native_session_id, binding.workspace_path, binding.session_file]);
-      const current = await stamp();
+      // The SDK creates the JSONL lazily. An absent file is an empty history
+      // only for a fresh live creation with no native messages.
+      let current = await stamp().catch(async error => {
+        if (error.code !== 'ENOENT' || !binding.create_fingerprint) throw error;
+        const runtime = this.runtimes.get(session);
+        const info = await runtime?.state();
+        if (!info || runtime !== this.runtimes.get(session) || info.session_id !== binding.native_session_id) {
+          throw new Rejection('stale_binding');
+        }
+        // The first append can land while get_state is in flight. Never throw
+        // the stale ENOENT or infer a missing history from the RPC alone.
+        return stamp().catch(second => {
+          if (second.code !== 'ENOENT') throw second;
+          if (info.message_count === 0) return undefined;
+          throw new Rejection('stale_cursor');
+        });
+      });
+      if (!current) return page(x, [], () => []);
       let cached = this.historyCache.get(key);
       this.historyCache.delete(key);
-      if (cached?.stamp !== current.key) {
+      for (let scan = 0; cached?.stamp !== current.key; scan++) {
+        if (scan === 4) throw new Rejection('backpressure');
         const file = await readSessionFile(binding.session_file);
         if (file.header.id !== binding.native_session_id || !samePath(file.header.cwd, binding.workspace_path)) {
           throw new Rejection('grant_denied');
         }
-        if ((await stamp()).key !== current.key) throw new Rejection('stale_cursor');
+        const end = await stamp();
+        if (end.key !== current.key) {
+          current = end;
+          continue;
+        }
         cached = { stamp: current.key, entries: selectActiveBranch(file.entries), bytes: current.bytes };
       }
+      if (!cached) throw new Rejection('stale_cursor');
       if (cached.bytes <= 16 * 1024 * 1024) {
         this.historyCache.set(key, cached);
         let bytes = [...this.historyCache.values()].reduce((n, v) => n + v.bytes, 0);
@@ -957,7 +1004,8 @@ export class PiHostService {
         }
       }
       return page(x, cached.entries, entry =>
-        projectPi(x.target.binding_id, entry, this.config.publishReasoning === true));
+        projectPi(x.target.binding_id, entry, this.config.publishReasoning !== false,
+          x.body.tool_details === true && binding.write_peer === peer));
     });
   }
 
@@ -1153,11 +1201,6 @@ export class PiHostService {
       if (command && !(await runtime.commands?.())?.some((entry) => entry.name === command)) {
         throw new HostError('unsupported_capability', 'Pi does not offer this command in the current session');
       }
-      const resolvedPrompt = await resolveReferences(prompt, {
-        workspace: workspace.path, sessionDir: this.config.sessionDir,
-        nativeSessionId: binding.native_session_id, packageEntry: this.config.piPackageEntry,
-        canRead: this.canRead(peer, workspace)
-      });
       const before = await runtime.entries();
       const baselineEntryId = before.entries.at(-1)?.id;
       const beforeProjection = projectSession(selectActiveBranch(before.entries, before.leafId), {
@@ -1190,7 +1233,7 @@ export class PiHostService {
       this.windows.beginTurn(sessionId);
       promptAttempted = true;
       const accepted = await runtime.prompt(
-        command ? resolvedPrompt.trimStart() : withAttachmentContext(resolvedPrompt, documents), images);
+        command ? prompt.trimStart() : withAttachmentContext(prompt, documents), images);
       if (accepted.disposition === 'handled') {
         if (!command) {
           const unknown = await this.updateJournal(record, { state: 'outcome_unknown' });
@@ -1728,11 +1771,14 @@ export class PiHostService {
     this.liveFrames.set(sessionId, []);
     if (profileDigest) this.runtimeProfiles.set(sessionId, profileDigest);
     const dialogs = new PiDialogs();
+    const queue = new PiQueue();
+    this.queues.set(runtime, queue);
     this.dialogs.set(runtime, dialogs);
     const unsubscribe = runtime.onEvent((record) => {
       if (this.runtimes.get(sessionId) !== runtime) return;
+      queue.capture(record);
       dialogs.capture(record, this.activeAttempts.get(sessionId));
-      this.windows.current(sessionId)?.push(record, this.config.publishReasoning === true);
+      this.windows.current(sessionId)?.push(record, this.config.publishReasoning !== false);
       const event = projectLive(record);
       if (!event) return;
       const buffer = this.liveHints.get(sessionId) ?? [];
@@ -2062,7 +2108,7 @@ function mapOutcome(outcome: AttemptOutcome): RequestRecord['state'] {
 
 function unsupportedInteraction(prompt: string): boolean {
   const trimmed = prompt.trimStart();
-  if (/^@[A-Za-z0-9_.:/-]+(\s|$)/.test(trimmed)) return true;
+  if (trimmed.startsWith('@') || prompt.includes('[rovewire-ref:')) return true;
   if (/\[attachment[:=]|<attachment\b|\[file:/i.test(prompt)) return true;
   return false;
 }

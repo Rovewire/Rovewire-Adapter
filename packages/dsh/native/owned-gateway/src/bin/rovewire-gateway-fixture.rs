@@ -145,16 +145,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .await?;
-    // Installing the runtime makes the Gateway both accept and offer the
-    // optional host_session_v1 capability. Absent a runtime the stock Hello
-    // offer applies and every gated host operation is unsupported.
     let gateway = match host_runtime {
         Some(runtime) => gateway.with_host_session(runtime).await?,
         None => gateway,
     };
-    let gateway = match env::var("ROVEWIRE_R2_BRIDGES").as_deref() {
-        Ok("pi") => gateway.with_r2(&state.join("sessions-r2.db"), false, true)?,
-        Ok(mode @ ("dsh" | "dsh,pi")) => {
+    let gateway = match env::var("ROVEWIRE_TEST_DSH_ADDRESS") {
+        Ok(_) => {
             let token = std::fs::read_to_string(state.join("dsh-token"))?;
             let grants = config
                 .workspaces
@@ -169,10 +165,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             gateway.with_dsh_host(bridge)?.with_r2(
                 &state.join("sessions-r2.db"),
                 true,
-                mode == "dsh,pi",
+                pi_settings.is_some(),
             )?
         }
-        Ok(_) => return Err("invalid session fixture selection".into()),
+        Err(_) if pi_settings.is_some()=>gateway.with_r2(&state.join("sessions-r2.db"),false,true)?,
         Err(_) => gateway,
     };
     // The supervisor owns adapter lifecycle in spawn mode and reachability

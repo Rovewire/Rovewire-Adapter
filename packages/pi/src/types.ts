@@ -33,6 +33,7 @@ export interface PiAgentProfile {
 }
 
 export interface PiSessionSummary {
+  owned?: boolean;
   native_session_id: string;
   workspace_id: string;
   title: string;
@@ -143,6 +144,8 @@ export interface PiEntryMessage {
   toolCallId?: string;
   toolName?: string;
   isError?: boolean;
+  details?: unknown;
+  durationMs?: number;
   stopReason?: string;
   timestamp?: number;
   command?: string;

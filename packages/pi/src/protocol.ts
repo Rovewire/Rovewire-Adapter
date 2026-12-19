@@ -40,13 +40,7 @@ export type HostSessionRequest =
       request_id: string;
       prompt: string;
       profile_json?: string;
-    }
-  | {
-      op: 'submit_attached';
-      session_id: string;
-      request_id: string;
-      prompt: string;
-      attachments: readonly import('./attachments.js').AttachedFile[];
+      attachments?: readonly import('./attachments.js').AttachedFile[];
     }
   | {
       op: 'live';
@@ -127,6 +121,7 @@ export interface HostSessionResponseMap {
       can_create: boolean;
     }>;
     sessions: Array<{
+      owned: boolean;
       native_session_id: string;
       workspace_id: string;
       title: string;
@@ -152,7 +147,6 @@ export interface HostSessionResponseMap {
     gaps: string[];
     outcome?: AttemptOutcome;
   };
-  submit_attached: HostSessionResponseMap['submit'];
   live: HostLive;
   cancel: {
     cancelled: true;
@@ -170,7 +164,8 @@ export type HostSessionResponse =
 export interface LocalFrame {
   token: string;
   peer: string;
-  request: HostSessionRequest;
+  revision: 2;
+  command: HostSessionRequest | { op: 'hello' };
 }
 
 /**

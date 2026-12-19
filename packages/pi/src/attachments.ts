@@ -62,7 +62,7 @@ export async function loadAttachments(stateDir: string, files: readonly Attached
   for (const file of files) {
     if (!file || typeof file.path !== 'string' || typeof file.name !== 'string'
       || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256)
-      || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > MAX_FILE
+      || !Number.isSafeInteger(file.bytes) || file.bytes < 0 || file.bytes > MAX_FILE
       || (!IMAGE_TYPES.has(file.media_type) && file.media_type !== 'application/octet-stream')) {
       throw new HostError('invalid_request', 'Invalid attachment reference');
     }

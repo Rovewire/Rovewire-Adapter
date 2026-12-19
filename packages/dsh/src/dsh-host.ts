@@ -1,3 +1,4 @@
+import { directory } from './dsh-directory.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
@@ -20,7 +21,13 @@ const REQUEST_ID = /^[a-f0-9]{32}$/;
 
 type PromptPart = { type: 'text'; text: string } | { type: 'image'; mediaType: string; data: string; name?: string };
 type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
-type Config = { port: number; tokenFile: string };
+type Config = {
+  port: number;
+  registerDisable?: (disable: () => void) => void;
+  tokenFile: string;
+  /** Isolated profiles can expose a single provider on hosts without a controller catalog. */
+  localCatalog?: Host['sessionController']['modelCatalog'];
+};
 type Workspace = { id: string; path: string; title?: string; sessionIds: string[] };
 type SessionSummary = {
   sessionId: string; cwd?: string; updatedAt: number; running?: boolean;
@@ -71,7 +78,43 @@ function services(host: Host): Services {
     workspaceController: ctx.get('workspaceController'),
   } as Services;
 }
-type Controls = { dialogs: DshInteractions; stop: AbortController };
+// A response or a steer does not transfer the running turn. Only its first
+// native user input can establish ownership. Missing evidence never stops it.
+export class TurnOrigins {
+  private readonly prompts = new Map<string, Set<string>>();
+
+  register(session: string, rpc: string) {
+    const ids = this.prompts.get(session) ?? new Set<string>();
+    ids.add(rpc);
+    this.prompts.set(session, ids);
+  }
+
+  source(session: string, events: Event[]) {
+    const start = events.findLastIndex(e => e.type === 'turn/start' || e.type === 'turn/end');
+    if (events[start]?.type !== 'turn/start') return 'unknown';
+    for (let i = start + 1; i < events.length; i++) {
+      const e = events[i]!;
+      if (e.type !== 'user/message' || !isRecord(e.data) || !isRecord(e.data.source)) continue;
+      const { kind, rpcId } = e.data.source;
+      if (kind !== 'user' && kind !== 'retry') continue;
+      return typeof rpcId === 'string' && this.prompts.get(session)?.has(rpcId) ? 'panel' : 'native';
+    }
+    return 'unknown';
+  }
+
+  stopOwned(host: Services) {
+    for (const sessionId of this.prompts.keys()) {
+      const agent = host.agents?.get(sessionId);
+      if (agent?.status !== 'running' || agent.session.id !== sessionId) continue;
+      const events = agent.session.snapshotEvents(0);
+      if (events.length === agent.session.seq && this.source(sessionId, events) === 'panel') {
+        host.sessionController.cancel?.({ sessionId });
+      }
+    }
+  }
+}
+
+type Controls = { origins: TurnOrigins; localCatalog?: Config['localCatalog']; dialogs: DshInteractions; stop: AbortController };
 
 /** Install into the executor's DSH profile. The local socket accepts only the Gateway's token. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
@@ -84,10 +127,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const windows = new Map<string, DshWindow>();
   const sockets = new Set<Socket>();
   const dialogs = new DshInteractions(id => services(host).agents?.get(id));
-  const controls = { dialogs, stop: new AbortController() };
-  const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>): () => void };
-  const approval = events.on?.('approval/request', dialogs.listen('approval'));
-  const question = events.on?.('user-questions/request', dialogs.listen('question'));
+  const controls = { origins: new TurnOrigins(), dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
+  const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>, prepend?: boolean): () => void };
+  const approval = events.on?.('approval/request', dialogs.listen('approval'), true);
+  const question = events.on?.('user-questions/request', dialogs.listen('question'), true);
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
@@ -96,12 +139,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     void respond(socket, host, token, journal, windows, controls);
   });
   server.maxConnections = 32;
-  ctx.fiber.effect(() => () => {
+  const disable = () => {
+    if (controls.stop.signal.aborted) return;
+    controls.origins.stopOwned(services(host));
     approval?.(); question?.(); dialogs.close(); controls.stop.abort();
     for (const window of windows.values()) window.close();
     for (const socket of sockets) socket.destroy();
     server.close();
-  }, 'rovewire:dsh-host');
+  };
+  config.registerDisable?.(disable);
+  ctx.fiber.effect(() => disable, 'rovewire:dsh-host');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, '127.0.0.1', () => {
@@ -121,10 +168,10 @@ async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSu
     if (supplied.length !== token.length || !timingSafeEqual(token, supplied)) {
       throw new RequestError('authentication', 'DSH adapter authentication failed');
     }
-    if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || !isRecord(input.request)) {
+    if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || input.revision !== 2 || !isRecord(input.command)) {
       throw new RequestError('invalid_request', 'Invalid DSH session request');
     }
-    const body = await dispatch(host, input.peer, input.request, controller.signal, journal, windows, controls);
+    const body = await dispatch(host, input.peer, input.command, controller.signal, journal, windows, controls);
     reply = { status: 'ok', body };
   } catch (error) {
     const hostCode = isRecord(error) ? error.code : undefined;
@@ -184,6 +231,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           const workspace = registered.findLast(w => w.sessionIds.includes(sessionId)) ??
             registered.findLast(w => w.path === observation.header.cwd);
           if ((workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
+          if (controls.stop.signal.aborted) throw new Rejection('grant_denied');
+          if (x.op === 'attempt.retry') controls.origins.register(sessionId, scopedId(peer, x.request_id.replaceAll('-', '')));
           if (x.op === 'interaction.respond') return controls.dialogs.respond(peer, x);
           if (['agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel',
             'attempt.cancel','attempt.retry','session.archive','session.clone','plan.update'].includes(x.op)) {
@@ -215,12 +264,17 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             if (child.sessionId === sessionId || !SESSION_ID.test(child.sessionId)) throw new Rejection('outcome_unknown');
             return { native_session_id: child.sessionId };
           }
+          if (['model.select', 'extension.invoke', 'input.candidates', 'command.invoke'].includes(x.op)) {
+            const current = await host.sessionController.state({ sessionId }, signal);
+            return await directory(host, sessionId, observation.events).invoke(x, signal, current.running);
+          }
           if (x.op === 'model.list') {
-            if (!host.sessionController.modelCatalog) throw new Rejection('unsupported_capability');
+            const readCatalog = host.sessionController.modelCatalog?.bind(host.sessionController) ?? controls.localCatalog;
+            if (!readCatalog) throw new Rejection('unsupported_capability');
             const page = x.body.page ?? '0';
             if (typeof page !== 'string' || !/^(0|[1-9][0-9]{0,6})$/.test(page)) throw new Rejection('stale_cursor');
             const start = Number(page);
-            const catalog = await host.sessionController.modelCatalog();
+            const catalog = await readCatalog();
             const models = catalog.groups.flatMap(g => g.models.map(m => ({
               provider: g.id, model_id: m.id, name: m.name, available: catalog.routableProviders.includes(g.id),
               ...(m.reasoning ? { efforts: m.reasoning.efforts.map(e => ({ id: e.id, name: e.name })),
@@ -231,7 +285,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             return { models: models.slice(start, start + 64), has_more: more, ...(more ? { next: String(start + 64) } : {}),
               failures: catalog.failures.map(f => ({ provider: f.id, code: 'unavailable' })) };
           }
-          if (x.op === 'sync.pull') return page(x, observation.events, event => projectDsh(x.target.binding_id, event));
+          if (x.op === 'sync.pull') return page(x, observation.events, event =>
+            projectDsh(x.target.binding_id, event, x.body.tool_details === true));
           if (x.op === 'live.pull' || x.op === 'live.baseline') {
             const key = JSON.stringify([peer, sessionId, x.target.binding_id]);
             const previous = windows.get(key);
@@ -258,6 +313,14 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               throw error;
             }
           }
+          if (x.op === 'request.lookup') {
+            const { original_request_id: id, intent_digest, mode, client_message_id } = x.body;
+            if (typeof id !== 'string' || typeof intent_digest !== 'string') throw new Rejection('invalid_request');
+            const evidence = await journal.lookup(peer, id.replaceAll('-', ''), sessionId,
+              { binding: x.target.binding_id, intent_digest, mode, client_message_id });
+            if (!evidence.accepted) throw new Rejection('outcome_unknown');
+            return { state: 'queued', mode, receipt_id: id, client_message_id };
+          }
           if (x.op === 'message.submit') {
             const mode = x.body.mode;
             if ((mode !== 'queue' && mode !== 'steer') || !Array.isArray(x.body.content) || !x.body.content.length) throw new Rejection('unsupported_capability');
@@ -272,12 +335,13 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const zone = typeof clientTimeZone === 'string' ? { clientTimeZone } : {};
             const request = x.request_id.replaceAll('-', '');
             const promptId = scopedId(peer, request);
-            // Preserve the legacy plain-text fingerprint across a negotiated route change.
-            const fingerprint = mode === 'steer' ? { mode, content, zone } :
-              content.length === 1 && content[0]?.type === 'text' && clientTimeZone === undefined
-                ? content[0].text : JSON.stringify([content, zone]);
-            const accepted = await journal.submit(peer, request, sessionId, fingerprint, () =>
-              host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal));
+            const fingerprint = x.body.intent_digest === undefined ? { mode, content, zone } :
+              { binding: x.target.binding_id, intent_digest: x.body.intent_digest, mode, client_message_id: x.body.client_message_id };
+            const accepted = await journal.submit(peer, request, sessionId, fingerprint, () => {
+              controls.stop.signal.throwIfAborted();
+              controls.origins.register(sessionId, promptId);
+              return host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal);
+            });
             if (!accepted.accepted) throw new Rejection('unsupported_capability');
             return { state: 'queued', mode, receipt_id: x.request_id, client_message_id: x.body.client_message_id };
           }
@@ -288,7 +352,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             }, signal) : undefined;
             const current = waited?.state ?? await host.sessionController.state({ sessionId }, signal);
             const keys = x.body.keys;
-            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue', 'session.interactions', 'session.controls'].includes(key))) {
+            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue', 'session.model', 'session.permissions', 'session.interactions', 'session.controls'].includes(key))) {
               throw new Rejection('unsupported_capability');
             }
             const requested = (key: string) => !Array.isArray(keys) || keys.includes(key);
@@ -300,7 +364,12 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               result.pending = controls.dialogs.read(peer, x);
             }
             if (Array.isArray(keys) && keys.includes('session.controls')) {
-              result.controls = await controlState(services(host), x, observation.events, signal);
+              const currentControls = await controlState(services(host), x, observation.events, signal);
+              result.controls = currentControls.active_attempt_id
+                ? { ...currentControls, source: controls.origins.source(sessionId, observation.events) } : currentControls;
+            }
+            if (requested('session.model') || requested('session.permissions')) {
+              Object.assign(result, directory(host, sessionId, observation.events).status());
             }
             const projections = result.projections as object[];
             if (!requested('session.state')) projections.length = 0;
@@ -327,15 +396,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
       if (typeof after !== 'number' || !Number.isSafeInteger(after) || after < -1) throw new RequestError('invalid_request', 'Invalid DSH event cursor');
       return read(host, sessionId, after, signal);
     }
-    case 'submit': {
-      const sessionId = identifier(request.session_id, SESSION_ID);
-      if (typeof request.prompt !== 'string' || !request.prompt.trim()) throw new RequestError('invalid_request', 'Enter a text instruction');
-      const requestId = identifier(request.request_id, REQUEST_ID);
-      const prompt = request.prompt;
-      const promptId = scopedId(peer, requestId);
-      return journal.submit(peer, requestId, sessionId, prompt, () =>
-        host.sessionController.prompt({ sessionId, requestId: promptId, content: [{ type: 'text', text: prompt }], mode: 'queue' }, signal));
-    }
+    case 'hello': return { capability: 'host_session_v1_r2', revision: 2 };
     default: throw new RequestError('invalid_request', 'Unsupported DSH session operation');
   }
 }

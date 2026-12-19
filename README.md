@@ -29,21 +29,10 @@ npm --prefix packages/dsh run build
 ```
 
 Run commands in each package's own guide from that package directory.
-For a local Pi archive, run `npm pack` inside `packages/pi` after building.
-Inside `packages/dsh`, use `npm run pack:desktop` for a clean desktop build.
-Plain DSH `npm pack` requires a compiled Android **x86_64** development
-probe and Linux npm, not a Windows or ARM64 substitute.
-See [DSH packaging](packages/dsh/RELEASING.md).
+Both private packages use the shared `packages/session-exchange.ts` source. Build them locally from this checkout.
 
 ## Integration and verification
 
-Host sessions, permissions and data remain with their respective hosts.
-The Pi process exposes a local connector, not a second Gateway. DSH can
-attach to an authenticated Gateway supplied by its host. The experimental
-revision 2 route is still opt-in, not a new default.
-[Migration notes](docs/migration.md) record the original histories, paths
-and application-distribution handoff. [Acceptance checks](docs/acceptance.md)
-separate package smoke tests from a real paired stack and device testing.
+The Gateway authenticates both session connectors. Its only session contract is `host_exchange` with revision 2 and `host_session_v1_r2`. Device file transfer and per-session grants are separate from message admission. Keep native DSH and Pi permissions in force.
 
-The workflows validate builds and archives; none publishes to npm or
-creates a release. The repository and both packages use [Apache-2.0](LICENSE).
+See [local acceptance](docs/acceptance.md). The repository and both packages use [Apache-2.0](LICENSE).
