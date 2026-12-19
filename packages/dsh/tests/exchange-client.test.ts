@@ -247,3 +247,19 @@ test('Pi can receive images and files through one R3 message', async () => {
     { id: '2', type: 'file', resource_id: 'b' },
   ] });
 });
+
+test('a file-first draft keeps text first and preserves order within each media kind', async () => {
+  const host = await attachmentPanel('pi:local', ['text', 'image', 'file'], m => { m.limits.transfer_count = 1; });
+  const file = (id: string) => ({ ...image(1, id), media_type: 'application/octet-stream', name: id + '.txt' });
+  const draft = [file('d'), image(1, 'c'), file('b'), image(1, 'a')];
+  for (const item of draft) await host.chunk(item, item.bytes);
+  await host.submit(draft);
+  assert.deepEqual(host.submits[0]?.body, { client_message_id: 'request', mode: 'start', content: [
+    { id: 'text', type: 'text', text: 'check' },
+    { id: '1', type: 'image', resource_id: 'c' },
+    { id: '2', type: 'image', resource_id: 'a' },
+    { id: '3', type: 'file', resource_id: 'd' },
+    { id: '4', type: 'file', resource_id: 'b' },
+  ] });
+  assert.deepEqual(draft.map(item => item.transfer_id), ['d', 'c', 'b', 'a']);
+});
