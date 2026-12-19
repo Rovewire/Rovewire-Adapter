@@ -26,6 +26,11 @@ try {
   server.once('listening', () => console.log(JSON.stringify({ ready: true, host_ref: install.host, version: install.version })));
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  // Windows terminates on SIGTERM without waiting for the writer or its journal.
+  if (process.channel) {
+    process.once('disconnect', shutdown);
+    process.channel.unref();
+  }
 } catch (error) {
   report(error instanceof Rejection ? error.message : 'invalid_request');
 }

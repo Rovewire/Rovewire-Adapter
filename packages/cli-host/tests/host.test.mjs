@@ -159,6 +159,25 @@ test('live join, writer exclusion, exact cancellation and post-settlement window
   assert.equal((await s.call('live.pull', { epoch: live.epoch, after: '0' })).reason, 'turn_ended');
 });
 
+test('shutdown waits for writer settlement and records an interruption exactly once', async t => {
+  const { calls, open, restart } = rig(t, options => {
+    options.onConversation(randomUUID());
+    options.onText('partial');
+    return new Promise((_, reject) => options.signal.addEventListener('abort', async () => {
+      await setImmediate();
+      reject({ code: 'cancelled' });
+    }, { once: true }));
+  });
+  const session = await open();
+  await session.submit('start');
+  await restart();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, true);
+  const { records } = await session.history();
+  assert.deepEqual(records.map(e => e.payload.status ?? e.payload.role), ['running', 'user', 'interrupted']);
+  assert.equal((await session.call('state.read')).controls.can_submit, true);
+});
+
 test('unknown outcomes fence further turns across restart, retaining the admission', async t => {
   const { calls, open, restart } = rig(t, () => { throw Object.assign(Error('private detail'), { code: 'outcome_unknown' }); });
   const s = await open();

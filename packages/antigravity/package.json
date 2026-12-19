@@ -9,7 +9,7 @@
   },
   "scripts": {
     "test": "npm run build && node --test tests/turn.test.mjs && node --test \"../cli-host/tests/*.test.mjs\"",
-    "test:real": "node --test tests/real.mjs",
+    "test:real": "npm run build && node --test tests/real.mjs ../cli-host/tests/parent.real.mjs",
     "pretypecheck": "node ../prepare.mjs --cli",
     "prebuild": "node ../prepare.mjs --cli",
     "typecheck": "tsc --noEmit -p tsconfig.json",
