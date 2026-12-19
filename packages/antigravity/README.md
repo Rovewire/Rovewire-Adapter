@@ -54,3 +54,16 @@ another request. There is no automatic replay.
 
 Run `npm ci --ignore-scripts` and `npm test` from this directory. The deterministic
 suite uses a local child process and requires no login or model requests.
+
+## Native signed-out check
+
+Run `npm run test:real` as an isolated OS user or inside a container with
+no saved sign-in and no access to the desktop user's keyring. Set
+`ROVEWIRE_AGY_EXE` to the absolute path of the installed CLI. An empty
+`HOME` or `USERPROFILE` isolates files only. The CLI can
+[sign in silently through the OS keyring](https://antigravity.google/docs/install/?tab=cli).
+
+The test checks `agy login --status` in the same environment and working
+directory as the authentication check. It requires the explicit signed-out
+response from agy 1.6.1 and exit code 1. An active session, proxy error or
+unrecognized response stops the test before it sends a prompt.

@@ -3,11 +3,57 @@ import childProcess from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runTurn } from '../index.mjs';
+import { checkVersion, requireSignedOut } from './preflight.mjs';
 
 const fixture = fileURLToPath(new URL('./fixture.mjs', import.meta.url));
 const id = 'e51f1303-b22d-4a22-9757-ffae6eb1e675';
 const prompt = '/continue\n--option "example" 🌕';
 const settings = { executable: 'agy', cwd: process.cwd(), prompt };
+
+const signedOut = "Error: not signed in; run 'agy login' to sign in\n";
+
+test('the signed-out check accepts only an explicit native rejection for the supplied profile', t => {
+  const profile = { executable: 'agy', cwd: 'workspace', env: { HOME: 'profile' } };
+  const probe = t.mock.method(childProcess, 'spawnSync', () => ({ status: 1, stdout: '', stderr: signedOut }));
+  requireSignedOut(profile);
+  assert.equal(probe.mock.callCount(), 1);
+  const [executable, args, options] = probe.mock.calls[0].arguments;
+  assert.equal(executable, profile.executable);
+  assert.deepEqual(args, ['login', '--status']);
+  assert.equal(options.cwd, profile.cwd);
+  assert.equal(options.env, profile.env);
+  assert.equal(options.shell, false);
+  assert.equal(options.windowsHide, true);
+  assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
+});
+
+test('login, proxy, ambiguous and interrupted probes fail without disclosing diagnostics', t => {
+  const probe = t.mock.method(childProcess, 'spawnSync');
+  const expected = /^A verified signed-out agy profile is required\. Use an isolated OS user or container without a saved session\.$/;
+  for (const result of [
+    { status: 0, stdout: 'private account', stderr: '' },
+    { status: 0, stdout: '', stderr: signedOut },
+    { status: 1, stdout: '', stderr: 'credential proxy connection refused' },
+    { status: 1, stdout: '', stderr: '' },
+    { status: 1, stdout: 'private detail', stderr: signedOut },
+    { status: 1, stdout: '', stderr: signedOut + 'private detail' },
+    { status: 1, stdout: '', stderr: signedOut, error: Error('private path') },
+    { status: null, stdout: '', stderr: signedOut, signal: 'SIGKILL' },
+  ]) {
+    probe.mock.mockImplementation(() => result);
+    assert.throws(() => requireSignedOut(settings), { message: expected, actual: false });
+  }
+  probe.mock.mockImplementation(() => { throw Error('private path'); });
+  assert.throws(() => requireSignedOut(settings), { message: expected, actual: false });
+});
+
+test('the native version check never prints unexpected probe output', t => {
+  const probe = t.mock.method(childProcess, 'spawnSync', () => ({ status: 0, stdout: '1.6.1\n' }));
+  assert.equal(checkVersion(settings), '1.6.1');
+  assert.deepEqual(probe.mock.calls[0].arguments[1], ['--version']);
+  probe.mock.mockImplementation(() => ({ status: 0, stdout: 'private path' }));
+  assert.throws(() => checkVersion(settings), { message: 'Expected a native agy 1.x version.', actual: false });
+});
 
 function writer(t, mode) {
   const env = { ...process.env, SCENARIO: mode };
