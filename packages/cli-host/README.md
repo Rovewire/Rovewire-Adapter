@@ -70,5 +70,6 @@ Run `npm run typecheck` and `npm test` inside each package. The default suites
 use isolated local fixtures. For additional native checks, set
 `ROVEWIRE_CLAUDE_EXE` or `ROVEWIRE_AGY_EXE` to the corresponding executable
 and run `npm run test:real` inside its package. The Claude Code check uses
-a loopback Messages service. The Antigravity check verifies the login
-requirement in an empty profile. Neither check exercises a paid model.
+a loopback Messages service. The [Antigravity signed-out check](../antigravity/README.md#native-signed-out-check)
+requires an isolated OS user or container without a saved session. It verifies
+the login status before sending a prompt. Neither check exercises a paid model.
