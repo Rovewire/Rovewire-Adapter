@@ -1,0 +1,49 @@
+# Antigravity turn driver
+
+This module runs one text turn with the official Google Antigravity CLI
+(`agy`, tested with 1.6.1). Use Node 22.19+ on the same system as the CLI.
+The IDE launcher is a separate program. The caller supplies a qualified
+executable, an authorized working directory and an environment for the
+intended native profile. Sign in locally before sending a turn.
+
+```js
+import { runTurn } from './index.mjs';
+
+const options = {
+  executable: process.env.AGY_EXECUTABLE,
+  cwd: process.cwd(),
+  env: process.env,
+  onText: delta => process.stdout.write(delta),
+};
+const first = await runTurn({ ...options, prompt: 'Summarize this workspace.' });
+await runTurn({ ...options, conversationId: first.conversationId, prompt: 'Which tests cover it?' });
+```
+
+Only run the example against a trusted workspace and environment. It sends
+two model requests. Pass a restricted environment when embedding the driver.
+Omitting `env` inherits the parent environment. Keep executable, profile and
+workspace selection under local control.
+
+The caller owns authorization, writer exclusion, durable request tracking and
+R3 publication. This driver launches a private CLI process per turn. It sends
+one user event on stdin, disables slash command expansion and requests native
+review mode for this invocation. Native permission policies still apply.
+A tool that requires interactive approval can be denied in headless mode.
+
+Omit `conversationId` to start a conversation. For continuation, supply the
+exact native ID from the prior turn. The synchronous `onConversation(id)`
+callback receives the verified ID at initialization. `onText(delta)` receives
+response fragments only. Successful results contain `conversationId`, `text`
+and optional `model` and `usage`. Native usage counts can cover earlier turns.
+The final text already includes streamed fragments.
+
+The driver limits input to 64 KiB, each NDJSON event to 1 MiB, stdout to 8 MiB
+and diagnostics to 64 KiB. It requests a 15-minute CLI timeout with a 16-minute
+process deadline. Pass an `AbortSignal` as `signal` to stop the local writer.
+Cancellation implies no rollback of earlier native effects. Errors expose a
+bounded `code` of `invalid_request`, `authentication`, `execution_failed`,
+`cancelled` or `outcome_unknown`. Investigate uncertain turns in the native
+conversation before sending another request. There is no automatic replay.
+
+Run `npm ci --offline` and `npm test` from this directory. The deterministic
+suite uses a local child process and requires no login or model requests.

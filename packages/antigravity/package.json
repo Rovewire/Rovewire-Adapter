@@ -1,0 +1,13 @@
+{
+  "name": "@rovewire-labs/antigravity-rovewire",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test tests/turn.test.mjs"
+  }
+}
