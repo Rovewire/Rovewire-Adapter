@@ -1379,3 +1379,28 @@ test('Pi R2 sync.pull publishes thinking text by default while honoring redacted
   assert.doesNotMatch(raw, /redacted secret/);
   assert.match(raw, /final answer/);
 });
+
+test('combined state and dialog poll uses one validated Pi snapshot', { skip: needsPi }, async t => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory();
+  const host = hostFor(env, factory);
+  t.after(async () => { await host.close(); await rm(env.root, { recursive: true, force: true }); });
+  const { session_id } = await host.create('alice', { workspace_id: 'ws-a', request_id: 'poll-state' });
+  const runtime = factory.lastRuntime!;
+  const snapshot = await runtime.state();
+  Object.assign(runtime, { answer: async () => {} });
+  let reads = 0;
+  runtime.state = async () => ({ ...snapshot, is_streaming: ++reads === 1, message_count: reads, model: 'model-' + reads });
+  const response = await host.exchange('alice', {
+    method: 'host_exchange', revision: 2, op: 'state.read',
+    request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
+    target: { session_id, binding_id: 'poll', workspace_id: 'ws-a' },
+    body: { keys: ['session.state', 'session.interactions'], control_grants: ['interaction.respond'] }
+  }) as { result: { projections: unknown[]; pending: unknown[]; model: { model_id: string } } };
+  assert.equal(reads, 1);
+  assert.deepEqual(response.result.projections, [
+    { key: 'session.state', revision: '1', value: 'busy', freshness: 'authoritative' }
+  ]);
+  assert.equal(response.result.model.model_id, 'model-1');
+  assert.deepEqual(response.result.pending, []);
+});

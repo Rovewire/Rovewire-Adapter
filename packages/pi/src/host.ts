@@ -811,8 +811,7 @@ export class PiHostService {
           }
           const result: Record<string, unknown> = { projections: [], truncated: false };
           if (x.body.keys.includes('session.state')) {
-            const info = await runtime.state();
-            Object.assign(result, state({ ...x, body: {} }, info.is_streaming, String(info.message_count ?? 0)));
+            Object.assign(result, state({ ...x, body: {} }, current.is_streaming, String(current.message_count ?? 0)));
           }
           return { ...result, ...this.observed(runtime, current), pending: dialogs.list(scope, this.activeAttempts.get(session)) };
         }
