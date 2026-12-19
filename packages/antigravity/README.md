@@ -1,4 +1,8 @@
-# Antigravity turn driver
+# Antigravity connector
+
+For Gateway installations, follow the [R3 CLI host setup](../cli-host/README.md). The connector serves text sessions through the local Gateway. The lower-level API below can also be used independently.
+
+## Turn driver
 
 This module runs one text turn with the official Google Antigravity CLI
 (`agy`, tested with 1.6.1). Use Node 22.19+ on the same system as the CLI.
@@ -45,5 +49,5 @@ bounded `code` of `invalid_request`, `authentication`, `execution_failed`,
 `cancelled` or `outcome_unknown`. Investigate uncertain turns in the native
 conversation before sending another request. There is no automatic replay.
 
-Run `npm ci --offline` and `npm test` from this directory. The deterministic
+Run `npm ci --ignore-scripts` and `npm test` from this directory. The deterministic
 suite uses a local child process and requires no login or model requests.

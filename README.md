@@ -1,15 +1,19 @@
 # Rovewire Adapter
 
 First-party host connectors for [Rovewire](https://github.com/Rovewire/Rovewire).
-This repository contains **three independently built packages** implementing the sole **Host Session revision 3 (`host_session_v1_r3`)** contract. The Gateway, Core, and host applications are not bundled into any adapter.
+This repository contains **five independently built packages** implementing the sole **Host Session revision 3 (`host_session_v1_r3`)** contract. The Gateway, Core, and host applications are not bundled into any adapter.
 
 | Package | Role | Entry points |
 | --- | --- | --- |
 | [Pi](packages/pi/README.md) | Exposes native Pi sessions to the local Gateway | `@rovewire-labs/pi-rovewire`, `./protocol`, `pi-rovewire serve` |
 | [DSH](packages/dsh/README.md) | DSH requester, native host, and Cordis integration | `@rovewire-labs/dsh-rovewire`, `./client`, `./dsh-host`, `./package.json`, `cordis.patch.yml` |
 | [Codex](packages/codex/README.md) | Official `codex app-server` connector (Reader + per-session Writer) | `@rovewire-labs/codex-rovewire`, `codex-rovewire` |
+| [Claude Code](packages/claude-code/README.md) | Text sessions through the native Claude Code CLI | `claude-code-rovewire`, `runTurn` |
+| [Antigravity](packages/antigravity/README.md) | Text sessions through the native Antigravity CLI | `antigravity-rovewire`, `runTurn` |
 
 ## Documentation index
+
+- [CLI connector setup](packages/cli-host/README.md) — installation, local grants and session recovery for Claude Code and Antigravity.
 
 - [Contributing guide](CONTRIBUTING.md) — repository layout, per-package build/test workflow, coding rules, and PR checklist.
 - [Adapter authoring guide](docs/adapter-authoring-guide.md) — technical guide for implementing new Host Session R3 adapters (capability manifests, occupancy model, Reader/Writer process lifecycle, bounded live windows, interactions, and verification gates).
@@ -19,7 +23,7 @@ This repository contains **three independently built packages** implementing the
 
 ## Build from a fresh checkout
 
-Use Node 24 for all three packages (Pi also tests Node 22.19.0; DSH also tests Node 22.14.0).
+Use Node 24 for all five packages (Pi also tests Node 22.19.0; DSH also tests Node 22.14.0).
 Run these commands from the repository root. There is no shared install or workspace hoisting: each package owns its dependencies, TypeScript toolchain, and lockfile.
 
 ```sh
@@ -38,9 +42,15 @@ npm --prefix packages/codex ci --ignore-scripts
 npm --prefix packages/codex run typecheck
 npm --prefix packages/codex run build
 npm --prefix packages/codex test
+
+for package in claude-code antigravity; do
+  npm --prefix "packages/$package" ci --ignore-scripts
+  npm --prefix "packages/$package" run typecheck
+  npm --prefix "packages/$package" test
+done
 ```
 
-All three packages generate their local copy of the shared R3 modules (`packages/session-exchange.ts`, `packages/live-window.ts`, `packages/manifest.ts`, `packages/operations.json`, `packages/host-session-r3-{request,response}.schema.json`) via `packages/prepare.mjs` during `pretypecheck` / `prebuild` / `precompile:tests`. Edit the single source files in `packages/`, never the generated copies inside each package.
+All five packages generate their local copy of the shared R3 modules (`packages/session-exchange.ts`, `packages/live-window.ts`, `packages/manifest.ts`, `packages/operations.json`, `packages/host-session-r3-{request,response}.schema.json`) via `packages/prepare.mjs` during `pretypecheck` / `prebuild` / `precompile:tests`. Edit the single source files in `packages/`, never the generated copies inside each package.
 
 ## Integration and verification
 
