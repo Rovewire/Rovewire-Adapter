@@ -1,3 +1,4 @@
+import { registry } from './contract-data.js';
 import { validRequest, summary, type Manifest } from './manifest.js';
 import { createHash } from 'node:crypto';
 
@@ -55,9 +56,20 @@ export function status(capabilities:Manifest,head:string,occupancy:string,write:
       can_cancel:false,can_steer:false,can_respond:false,can_release:false,...controls}};
   return {...info,revision:alias(info)};
 }
+// Route mode is an upper bound. Each host must also verify its own peer,
+// native ownership and attempt before dispatching a mutation.
+export function isWrite(op: string): boolean {
+  return !['R', 'K'].includes(registry[op].kind);
+}
+
 export async function respond(x:LocalExchange,run:()=>object|Promise<object>){
   const header={revision:3,op:x.op,request_id:x.request_id};
-  try{return {...header,result:await run()}}
+  try {
+    if (registry[x.op].target === 'B' && isWrite(x.op) && x.route?.mode !== 'continue') {
+      throw new Rejection('grant_denied');
+    }
+    return {...header,result:await run()};
+  }
   catch(err){
     if(!(err instanceof Rejection))throw err;
     if(err.message==='stale_cursor'&&x.route?.import)return {...header,result:{resync_required:true,reason:'history_reverted',head:'unknown'}};

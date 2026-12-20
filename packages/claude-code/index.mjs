@@ -87,6 +87,9 @@ function transcript({ conversationId: resume, onConversation, onText }, onResult
         onConversation?.(id)
         return
       }
+      // A CLI cache invalidation may precede init. It is neither session
+      // identity nor an acknowledgement. Only init can authorize output.
+      if (!conversationId && message.type === 'system' && message.subtype === 'ui_invalidate') return
       if (!conversationId) throw failure('outcome_unknown')
       if (message.type === 'stream_event' && !message.parent_tool_use_id) {
         const event = message.event

@@ -135,3 +135,16 @@ for (const scenario of ['normal', 'failed-exit', 'stalled-exit']) {
     assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
   })
 }
+
+test('pre-init UI invalidation cannot establish identity or emit text', async t => {
+  intercept(t, 'invalidate')
+  const ids = []
+  const result = await runTurn({ ...turn, onConversation: value => ids.push(value) })
+  assert.deepEqual(ids, [id])
+  assert.equal(result.text, 'aa🧭')
+})
+
+test('pre-init text is still rejected', async t => {
+  intercept(t, 'early-text')
+  await assert.rejects(runTurn(turn), { code: 'outcome_unknown' })
+})

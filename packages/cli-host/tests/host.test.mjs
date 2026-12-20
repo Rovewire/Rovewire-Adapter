@@ -90,6 +90,9 @@ test('catalog and bindings never spawn native writers, cross-peer access stays r
   const read = await open(session, 'read', stranger);
   assert.equal((await read.call('state.read')).controls.can_submit, false);
   await read.submit('forbidden', { error: 'grant_denied' });
+  // Even the creating peer cannot mutate through a downgraded route.
+  await session.submit('blocked', { route: { mode: 'read' }, error: 'grant_denied' });
+  await session.submit('missing', { route: { mode: undefined }, error: 'grant_denied' });
   await session.call('state.read', {}, { peer: stranger, error: 'grant_denied' });
   await send('session.create', { profile: {} }, openTarget, { match: {}, peer: stranger, error: 'grant_denied' });
   await session.call('model.list', {}, { error: 'unsupported_capability' });

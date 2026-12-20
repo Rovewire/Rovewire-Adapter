@@ -68,7 +68,7 @@ async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLi
       observeEvent: async function* () { yield { type: 'ready' }; },
       state: async () => ({ running: false }),
       prompt: async (payload: object) => { prompts.push(payload); return { accepted: true }; },
-      wait: async () => ({ reason: 'input-required', state: { running: true, pendingInput: ['question'] } }),
+      wait: async () => ({ reason: 'input-required', state: { running: false, pendingInput: ['question'] } }),
     },
     logger: () => ({ warn() {} }),
   } as unknown as Context;
@@ -187,7 +187,11 @@ test('R3 DSH keeps interleaved media, deduplicates prompts and returns passive w
   deepStrictEqual((prompts[0] as { content: object[] }).content, [
     content[0], { type: 'image', mediaType: 'image/png', data: 'eA==' }, content[2],
   ]);
-  match(JSON.stringify(await call('state.wait', {after:'0',timeout_ms:15})), /question/);
+  const waiting = JSON.stringify(await call('state.wait', {after:'0',timeout_ms:15}));
+  match(waiting, /question/);
+  match(waiting, /"occupancy":"managed_active"/);
+  match(waiting, /"can_submit":false/);
+  match(waiting, /"can_release":false/);
 });
 
 const imagePart = (id: string) => ({ type: 'image', id, resource_id: 'resource-' + id });
@@ -352,4 +356,15 @@ test('R3 DSH tool details are bounded, explicit and omit host metadata', () => {
     call.data.arguments.command = command;
     match(JSON.stringify(projectDsh('scope', call, true)), /restricted/);
   }
+});
+
+test('R3 read route cannot dispatch a prompt to the shared DSH controller', async t => {
+  const prompts: object[] = [];
+  const host = await startHost([], prompts);
+  t.after(host.close);
+  const request = submit([{ type: 'text', id: 'p', text: 'blocked' }], {});
+  request.exchange.route.mode = 'read';
+  const reply = await host.read(undefined, request);
+  match(JSON.stringify(reply), /grant_denied/);
+  equal(prompts.length, 0);
 });

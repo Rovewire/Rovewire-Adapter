@@ -8,6 +8,16 @@ export interface Channel {
   exited:Promise<void>;
   drain(force?:boolean):void;
 }
+// Only a refusal to acquire the writer proves that no turn was sent.
+// A lock diagnostic after dispatch cannot establish that fact.
+export function rpcFailure(method: string, params: Native, error: Native) {
+  const message = typeof error.message === 'string' ? error.message : '';
+  if (method === 'thread/resume' && typeof params.threadId === 'string' &&
+      (message === 'thread ' + params.threadId + ' already has an active writer' ||
+       /\blocked\b|already in use/i.test(message))) return 'external_locked';
+  return error.code === -32602 ? 'invalid_request' : 'outcome_unknown';
+}
+
 let outstanding=0,buffered=0;
 export class Rpc implements Channel{
   private id=0;
@@ -70,8 +80,7 @@ export class Rpc implements Channel{
         if(!this.pending.delete(id))return;
         outstanding--;
         if(ok)resolve(data);
-        else reject(new Rejection(/locked|already in use/i.test(data.message??'')?'external_locked':
-          data.code===-32602?'invalid_request':'outcome_unknown'));
+        else reject(new Rejection(rpcFailure(method,params,data)));
       };
       outstanding++;this.pending.set(id,finish);
       try{this.send({id,method,params})}catch{finish(false,{})}

@@ -52,11 +52,12 @@ try{
   const opened=await call('session.bind',ws,{native_handle:session.native_handle,mode:'continue'},epoch);
   const b={session_id:opened.session_id,binding_id:opened.binding_id};
   const snapshot=await call('sync.snapshot',b);
-  assert.equal(snapshot.records.filter(v=>v.payload.role==='assistant').length,2);
+  assert.equal(snapshot.records.filter(v=>v.payload.role==='assistant').length,3);
+  assert.match(JSON.stringify(snapshot.records),/native-middle/);
   const info=await call('state.read',b);
   assert.equal(info.occupancy,'external_unknown');
   assert.equal((await call('live.baseline',b)).active,false);
-  const result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'third'}]},
+  const result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'gateway-fourth'}]},
     {profile_epoch:info.profile_epoch,head:info.head});
   assert.ok(result.receipt.turn_id);
   const until=Date.now()+30000;
@@ -64,7 +65,8 @@ try{
   const release=await call('session.release',b,{}, {profile_epoch:info.profile_epoch});
   assert.equal(release.receipt.evidence.kind,'process_exit');
   const history=await call('history.page',b);
-  assert.equal(history.records.filter(v=>v.payload.role==='assistant').length,3);
+  assert.equal(history.records.filter(v=>v.payload.role==='assistant').length,4);
+  assert.match(JSON.stringify(history.records),/gateway-fourth/);
   assert.ok((await call('request.lookup',{}, {original_request_id:result.receipt.receipt_id})).found);
   send({done:true});
 }finally{

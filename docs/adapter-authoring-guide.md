@@ -30,21 +30,77 @@ Adapters must **never** bypass Core authorization, fabricate capabilities the ho
 
 ---
 
-## 3. Process lifecycle patterns: choosing Reader / Writer vs. host-native model
+## 3. Reader and Writer lifecycle
 
-Match your adapter's process model to how the native host manages locks and memory:
+A Reader observes a session. A Writer owns the authority to change one session. These
+roles can run inside the same controller, in separate processes or as a journal
+reader and a single-turn CLI. Choose the implementation that preserves the
+native host's ownership rules.
 
-### Pattern A: Resident Read-Only Reader + Ephemeral Per-Session Writer (Recommended for lock-scoped or CLI-backed hosts such as Codex, Pi, and Claude Code)
+### 3.1 Dispatch rules
 
-- **Resident Reader:** A single lightweight read-only process (or direct safe read-only parser where the host's file format is public and stable) handling `catalog.list`, `history.page`, `model.list`, and `permission.list`. It must **never** acquire native writer locks or resume writable sessions.
-- **Ephemeral Per-Session Writer:** Spawned strictly on explicit write intent (`session.create`, `message.submit`, interaction response, control mutation) and scoped to **one** native session.
-  - **Failure isolation:** One stalled or crashed turn cannot disrupt sibling sessions.
-  - **Interaction & queue protection:** Never start an idle recycle timer while a turn is active, an approval/user-input interaction is open, or a pending queue exists. Never evict an active or waiting writer to satisfy concurrency caps.
-  - **Clean handback:** After a short idle cooling period (for example, 9 seconds in Codex) or immediately upon `session.release`, drain and wait for **actual process exit** before reporting lock release. Never treat a protocol-level `unsubscribe` as lock release unless verified on the target host.
+1. Classify the operation with the R3 registry in [session-exchange.ts](../packages/session-exchange.ts).
+   A binding operation of kind `R` or `K` may read or acknowledge a cursor.
+   All other binding operations require a trusted `continue` route. A missing
+   mode or a read route must fail with `grant_denied` and `effect: none`
+   before entering the host handler. Create and bind use workspace grants.
+2. A continue route alone grants no authority. Verify the peer, binding,
+   workspace, native session, expected revision and applicable attempt or
+   interaction. Recheck after asynchronous acquisition. The Gateway supplies
+   the internal route. Never accept that route from an unauthenticated client.
+3. Opening the catalog, paging history, reading state or looking up a request
+   must never start a writable native process. A read may borrow an existing
+   runtime under its existing grants. It must leave ownership unchanged.
+   Report unavailable metadata when a safe read source is absent.
+4. Serialize competing starts per native session and storage domain. Preserve
+   native ownership across aliases. Reject excess work before dispatch.
+   Do not evict active writers or claim an external lock based on a file name.
+5. A tab disconnect detaches its view. It does not cancel work or hand back
+   a session. A connector shutdown must stop only its own processes.
 
-### Pattern B: Shared Controller Attachment (For native daemon/controller hosts such as DSH)
+### 3.2 Host implementations
 
-- When the host natively multiplexes sessions inside one controller runtime, do not artificially fork redundant OS processes per session. Instead, preserve the same **read/write discipline**: catalog and history reads must not wake an idle live agent, and write/live controls activate only on explicit user action.
+| Host | Reader | Writer and return to idle |
+| --- | --- | --- |
+| [Codex](../packages/codex/src/host.ts) | One lazy, allowlisted app-server Reader per resolved home in the connector process. It cannot resume a thread. | Separate app-server per thread. Reuse an idle writer for nine seconds or release explicitly. Three slots per pool and four per process. A slot is reclaimed on process exit. |
+| [Pi](../packages/pi/src/host.ts) | Session discovery and JSONL projection. An existing RPC can answer live questions. | A continue open may acquire an adapter lease. Creation, explicit resume and authorized mutations can open a per-session RPC. After nine idle seconds, verify the durable leaf, close the child and release the lease. |
+| [DSH](../packages/dsh/src/dsh-host.ts) | Observe through the native query service and controller. | Keep the shared controller. Route mutations to the addressed session. Pending input or queued work keeps the session occupied even between turns. Never terminate the controller to release one session. |
+| [Claude Code and Antigravity](../packages/cli-host/host.ts) | Read the installation journal. Only locally registered conversations are visible. | Reserve the turn durably before starting a fresh CLI. Resume with the exact recorded conversation ID. Require matching output and clean exit. Allow one active writer per session and four per installation. |
+
+Pi's command completion returns no live commands when the RPC is absent.
+A cold `model.list` returns `unsupported_capability`. An authorized explicit
+`session.resume` can reopen the RPC. Pi's idle cleanup is internal and does
+not advertise R3 `session.release`. Its lease protects cooperating processes
+using the same state directory. An unrelated terminal may still own the file.
+Keep unmanaged sessions read-only until exclusive continuation is established.
+
+### 3.3 Safe retirement and handoff
+
+- A writer is eligible only after dispatch has finished and there is no active
+  turn, pending interaction, queued input or unresolved write. For Pi, also
+  verify that compaction has stopped and the native leaf matches the durable
+  file for the expected session and workspace. A fresh Pi session can lack
+  a file until its first turn. Keep that runtime available.
+- Recheck the runtime identity and timer after asynchronous observations.
+  A new write invalidates an older retirement check. Once draining starts,
+  exclude new writes until exit. A failed close must retain the lease.
+- Only advertise explicit release with native evidence. For Codex,
+  `completed` requires `process_exit`. A timeout with an `accepted` receipt
+  still needs confirmation. A completed release proves that our writer exited.
+  Another application may have acquired the thread immediately.
+- Resume the original thread under the same home, workspace and provider.
+  Refresh its head before sending. A rejected resume with a verified active
+  writer can report `external_locked` with no effect. Preserve the draft on
+  refusal or revision conflict. If a dispatched turn loses its receipt, keep
+  the outcome unknown and use request lookup. Never retry automatically.
+
+### 3.4 Required lifecycle tests
+
+Use [local acceptance](acceptance.md) to exercise each supported implementation.
+Check the call count or process identity before and after passive reads, reject
+mutations on downgraded routes, race a new write against retirement and verify
+recovery after exit. Distinguish native processes with loopback responses,
+fixture-only tests, real Gateway runs and desktop UI acceptance in every report.
 
 ---
 

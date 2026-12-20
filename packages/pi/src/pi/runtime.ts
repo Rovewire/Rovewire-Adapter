@@ -146,7 +146,10 @@ export class RpcPiRuntime implements PiRuntime {
   }
 
   async close(): Promise<void> {
-    await this.process.close();
+    const exit = await this.process.close();
+    if (exit.code === null && exit.signal === null) {
+      throw new HostError('outcome_unknown', 'Pi exit has not been confirmed');
+    }
   }
 
   async nativeSessionId(): Promise<string> {

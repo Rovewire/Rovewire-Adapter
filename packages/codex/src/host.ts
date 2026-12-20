@@ -1,10 +1,9 @@
 import {Changes} from './changes.js';
 import {join,relative,isAbsolute} from 'node:path';
 import {realpathSync} from 'node:fs';
-import {registry} from './contract-data.js';
 import {manifest,lanes,reads,resources,summary} from './manifest.js';
 import {TurnWindow,Windows,idle} from './live-window.js';
-import {alias,entry,exchange,receipt,Rejection,respond,status,type LocalExchange} from './session-exchange.js';
+import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,type LocalExchange} from './session-exchange.js';
 import {head,history,importPage} from './history.js';
 import {model,models} from './models.js';
 import {select,policy,presets} from './permissions.js';
@@ -56,7 +55,7 @@ export class Host{
       }
       if(!this.capabilities.operations[op]?.enabled)throw new Rejection('unsupported_capability');
       if(x.if_match&&x.if_match.profile_epoch!==this.capabilities.profile_epoch)throw new Rejection('stale_revision');
-      const write=!['R','K'].includes(registry[op].kind);
+      const write=isWrite(op);
       if(this.inconsistent&&write)throw new Rejection('catalog_inconsistent');
       const run=()=>this.run(peer,x,write);
       return write?this.journal.execute(peer,x,run):run();
