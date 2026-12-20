@@ -97,7 +97,9 @@ test('installed Claude Code streams, resumes, handles 401 and closes on cancella
   assert.equal(second.text, 'answer 2')
   assert.equal(second.usage.output_tokens, 3)
   assert.equal(requests.length, 2)
-  const history = requests[1].messages
+  // Native system context may be inserted between resumed messages.
+  // Check every conversational role and its position, including duplicates.
+  const history = requests[1].messages.filter(message => message.role !== 'system')
   assert.deepEqual(history.map(m => m.role), ['user', 'assistant', 'user'])
   for (const [i, text] of ['first test', first.text, 'second test'].entries()) {
     assert.ok(JSON.stringify(history[i].content).includes(text))

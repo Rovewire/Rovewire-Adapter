@@ -425,7 +425,11 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const attempt=info.active_attempt_id;
             const q=readQueue(x.target.binding_id,current);
             const write=x.route?.mode==='continue';
-            return status(caps,head,current.running?'managed_active':'detached_idle',write,{
+            // A controller may pause its loop while waiting for input or
+            // between queued turns. Neither interval admits a new start.
+            const occupied = current.running || pending.length > 0 || kinds.length > 0 ||
+              (Array.isArray(q.queue) && q.queue.length > 0);
+            return status(caps,head,occupied?'managed_active':'detached_idle',write,{
               ...metadata(directory(host,sessionId,observation.events)),...(info.plan?{plan:info.plan}:{}),
               pending_interactions_summary:pending.length?summary(pending):summary(kinds.map(kind=>({kind})),!kinds.length,!!kinds.length),
               queue:{status:q.queue?'current':'unknown',queue_revision:q.queue_proof??'unknown',persistence:'ephemeral',

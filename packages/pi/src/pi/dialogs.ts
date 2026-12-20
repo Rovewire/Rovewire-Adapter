@@ -35,6 +35,8 @@ export class PiDialogs {
     for (const [key, item] of this.open) if (item.until <= Date.now() || item.attempt !== attempt) this.open.delete(key);
   }
 
+  get pending() { return this.open.size > 0; }
+
   list(scope: string, attempt?: string) {
     this.prune(attempt);
     return [...this.open.values()].map(d => {

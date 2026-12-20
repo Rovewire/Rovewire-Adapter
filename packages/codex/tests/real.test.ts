@@ -9,7 +9,7 @@ import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {Host,qualify,discover} from '../src/index.js';
 import {validReply} from '../src/manifest.js';
-import type {Native} from '../src/rpc.js';
+import {Rpc,type Native} from '../src/rpc.js';
 const root=process.env.ROVEWIRE_CODEX_TEST_ROOT;
 test('isolated native stdio, two writer generations on a loopback Responses fixture',{skip:!root,timeout:120000},async t=>{
   const dir=mkdtempSync(join(root!,'rovewire-'));
@@ -62,7 +62,7 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
   route={session:opened.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'};
   for(let i=0;i<2;i++){
     const before=await call('state.read');
-    const result=await call('message.submit',{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:'test'}]},{head:before.head});
+    const result=await call('message.submit',{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:i===0?'adapter-first':'adapter-last'}]},{head:before.head});
     assert.ok(result.receipt.turn_id);
     const writer=host.domain.pool.members.get(opened.session_id)!;
     const feed=host.domain.feeds.get(writer)!;
@@ -73,8 +73,52 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
     route.import=true;
     const page=await call('history.page');
     delete route.import;
-    assert.equal(page.records.filter((r:Native)=>r.payload.role==='assistant').length,i+1);
+    assert.equal(host.domain.pool.size,0);
+    assert.equal(page.records.filter((r:Native)=>r.payload.role==='assistant').length,i===0?1:3);
     assert.match(JSON.stringify(page.records),/isolated response/);
+    if (i===1) {
+      const history=JSON.stringify(page.records);
+      for (const marker of ['adapter-first','native-middle','adapter-last']) {
+        assert.equal(history.split(marker).length,2,marker);
+      }
+      continue;
+    }
+
+    // An independent app-server stands in for a second native writer.
+    // Keep the original Reader alive for the entire round trip.
+    const stale=(await call('state.read')).head;
+    let finish!:(event:Native)=>void;
+    const completed=new Promise<Native>(resolve=>{finish=resolve});
+    const other=new Rpc(install,(method,p)=>{if(method==='turn/completed')finish(p)});
+    const submit=(head:string):Promise<Native>=>host.exchange(peer,{
+      method:'host_exchange',revision:3,request_id:randomUUID(),op:'message.submit',target,route,
+      body:{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:'blocked'}]},
+      if_match:{profile_epoch:host.capabilities.profile_epoch,head}
+    }) as Promise<Native>;
+    try {
+      await other.initialize();
+      const threadId=opened.session_id;
+      const native=await other.call('thread/resume',{threadId});
+      assert.equal(native.thread.id,threadId);
+      assert.match(JSON.stringify(native.thread),/adapter-first/);
+      const started=await other.call('turn/start',{threadId,input:[{type:'text',text:'native-middle'}]});
+      const event=await completed;
+      assert.equal(event.turn.id,started.turn.id);
+      assert.equal(event.turn.status,'completed');
+      const current=await call('state.read');
+      assert.notEqual(current.head,stale);
+      assert.equal(current.occupancy,'external_unknown');
+      assert.equal(host.domain.pool.size,0);
+      const blocked=await submit(current.head);
+      assert.equal(blocked.error?.code,'external_locked');
+      assert.equal(blocked.error?.effect,'none');
+      await host.domain.pool.members.get(threadId)?.rpc.exited;
+    } finally {
+      other.drain();
+      await other.exited;
+    }
+    assert.equal((await submit(stale)).error?.code,'stale_revision');
+    assert.equal(host.domain.pool.size,0);
   }
 
   if(process.env.ROVEWIRE_GATEWAY_TEST_BASE)await t.test('R3 paired requester to Codex through real Gateway',async()=>{await gateway(host,process.env.ROVEWIRE_GATEWAY_TEST_BASE!);assert.ok(tally.has('session.release'))});
@@ -84,7 +128,9 @@ async function gateway(host:Host,base:string){
   const {createInterface}=await import('node:readline');
   const {serve}=await import('../src/server.js');
   const {connect}=await import('node:net');
-  const child=cp.spawn('wsl.exe',['-d','Ubuntu','--cd',base+'/../../.worktree/codex-r3/Rovewire-Adapter/packages/codex','--','node','tests/gateway.mjs',base],{windowsHide:true,stdio:['pipe','pipe','inherit']});
+  const directory=process.env.ROVEWIRE_GATEWAY_TEST_PACKAGE;
+  assert.ok(directory?.startsWith('/'),'Set ROVEWIRE_GATEWAY_TEST_PACKAGE to the matching WSL Codex package directory');
+  const child=cp.spawn('wsl.exe',['-d','Ubuntu','--cd',directory!,'--','node','tests/gateway.mjs',base],{windowsHide:true,stdio:['pipe','pipe','inherit']});
   const done=once(child,'exit');
   let completed=false;
   let server:ReturnType<typeof serve>|undefined;

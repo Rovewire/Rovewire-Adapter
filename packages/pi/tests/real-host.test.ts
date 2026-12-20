@@ -263,6 +263,24 @@ test(
     assert.match(JSON.stringify(await r3('live.baseline',{})),/"active":false/);
     const projectedAfterFirst = await host.read('desktop', opened.session_id, 0, 256);
     assert.doesNotMatch(JSON.stringify(projectedAfterFirst.events), /ATTACHMENT_TEXT_FROM_VERIFIED_DISK/);
+    // A cold catalog, history or model query cannot restart a writer.
+    const release = host.releaseIdle.bind(host);
+    const retired = new Promise<boolean>((resolve, reject) => {
+      t.mock.method(host, 'releaseIdle', async (id: string) => {
+        const work = release(id);
+        if (id === opened.session_id) work.then(resolve, reject);
+        return work;
+      });
+    });
+    assert.equal(await retired, true);
+    assert.equal(host.runtimeStatus().open_sessions, 0);
+    const beforeColdRead = mock.requestCount;
+    await host.catalog('desktop');
+    await host.read('desktop', opened.session_id, 0, 256);
+    assert.match(JSON.stringify(await r3('model.list', {})), /unsupported_capability/);
+    assert.deepEqual(await host.inputCandidates('desktop', opened.session_id, 'command', ''), []);
+    assert.equal(host.runtimeStatus().open_sessions, 0);
+    assert.equal(mock.requestCount, beforeColdRead);
     const second = await host.submit(
       'desktop',
       opened.session_id,

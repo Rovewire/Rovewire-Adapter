@@ -5,7 +5,7 @@ import { Journal, type Decision, type Session } from './journal.js';
 import { idle, TurnWindow } from './live-window.js';
 import { lanes, manifest, reads } from './manifest.js';
 import {
-  alias, entry, exchange, receipt, Rejection, respond, row, status,
+  alias, entry, exchange, isWrite, receipt, Rejection, respond, row, status,
   type LocalExchange, type Row,
 } from './session-exchange.js';
 
@@ -77,7 +77,7 @@ export class Host {
       const ws = this.workspace(peer, workspace);
       const open = op === 'session.create' || op === 'session.bind';
       const write = open ? op === 'session.create' || body.mode === 'continue'
-        : op === 'message.submit' || op === 'attempt.cancel';
+        : isWrite(op);
       if (write && !ws.write.includes(peer) || op === 'session.create' && !ws.create.includes(peer)) {
         throw new Rejection('grant_denied');
       }

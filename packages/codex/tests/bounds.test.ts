@@ -11,11 +11,12 @@ import {validReply,validRequest,valid,manifest,reads} from '../src/manifest.js';
 import {responses} from '../src/contract-data.js';
 import {versionOf,checkStore,questions} from '../src/compatibility.js';
 import {discover} from '../src/discovery.js';
-import {exchange,type LocalExchange} from '../src/session-exchange.js';
+import {exchange,respond,type LocalExchange} from '../src/session-exchange.js';
 import {project} from '../src/projection.js';
 import {Changes} from '../src/changes.js';
 import {select} from '../src/permissions.js';
 import {models} from '../src/models.js';
+import {rpcFailure} from '../src/rpc.js';
 import type {Native,Channel} from '../src/rpc.js';
 const size=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
 const fixtures=JSON.parse(readFileSync('../contract-fixtures.json','utf8'));
@@ -165,4 +166,26 @@ test('safe projection, no cold interrupted, change cursors use scalar boundaries
   const request={...x,op:'changes.diff',body:{turn_id:'turn',change_id:summary.change_id,max_bytes:5}};
   assert.equal((changes.read(request) as Native).diff,'😀t');
   assert.throws(()=>changes.read({...request,body:{...request.body,offset:'1'}}));
+});
+
+test('only a matching resume refusal establishes an external writer before dispatch', () => {
+  const error = { code: -32600, message: 'thread a already has an active writer' };
+  assert.equal(rpcFailure('thread/resume', {threadId:'a'}, error), 'external_locked');
+  assert.equal(rpcFailure('thread/resume', {threadId:'b'}, error), 'outcome_unknown');
+  assert.equal(rpcFailure('turn/start', {threadId:'a'}, error), 'outcome_unknown');
+  assert.equal(rpcFailure('turn/start', {}, {message:'database locked'}), 'outcome_unknown');
+});
+
+test('read routes cannot dispatch binding writes, including claims and resource writes', async () => {
+  for (const op of ['message.submit','session.release','attempt.cancel','interaction.claim',
+    'interaction.respond','resource.write','model.select','session.resume']) {
+    const fixture = fixtures.find((v:Native) => v.request.op === op);
+    for (const mode of [undefined, 'read']) {
+      const x = exchange({...fixture.request, route:{mode}});
+      const reply = await respond(x, () => assert.fail('dispatched ' + op));
+      assert.ok('error' in reply);
+      assert.equal(reply.error.code, 'grant_denied', op);
+      assert.equal(reply.error?.effect, 'none', op);
+    }
+  }
 });

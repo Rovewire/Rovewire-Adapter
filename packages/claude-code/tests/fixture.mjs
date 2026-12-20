@@ -22,6 +22,8 @@ if (scenario === 'hang') {
   process.on('SIGTERM', () => {})
   new MessageChannel().port1.on('message', () => {})
 }
+if (scenario === 'invalidate') out({ type: 'system', subtype: 'ui_invalidate' })
+if (scenario === 'early-text') out(delta('early'))
 out({
   type: 'system', subtype: 'init', model: 'test-model',
   session_id: scenario === 'wrong-init' ? other : id,
@@ -30,6 +32,7 @@ out({
   mcp_servers: scenario === 'mcp' ? [{}] : [],
 })
 switch (scenario) {
+  case 'invalidate':
   case 'normal':
     out({ ...delta('hidden'), parent_tool_use_id: 'child' })
     out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'hidden' } } })

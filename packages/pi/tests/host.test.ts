@@ -474,6 +474,7 @@ test(
     );
     const result = await pending;
     assert.equal(result.outcome, 'outcome_unknown');
+    assert.equal(await host.releaseIdle(sessionId), false);
 
     const record = await host.lookup('alice', sessionId, 'req-unknown');
     assert.equal((record as RequestRecord).state, 'outcome_unknown');
@@ -1401,4 +1402,49 @@ test('combined state and dialog poll uses one validated Pi snapshot', { skip: ne
   assert.equal(response.result.state,'busy');
   assert.equal(response.result.model.model_id, 'model-1');
   assert.deepEqual(response.result.pending, []);
+});
+
+test('Pi idle retirement respects queue, compaction, route authority and runtime identity', {skip: needsPi}, async t => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({ sessionId: env.sessionId, entries: syntheticEntries() });
+  const host = hostFor(env, factory);
+  t.after(async () => { await host.close(); await rm(env.root, {recursive: true, force: true}); });
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
+  const resume = (mode: string) => host.exchange('alice', {
+    method: 'host_exchange', revision: 3, op: 'session.resume',
+    request_id: '6b968cd8-2440-43dd-8f98-25202035200c',
+    target: { session_id: sessionId, binding_id: 'test' }, route: {workspace_id: 'ws-a', mode},
+    if_match: {profile_epoch: host.capabilities().profile_epoch}, body: {}
+  });
+  assert.match(JSON.stringify(await resume('read')), /grant_denied/);
+  assert.equal(factory.calls.length, 0);
+  assert.match(JSON.stringify(await resume('continue')), /managed_cooling/);
+  const runtime = factory.lastRuntime!;
+  const info = await runtime.state();
+  runtime.state = async () => ({ ...info, is_compacting: true });
+  assert.equal(await host.releaseIdle(sessionId), false);
+  runtime.state = async () => ({ ...info, pending_message_count: 1 });
+  assert.equal(await host.releaseIdle(sessionId), false);
+  runtime.state = async () => info;
+  runtime.emit({type:'queue_update', steering:['pending'], followUp:[]});
+  assert.equal(await host.releaseIdle(sessionId), false);
+  runtime.emit({type:'queue_update', steering:[], followUp:[]});
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const pending = deferred();
+  const entered = deferred();
+  runtime.state = async () => { entered.resolve(); await pending.promise; return info; };
+  const retirement = host.releaseIdle(sessionId);
+  await entered.promise;
+  runtime.state = async () => info;
+  await resume('continue');
+  pending.resolve();
+  assert.equal(await retirement, false, 'a stale timer cannot retire the reused writer');
+  assert.equal(runtime.closeCalls, 0);
+  assert.equal(await host.releaseIdle(sessionId), true);
+  assert.equal(runtime.closeCalls, 1);
+  assert.equal(host.runtimeStatus().open_sessions, 0);
 });

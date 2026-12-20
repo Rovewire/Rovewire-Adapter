@@ -7,7 +7,7 @@ function effective(s?:PiSessionState){
 }
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
-import { alias, exchange, page, respond, row, receipt, entry, status, Rejection } from './session-exchange.js';
+import { alias, exchange, isWrite, page, respond, row, receipt, entry, status, Rejection } from './session-exchange.js';
 import { projectPi } from './pi-exchange.js';
 import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
@@ -227,6 +227,10 @@ export class PiHostService {
   private readonly inflightSubmits = new Set<Promise<unknown>>();
   private readonly runtimeOpens = new Map<string, Promise<PiRuntime>>();
   private readonly runtimeProfiles = new Map<string, string>();
+  private readonly cooling = new Map<string, NodeJS.Timeout>();
+  private readonly users = new Map<string, number>();
+  private readonly drains = new Map<string, Promise<void>>();
+  private readonly uncertain = new WeakSet<PiRuntime>();
   private readonly leasedSessions = new Set<string>();
   private readonly openFlights = new Map<string, Promise<OpenResult>>();
   private readonly createFlights = new Map<
@@ -293,8 +297,9 @@ export class PiHostService {
       const list = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
       for (const info of list) {
         const sessionId = this.localSessionId(workspace.id, info.id);
-        const runtime = this.runtimes.get(sessionId);
-        let busy = false;
+        using use = this.drains.has(sessionId) ? undefined : this.hold(sessionId, false);
+        const runtime = use && this.runtimes.get(sessionId);
+        let busy = this.drains.has(sessionId);
         if (runtime) {
           try {
             busy = (await runtime.state()).is_streaming;
@@ -331,9 +336,10 @@ export class PiHostService {
         .filter((candidate) => candidate.label.toLowerCase().includes(search) || candidate.id.toLowerCase().includes(search))
         .slice(0, 50);
     }
-    await this.ensureWriteLease(binding);
-    const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, workspace.id);
-    const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+    // A completion query must never acquire a lease or start a CLI.
+    using use = this.hold(sessionId, false);
+    const runtime = this.runtimes.get(sessionId);
+    if (!runtime) return [];
     const commands = await runtime.commands?.() ?? [];
     return commands.filter((command) => command.name.toLowerCase().includes(search)).slice(0, 50)
       .map((command) => ({
@@ -411,6 +417,7 @@ export class PiHostService {
       throw new HostError('grant_denied', 'session belongs to a different workspace');
     }
     const sessionId = this.localSessionId(workspace.id, request.native_session_id);
+    using use = this.hold(sessionId, mode === 'continue');
     let binding = await this.loadBinding(sessionId);
     if (mode === 'continue' && binding?.write_peer !== undefined && binding.write_peer !== peer) {
       throw new HostError('grant_denied', 'another peer owns continuation of this session');
@@ -685,6 +692,7 @@ export class PiHostService {
     if (!Number.isFinite(after) || after < 0) {
       throw new HostError('invalid_request', 'after cursor must be a non-negative integer');
     }
+    using use = this.hold(sessionId, false);
     const binding = await this.requireBinding(peer, sessionId);
     const file = await readSessionFile(binding.session_file);
     if (file.header.id !== binding.native_session_id) {
@@ -784,6 +792,8 @@ export class PiHostService {
       if(x.op==='host.describe')return {hosts:[caps],failures:[]};
       if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
       const session = x.target.session_id;
+      if (this.drains.has(session)) throw new Rejection('release_pending');
+      using use = this.hold(session, isWrite(x.op));
       const binding = await this.requireBinding(peer, session);
       if (binding.workspace_id !== x.target.workspace_id) throw new Rejection('grant_denied');
       const writable=binding.write_peer===peer&&x.route?.mode==='continue'&&this.canContinue(peer,this.workspaceById(binding.workspace_id));
@@ -796,7 +806,11 @@ export class PiHostService {
       }
       if(x.op==='command.invoke'){
         const name=String(x.body.command_id);
-        if(!writable||!(await this.inputCandidates(peer,session,'command',name)).some(c=>c.id===name))throw new Rejection('grant_denied');
+        if (!writable) throw new Rejection('grant_denied');
+        const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, binding.workspace_id);
+        await this.ensureWriteLease(binding);
+        await this.ensureRuntime(binding, profile.profile, profile.digest);
+        if(!(await this.inputCandidates(peer,session,'command',name)).some(c=>c.id===name))throw new Rejection('grant_denied');
         const result=await this.submit(peer,session,x.request_id,('/'+name+' '+String(x.body.arguments)).trim(),undefined);
         if(result.state!=='completed')throw new Rejection('outcome_unknown');
         return {receipt:receipt(x),command_id:name};
@@ -820,9 +834,11 @@ export class PiHostService {
           return {pending:list};
         }
         const q=runtime&&info?this.queues.get(runtime)?.view(info.pending_message_count):undefined;
-        const busy=info?.is_streaming||info?.is_compacting||!!attempt;
+        const busy=info?.is_streaming||info?.is_compacting||!!attempt||!!pending.length||!!info?.pending_message_count;
         const control=!!attempt&&writable;
-        return status(caps,String(info?.message_count??0),busy?'managed_active':runtime?'detached_idle':'external_unknown',writable,
+        const uncertain = !!runtime && this.uncertain.has(runtime);
+        const occupancy = busy ? 'managed_active' : runtime && !uncertain ? 'managed_cooling' : 'external_unknown';
+        return status(caps,String(info?.message_count??0),occupancy,writable && !uncertain,
           {pending_interactions_summary:summary(pending),model:effective(info),
            ...(Array.isArray(x.body.keys)&&x.body.keys.includes('session.interactions')?{pending:writable?pending:[]}:{}),
            queue:{status:writable?q?.queue_status??'inactive':'restricted',queue_revision:q?.queue_revision??'0',persistence:'ephemeral',
@@ -861,7 +877,8 @@ export class PiHostService {
         if (!dialogs || !runtime.answer) throw new Rejection('unsupported_capability');
         if(!row(x.body.answer)||x.body.claim_id!==undefined||x.if_match?.interaction_revision!==x.body.revision)throw new Rejection('stale_revision');
         const input = dialogs.take(scope, attempt, {...x,body:{...x.body,...x.body.answer}});
-        try { await runtime.answer(input); } catch { throw new Rejection('outcome_unknown'); }
+        try { await runtime.answer(input); }
+        catch { this.uncertain.add(runtime); throw new Rejection('outcome_unknown'); }
         return { receipt: { receipt_id: x.request_id, state: 'accepted', effect:'admitted', entity_id: x.body.interaction_id } };
       }
       if (x.op === 'message.submit') {
@@ -883,8 +900,12 @@ export class PiHostService {
         if (current.session_id !== binding.native_session_id || !current.is_streaming || current.is_compacting ||
             runtime !== this.runtimes.get(session) || attempt !== this.activeAttempts.get(session) ||
             runtime.settlementCount() !== this.attemptSettleBaselines.get(session)) throw new Rejection('stale_revision');
-        const result = await runtime.queue(mode, blocks[0].text).catch(() => { throw new Rejection('outcome_unknown'); });
+        const result = await runtime.queue(mode, blocks[0].text).catch(() => {
+          this.uncertain.add(runtime);
+          throw new Rejection('outcome_unknown');
+        });
         if (!row(result) || (result.disposition !== 'queued' && result.disposition !== 'handled')) {
+          this.uncertain.add(runtime);
           throw new Rejection('outcome_unknown');
         }
         const pending = this.queues.get(runtime)?.view(0);
@@ -918,8 +939,14 @@ export class PiHostService {
         const offset = x.body.page ?? '0';
         if (typeof offset !== 'string' || !/^(0|[1-9][0-9]{0,6})$/.test(offset)) throw new Rejection('stale_cursor');
         const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, workspace.id);
-        await this.ensureWriteLease(binding);
-        const runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+        let runtime = this.runtimes.get(session);
+        if (x.op === 'model.list') {
+          // Pi exposes the effective model directory through an open RPC only.
+          if (!runtime) throw new Rejection('unsupported_capability');
+        } else {
+          await this.ensureWriteLease(binding);
+          runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+        }
         let current = await runtime.state();
         if (current.session_id !== binding.native_session_id) throw new Rejection('grant_denied');
         if(model&&effective(current).revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
@@ -985,11 +1012,14 @@ export class PiHostService {
                 (row(model) && (current.provider !== model.provider || current.model !== model.model_id))) {
               throw new Rejection('outcome_unknown');
             }
+          } catch (error) {
+            if (error instanceof Rejection && error.message === 'outcome_unknown') this.uncertain.add(runtime);
+            throw error;
           } finally { this.managing.delete(session); }
         }
         if(x.op==='session.rename')return {receipt:receipt(x),title};
         if(x.op==='session.resume')return {receipt:receipt(x),session:entry(alias(session),binding.workspace_id,
-          current.session_name??'',false,current.is_streaming?'managed_active':'detached_idle')};
+          current.session_name??'',false,current.is_streaming?'managed_active':'managed_cooling')};
         const value=effective(current);
         return {receipt:receipt(x),scope_effect:'session',current:value,revision:value.revision};
       }
@@ -1108,6 +1138,7 @@ export class PiHostService {
     profileJson: string | undefined,
     attachments: readonly AttachedFile[] = []
   ): Promise<SubmitResult> {
+    using use = this.hold(sessionId, true);
     const work = this.submitInner(peer, sessionId, requestId, prompt, profileJson, attachments);
     this.inflightSubmits.add(work);
     try {
@@ -1344,6 +1375,7 @@ export class PiHostService {
                 final.message?.stopReason,
                 final.message?.stopReason === 'error'
               );
+      if (outcome === 'outcome_unknown') this.uncertain.add(runtime);
       const updated = await this.updateJournal(record, { state: mapOutcome(outcome), cursor });
       await this.outbox.markTerminal(attemptId, mapOutcome(outcome) as OutboxTerminal);
       return {
@@ -1369,6 +1401,8 @@ export class PiHostService {
         await this.journal.remove(peer, sessionId, requestId).catch(() => undefined);
         throw host;
       }
+      const uncertainRuntime = this.runtimes.get(sessionId);
+      if (uncertainRuntime) this.uncertain.add(uncertainRuntime);
       const updated = await this.updateJournal(record, { state: 'outcome_unknown' });
       if (updated.state === 'outcome_unknown') {
         throw new HostError('outcome_unknown', 'Pi may have received the prompt; refusing to resubmit');
@@ -1652,6 +1686,82 @@ export class PiHostService {
     };
   }
 
+  // A read may borrow a live runtime but never renew its idle deadline.
+  // Invalidate the prior timer synchronously before a write can await I/O.
+  private hold(id: string, write: boolean) {
+    if (this.closing) throw new HostError('gateway_unavailable', 'the adapter is shutting down');
+    if (this.drains.has(id)) throw new HostError('busy', 'Pi writer is closing');
+    if (write) this.stopCooling(id);
+    this.users.set(id, (this.users.get(id) ?? 0) + 1);
+    return { [Symbol.dispose]: () => {
+      const count = this.users.get(id)! - 1;
+      if (count) this.users.set(id, count);
+      else this.users.delete(id);
+      if (write) this.cool(id);
+    }};
+  }
+
+  private stopCooling(id: string) {
+    clearTimeout(this.cooling.get(id));
+    this.cooling.delete(id);
+  }
+
+  private cool(id: string) {
+    const runtime = this.runtimes.get(id);
+    if (this.closing || !runtime || this.uncertain.has(runtime) || this.cooling.has(id)) return;
+    const timer = setTimeout(() => {
+      if (this.cooling.get(id) !== timer) return;
+      void this.releaseIdle(id).catch(() => {
+        // A failed observation is not evidence that it is safe to close.
+      }).finally(() => {
+        if (this.cooling.get(id) === timer) {
+          this.cooling.delete(id);
+          if (this.runtimes.get(id) === runtime) this.cool(id);
+        }
+      });
+    }, 9000);
+    timer.unref();
+    this.cooling.set(id, timer);
+  }
+
+  // Local housekeeping only. A Pi lease does not prove external terminal ownership.
+  async releaseIdle(id: string): Promise<boolean> {
+    const runtime = this.runtimes.get(id);
+    const timer = this.cooling.get(id);
+    const eligible = () => !this.closing && this.runtimes.get(id) === runtime &&
+      this.cooling.get(id) === timer && !this.users.has(id) && !this.drains.has(id) &&
+      !this.activeAttempts.has(id) && !this.managing.has(id) && !this.runtimeOpens.has(id);
+    if (!runtime || !timer || this.uncertain.has(runtime) || !eligible()) return false;
+    const state = await runtime.state();
+    if (!eligible() || state.is_streaming || state.is_compacting || state.pending_message_count !== 0 ||
+        !state.session_file || !state.message_count) return false;
+    // A newly created Pi session has no JSONL until the first durable turn.
+    const binding = await this.loadBinding(id);
+    if (!eligible() || !binding || binding.native_session_id !== state.session_id ||
+        !samePath(binding.session_file, state.session_file)) return false;
+    const { leafId } = await runtime.entries();
+    if (!eligible()) return false;
+    const file = await readSessionFile(binding.session_file);
+    if (!leafId || file.entries.at(-1)?.id !== leafId ||
+        !samePath(file.header.cwd, binding.workspace_path) ||
+        file.header.id !== state.session_id || !eligible() || this.uncertain.has(runtime) ||
+        this.dialogs.get(runtime)?.pending ||
+        this.queues.get(runtime)?.view(0).queue_status !== 'current') return false;
+    this.stopCooling(id);
+    const drain = this.drainWriter(id, runtime);
+    this.drains.set(id, drain);
+    try { await drain; return true; }
+    finally { this.drains.delete(id); }
+  }
+
+  private async drainWriter(id: string, runtime: PiRuntime) {
+    try { await runtime.close(); }
+    catch (error) { this.uncertain.add(runtime); throw error; }
+    this.removeRuntime(runtime);
+    await this.lease.release(id, this.owner);
+    this.leasedSessions.delete(id);
+  }
+
   private async releaseLease(sessionId: string): Promise<void> {
     if (!this.leasedSessions.delete(sessionId)) return;
     await this.lease.release(sessionId, this.owner).catch(() => undefined);
@@ -1659,23 +1769,27 @@ export class PiHostService {
 
   async close(): Promise<void> {
     this.closing = true;
+    for (const id of this.cooling.keys()) this.stopCooling(id);
+    await Promise.allSettled(this.drains.values());
     const closeRuntimes = async () => {
-      for (const [sessionId, runtime] of this.runtimes) {
-        this.unsubscribers.get(sessionId)?.();
-        await runtime.close().catch(() => undefined);
+      const errors: unknown[] = [];
+      for (const runtime of this.runtimes.values()) {
+        try {
+          await runtime.close();
+          this.removeRuntime(runtime);
+        } catch (error) {
+          // Retain this lease without preventing sibling shutdown.
+          errors.push(error);
+        }
       }
-      this.runtimes.clear();
-      this.unsubscribers.clear();
-      this.exitUnsubscribers.clear();
-      this.runtimeProfiles.clear();
+      for (const id of [...this.leasedSessions]) {
+        if (!this.runtimes.has(id)) await this.releaseLease(id);
+      }
+      if (errors.length) throw new AggregateError(errors, 'Pi exit unconfirmed');
       this.windows.clear();
       this.historyCache.clear();
     };
     await closeRuntimes();
-    for (const sessionId of [...this.leasedSessions]) {
-      await this.releaseLease(sessionId);
-    }
-    this.leasedSessions.clear();
     if (this.inflightSubmits.size > 0) {
       // Closing a runtime rejects any pending settlement wait, so in-flight
       // submits settle into outcome_unknown before close returns.
@@ -1709,6 +1823,9 @@ export class PiHostService {
     }
     const existing = this.runtimes.get(binding.session_id);
     if (existing) {
+      if (this.uncertain.has(existing)) {
+        throw new HostError('outcome_unknown', 'Confirm the previous Pi operation before continuing');
+      }
       const known = this.runtimeProfiles.get(binding.session_id);
       if (digest && known && digest !== known) {
         throw new HostError(
@@ -1859,6 +1976,7 @@ export class PiHostService {
       this.unsubscribers.delete(sessionId);
       this.exitUnsubscribers.get(sessionId)?.();
       this.exitUnsubscribers.delete(sessionId);
+      this.stopCooling(sessionId);
       this.runtimes.delete(sessionId);
       this.runtimeProfiles.delete(sessionId);
       this.liveHints.delete(sessionId);

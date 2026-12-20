@@ -67,3 +67,29 @@ The test checks `agy login --status` in the same environment and working
 directory as the authentication check. It requires the explicit signed-out
 response from agy 1.6.1 and exit code 1. An active session, proxy error or
 unrecognized response stops the test before it sends a prompt.
+
+## Native messaging with a loopback provider
+
+Run this acceptance test in an isolated Linux environment with only the
+loopback interface enabled, an empty profile and no access to a desktop
+keyring. It starts the official CLI and the Rust Gateway. The model service
+is a local Gemini API fixture. No Google account or paid key is required.
+
+1. Build the Antigravity and DSH packages from the same revision and prepare
+   the [Gateway bridge and fixture](../../docs/acceptance.md).
+2. Set `ROVEWIRE_AGY_EXE` to the absolute path of the native binary and
+   `ROVEWIRE_PI_HOST_GATEWAY_TARGET` to the absolute directory containing
+   `rovewire-gateway-bridge` and `rovewire-gateway-fixture`.
+3. In this package run `node --test tests/gateway.real.mjs`.
+
+The test checks the signed-out state before enabling the CLI's
+[Gemini API key mode](https://antigravity.google/docs/install/?tab=cli).
+It writes `modelProvider` only in a temporary profile and injects a dummy
+key and a loopback `GOOGLE_GEMINI_BASE_URL` into the qualified test instance.
+The production launcher's environment policy remains unchanged.
+
+The test requires a stable native conversation ID across a connector
+restart, both prior messages in the second model request, correct streamed
+text, two durable user and assistant pairs and exactly two provider requests
+despite replaying both submissions. It does not qualify Google sign-in,
+account eligibility, production endpoint selection or model quality.
