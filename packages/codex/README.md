@@ -6,6 +6,23 @@ Run `node dist/cli.js /absolute/path/to/installation.json` on the same operating
 
 Use a new empty test home for qualification. For a populated home require independent proof of the last writer and stored generation before supplying verified_writer. Supply known visible thread IDs in known to detect an inconsistent catalog. Unsupported stores and old binaries fail closed. Never patch the native store. The app-server itself maintains native indexes. Production use with an existing desktop still requires independent qualification.
 
-The reader cannot resume a thread. An explicit send starts a separate writer. Unknown external occupancy offers recheck or an explicit continuation attempt. Stop and wait for process exit to hand back a quiet thread. A closed tab does not release a busy writer. Pending session settings apply on a subsequent matching send. Experimental queue, fork, revert and automatic lock detection are disabled.
+## Sending during a turn
+
+A Reader lists and reads threads without resuming them. An explicit send obtains a Writer. A standalone installation launches its own stdio app-server. Another process may hold an exclusive writer. Preserve the draft if resume is refused. Never change the thread ID, interrupt the other process or retry an ambiguous send automatically.
+
+In a shared installation the desktop client and the connector use separate connections to one app-server. The connector reads the native active turn even when the desktop started it. The workbench sends text in two ways.
+
+- **Steer** calls `turn/steer` with the observed turn ID. Native Codex incorporates the input at its next opportunity in this turn.
+- **Queue** checks the turn, attempt and queue revision, then calls `thread/queue/add`. Native Codex owns dispatch after the active turn. Both clients can see the same native queue. The adapter supports text edits and removal. There is no atomic promotion to steering. Native queue mutations lack an atomic compare-and-swap across clients, so concurrent modifications can still race the final check.
+
+A progressing transcript does not invalidate either operation by itself. A new turn requires the matching history head. Neither a busy thread nor a shared connection grants permission to cancel a desktop turn or answer its approvals. Releasing a shared writer closes only the connector relay. The owning desktop client controls server lifetime. Fork, revert and automatic detection of unrelated external writers remain unavailable.
+
+## Isolated shared-server lab
+
+The test harness launches `node dist/desktop-bridge.js serve <absolute-descriptor-path> <absolute-codex-binary>` as the desktop protocol client's stdio endpoint. Supply an isolated CODEX_HOME and a private descriptor directory. The bridge starts a token-authenticated loopback server on a dynamic port. Keep the descriptor private, including via directory ACLs on Windows. Set the connector installation's `shared_endpoint` to that absolute descriptor path and use the same native binary and home. An unavailable endpoint must fail closed. An already running private stdio process cannot be attached this way.
+
+`register_projects: true` enables project lookup and creation when creating a new thread. Existing threads retain their original project. Discovery uses current-account, non-archived threads and native project roots.
 
 For isolated testing set ROVEWIRE_CODEX_TEST_ROOT to a private native scratch directory and run npm run test:real. The test creates new empty subdirectories and uses a loopback Responses fixture without credentials. A Windows integration run can additionally set ROVEWIRE_GATEWAY_TEST_BASE to the WSL scratch path containing owned/debug binaries. Set ROVEWIRE_GATEWAY_TEST_PACKAGE to the absolute WSL path of this checkout’s packages/codex directory. tests/gateway.mjs relays test frames over child stdio. Native state stays on Windows. No unattended test opens the desktop user's home.
+
+To include the workbench's actual send-mode selection and SessionHub, set ROVEWIRE_TEST_WORKBENCH to the absolute WSL path of the matching Rovewire checkout. The test uses a protocol client in place of a graphical desktop. It checks both directions, turn identity, model request ordering, queue visibility, withdrawal, stale submissions and client disconnect. It does not qualify the graphical app, desktop startup, approval dialogs or latency.

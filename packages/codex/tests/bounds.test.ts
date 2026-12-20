@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {budgets,Windows,TurnWindow,tail} from '../src/live-window.js';
-import {Pool} from '../src/writer-pool.js';
+import {Feed} from '../src/live.js';
+import {Pool,Writer} from '../src/writer-pool.js';
 import {Interactions} from '../src/interactions.js';
 import {Reader} from '../src/reader.js';
 import {Journal} from '../src/journal.js';
@@ -140,6 +141,8 @@ test('version and storage gates and reader method denial before process launch',
   assert.throws(()=>checkStore(['state_5.sqlite'],version));
   assert.throws(()=>checkStore(['state_6.sqlite'],version,version));
   checkStore(['state_5.sqlite'],version,version);
+  checkStore(['state_5.sqlite','memories_v2_1.sqlite','.opencodex-native-main.claim.sqlite','.opencodex-native-main.owner.sqlite','.opencodex-native-profile.lock.sqlite'],version,version);
+  assert.throws(()=>checkStore(['memories_v2_2.sqlite'],version,version));
   const reader=new Reader({exe:'',home:'',version,verify:()=>assert.fail()});
   for(const op of ['thread/resume','thread/start','turn/start','turn/interrupt','turn/steer','thread/settings/update','unknown'])
     await assert.rejects(reader.call(op),/grant_denied/);
@@ -187,5 +190,20 @@ test('read routes cannot dispatch binding writes, including claims and resource 
       assert.equal(reply.error.code, 'grant_denied', op);
       assert.equal(reply.error?.effect, 'none', op);
     }
+  }
+});
+
+test('queued follow-up protects a standalone writer without taking over desktop turns',()=>{
+  for(const shared of [false,true]){
+    const writer=new Writer('id',channel(),9000);
+    writer.dispatch=0;writer.refresh();
+    const feed=new Feed(writer,new Windows(),shared);
+    feed.push('turn/started',{threadId:'id',turn:{id:'followup'}});
+    assert.equal(writer.active,!shared);
+    assert.equal(writer.turn,shared?'':'followup');
+    assert.equal(writer.due===0,!shared);
+    feed.push('turn/completed',{threadId:'id',turn:{id:'followup'}});
+    assert.equal(writer.idle,true);
+    writer.closed=true;writer.refresh();
   }
 });

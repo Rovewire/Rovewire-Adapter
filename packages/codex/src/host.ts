@@ -1,3 +1,4 @@
+import {ensureProject} from './projects.js';
 import {Changes} from './changes.js';
 import {join,relative,isAbsolute} from 'node:path';
 import {realpathSync} from 'node:fs';
@@ -8,7 +9,7 @@ import {head,history,importPage} from './history.js';
 import {model,models} from './models.js';
 import {select,policy,presets} from './permissions.js';
 import {active} from './controls.js';
-import {messageModes} from './queue.js';
+import {messageModes,nativeTurn,readQueue} from './queue.js';
 import {all,handle,samePath,slice} from './catalog.js';
 import {Reader} from './reader.js';
 import {Pool,type Writer} from './writer-pool.js';
@@ -18,7 +19,7 @@ import {Journal} from './journal.js';
 import {Feed} from './live.js';
 import type {Installation} from './process.js';
 type Workspace={root:string;read:string[];write:string[];create:string[]};
-export interface Config{host:string;state:string;workspaces:Record<string,Workspace>;known?:string[]}
+export interface Config{host:string;state:string;workspaces:Record<string,Workspace>;known?:string[];register_projects?:boolean}
 const domains=new Map<string,{reader:Reader;pool:Pool;feeds:Map<Writer,Feed>}>();
 const windows=new Windows();
 export class Host{
@@ -30,16 +31,22 @@ export class Host{
     const state=realpathSync(config.state);
     const rel=relative(install.home,state);
     if(!rel||(!rel.startsWith('..')&&!isAbsolute(rel)))throw new Rejection('invalid_request');
-    const key=process.platform==='win32'?install.home.toLowerCase():install.home;
+    const home=process.platform==='win32'?install.home.toLowerCase():install.home;
+    const key=install.sharedEndpoint?JSON.stringify([home,install.sharedEndpoint]):home;
     if(!domains.has(key))domains.set(key,{reader:new Reader(install),pool:new Pool(),feeds:new Map()});
     this.domain=domains.get(key)!;
-    this.journal=new Journal(join(state,alias(config.host,key)+'.sqlite'));
+    this.journal=new Journal(join(state,alias(config.host,home)+'.sqlite'));
     const settings={scopes:['session']};
+    const submit=lanes(...messageModes);
+    for(const lane of submit.placements)if(lane.mode==='queue'){
+      lane.persistence='durable';
+      lane.requires_turn=true;
+    }
     this.capabilities=manifest({host:config.host,version:install.version,adapter:'0.0.1',release:true,
-      enabled:[...reads,...resources,'state.wait','session.create','session.release','message.submit','attempt.cancel',
+      enabled:[...reads,...resources,'state.wait','session.create','session.release','message.submit','queue.update','attempt.cancel',
         'interaction.read','interaction.respond','model.list','model.select','reasoning.select','permission.list',
         'permission.select','changes.summary','changes.diff'],content:['text','image'],
-      features:{'message.submit':lanes(...messageModes),'model.select':settings,'reasoning.select':settings,'permission.select':settings}});
+      features:{'message.submit':submit,'queue.update':{modes:['edit','remove']},'model.select':settings,'reasoning.select':settings,'permission.select':settings}});
   }
   async exchange(peer:string,input:unknown){
     const x=exchange(input);
@@ -62,7 +69,11 @@ export class Host{
     });
   }
   private async catalog(peer:string){
-    const threads=await all(this.domain.reader,'thread/list',{archived:false,modelProviders:[]});
+    const cwd=Object.values(this.config.workspaces).filter(w=>w.read.includes(peer)).map(w=>w.root);
+    if(!cwd.length)return [];
+    const threads=await all(this.domain.reader,'thread/list',{
+      archived:false,currentAccountOnly:true,modelProviders:[],cwd
+    });
     this.inconsistent=this.config.known?.some(id=>!threads.some(t=>t.id===id))??false;
     if(this.inconsistent)throw new Rejection('catalog_inconsistent');
     const sessions=[];
@@ -80,11 +91,18 @@ export class Host{
   private async open(peer:string,key:string,root:string,x:LocalExchange,prior?:Native){
     const {pool,feeds}=this.domain;
     let feed:Feed;
-    const w=await pool.acquire(key,()=>new Rpc(this.install,(method,p,id)=>feed.push(method,p,id)),async w=>{
-      feed=new Feed(w,windows);feeds.set(w,feed);w.owner=peer;
-      await (w.rpc as Rpc).initialize();
+    const w=await pool.acquire(key,()=>new Rpc(this.install,(method,p,id)=>{
+      // The desktop can be subscribed to the same thread. Never answer its approvals.
+      if(this.install.sharedEndpoint&&id!==undefined&&(!feed.writer.active||
+          p.threadId!==feed.writer.key||!p.turnId||p.turnId!==feed.writer.turn))return;
+      feed.push(method,p,id);
+    }),async w=>{
+      feed=new Feed(w,windows,!!this.install.sharedEndpoint);feeds.set(w,feed);w.owner=peer;
+      const register=!prior&&this.config.register_projects===true;
+      await (w.rpc as Rpc).initialize(true);
+      const projectId=register?await ensureProject(w.rpc as Rpc,root):undefined;
       const info=w.info=prior?await w.rpc.call('thread/resume',{threadId:key}):
-        await w.rpc.call('thread/start',{cwd:root,threadSource:'user',ephemeral:false,
+        await w.rpc.call('thread/start',{cwd:root,threadSource:'user',ephemeral:false,...(projectId?{projectId}:{}),
           ...(x.body.provider_id?{modelProvider:x.body.provider_id}:{}),...(x.body.model_id?{model:x.body.model_id}:{})});
       if(!samePath(info.thread.cwd,root)||prior&&(info.thread.id!==key||info.modelProvider!==prior.modelProvider)||
         !prior&&x.body.provider_id&&info.modelProvider!==x.body.provider_id)throw new Rejection('stale_binding');
@@ -163,7 +181,12 @@ export class Host{
     if(items.length)this.journal.put({saved:true},'persisted',id);
     if(x.route?.import)return importPage(x,items);
     const current=head(items);
-    if(x.if_match?.head&&current!==x.if_match.head)throw new Rejection('stale_revision');
+    const shared=this.install.sharedEndpoint&&!w?.active&&t.status?.type==='active'
+      ?await nativeTurn(reader,id):undefined;
+    const duringTurn=op==='message.submit'&&(body.mode==='steer'||body.mode==='queue');
+    // A stream can advance between keystrokes. Pin both operations to the
+    // active attempt. Starting a new turn still requires the exact history.
+    if(!duringTurn&&x.if_match?.head&&current!==x.if_match.head)throw new Rejection('stale_revision');
     const settings=this.journal.get(...key);
     if(settings?.peer&&(settings.peer!==peer||settings.head!==current||settings.epoch!==this.capabilities.profile_epoch)){
       this.journal.put({},...key);if(write)throw new Rejection('stale_revision');
@@ -171,9 +194,15 @@ export class Host{
     const observed=model({...w?.info,...t});
     const permissions=policy(w?.info??{});
     if(op==='state.read'||op==='state.wait'){
-      const control=!!owner&&writable&&!!w?.active;
+      const queue=writable&&(w||this.install.sharedEndpoint&&t.status?.type!=='notLoaded')&&!fresh?
+        await readQueue(w?.rpc??reader,id):undefined;
+      // Finish the native read before taking a synchronous control snapshot:
+      // turn/completed can clear the current turn at any await.
+      const control=!!owner&&writable&&!!w?.active&&!!w.turn;
+      if(shared)return status(this.capabilities,current,'managed_active',false,
+        {model:observed,permissions,...(queue?{queue}:{})},{...shared,can_steer:writable&&(!w||owner)});
       return status(this.capabilities,current,occupancy(w),writable&&(!w||owner),
-        {model:observed,permissions,pending_interactions_summary:summary(pending)},
+        {model:observed,permissions,...(queue?{queue}:{}),pending_interactions_summary:summary(pending)},
         {can_steer:control,can_cancel:control,can_release:!!w?.idle&&owner&&writable,can_respond:control&&!!pending.length,
           ...(control?{active_attempt_id:w.attempt,turn_id:w.turn}:{})});
     }
@@ -191,6 +220,27 @@ export class Host{
       this.journal.put({peer,head:current,epoch:this.capabilities.profile_epoch,params:{...settings?.params,...params}},...key);
       return {receipt:receipt(x,'accepted'),scope_effect:'session',current:value,revision:value.revision};
     }
+    if(op==='queue.update'){
+      const queue=await readQueue(w?.rpc??reader,id);
+      const queued=queue.items.find(i=>i.queue_id===body.item_id);
+      if(queue.queue_revision!==x.if_match?.queue_revision||!queued)throw new Rejection('stale_revision');
+      if(body.action==='edit'&&queued.truncated)throw new Rejection('unsupported_semantics');
+      if(body.action!=='remove'&&body.action!=='edit')throw new Rejection('unsupported_semantics');
+      const input=(body.content as Native[]|undefined)?.map(part=>{
+        if(part.type!=='text')throw new Rejection('unsupported_semantics');
+        return {type:'text',text:part.text,text_elements:[]};
+      });
+      const writer=await this.open(peer,id,space.root,x,t);
+      return writer.write(async()=>{
+        const latest=await readQueue(writer.rpc,id);
+        if(latest.queue_revision!==queue.queue_revision)throw new Rejection('stale_revision');
+        const result=await writer.rpc.call(body.action==='remove'?'thread/queue/delete':'thread/queue/update',
+          {threadId:id,queuedSubmissionId:body.item_id,...(input?{input}:{})});
+        if(body.action==='remove'&&!result.deleted)throw new Rejection('stale_revision');
+        try{return {receipt:receipt(x),queue_revision:(await readQueue(writer.rpc,id)).queue_revision}}
+        catch{throw new Rejection('outcome_unknown')}
+      });
+    }
     if(op!=='message.submit')throw new Rejection('unsupported_capability');
     const input=(body.content as Native[]).map(part=>{
       if(part.type==='text')return {type:'text',text:part.text,text_elements:[]};
@@ -198,21 +248,47 @@ export class Host{
       if(part.type!=='image'||!media)throw new Rejection('unsupported_semantics');
       return {type:'image',url:'data:'+media.media_type+';base64,'+media.data};
     });
+    if(duringTurn&&shared&&(shared.turn_id!==x.if_match?.turn_id||shared.active_attempt_id!==x.if_match?.attempt_id))
+      throw new Rejection('stale_revision');
     if(body.mode==='steer'){
-      const writer=active(w,peer,x);
-      const turn=writer.turn;
-      await writer.write(()=>writer.rpc.call('turn/steer',{threadId:id,expectedTurnId:turn,input}));
-      return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:writer.attempt,turn_id:turn}),
+      const writer=shared?await this.open(peer,id,space.root,x,t):active(w,peer,x);
+      const turn=shared?.turn_id??writer.turn;
+      const attempt=shared?.active_attempt_id??writer.attempt;
+      await writer.write(()=>writer.rpc.call('turn/steer',{threadId:id,expectedTurnId:turn,
+        clientUserMessageId:body.client_message_id,input}));
+      return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:attempt,turn_id:turn}),
         placement:'next_step',persistence:'ephemeral'};
     }
+    if(body.mode==='queue'){
+      const writer=shared?await this.open(peer,id,space.root,x,t):active(w,peer,x);
+      return writer.write(async()=>{
+        const queue=await readQueue(w?.rpc??reader,id);
+        if(queue.queue_revision!==x.if_match?.queue_revision)throw new Rejection('stale_revision');
+        const now=await nativeTurn(writer.rpc,id);
+        if(!now||now.turn_id!==x.if_match?.turn_id)throw new Rejection('stale_revision');
+        const result=await writer.rpc.call('thread/queue/add',{threadId:id,input,clientUserMessageId:body.client_message_id});
+        return {receipt:receipt(x,'queued',{client_message_id:body.client_message_id}),
+          queue_id:result.queuedSubmission.id,placement:'next_turn',persistence:'durable'};
+      });
+    }
     if(body.mode!=='start'||w?.active)throw new Rejection('session_busy');
+    if(this.install.sharedEndpoint&&t.status?.type==='active'&&!w?.active)throw new Rejection('external_locked');
     const writer=await this.open(peer,id,space.root,x,t);
     return writer.write(async()=>{
       if(writer.active||!fresh&&head(await history(reader,id))!==current)throw new Rejection('stale_revision');
+      if(!fresh){
+        const queue=await readQueue(writer.rpc,id);
+        if(queue.items.length&&body.acknowledged_queue_revision!==queue.queue_revision)
+          throw new Rejection('stale_revision');
+      }
+      if(this.install.sharedEndpoint&&!fresh){
+        const {thread}=await reader.call('thread/read',{threadId:id,includeTurns:false});
+        if(thread.status?.type==='active')throw new Rejection('external_locked');
+      }
       const window=windows.reserve(id,()=>new TurnWindow(x.request_id,x.request_id));
       writer.attempt=x.request_id;writer.active=true;
       try{
-        const {turn}=await writer.rpc.call('turn/start',{threadId:id,input,...settings?.params});
+        const {turn}=await writer.rpc.call('turn/start',{threadId:id,input,clientUserMessageId:body.client_message_id,...settings?.params});
         if(writer.active)writer.turn=window.turn=turn.id;
         this.journal.put({},...key);
         return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:x.request_id,turn_id:turn.id})};

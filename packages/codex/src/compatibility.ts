@@ -32,7 +32,7 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
   for(const experimental of [false,true]){
     const out=join(dir,experimental?'experimental':'default');mkdirSync(out);
     run('app-server','generate-json-schema','--out',out,...(experimental?['--experimental']:[]));
-    for(const [key,list] of Object.entries({ClientRequest:[...methods,'thread/start','thread/resume','turn/start','turn/steer','turn/interrupt'],
+    for(const [key,list] of Object.entries({ClientRequest:[...methods,...(experimental?['thread/queue/list','thread/queue/add','thread/queue/delete','thread/queue/update','project/list','project/create']:[]),'thread/start','thread/resume','turn/start','turn/steer','turn/interrupt'],
       ServerRequest:questions,ServerNotification:['turn/started','turn/completed','item/started','item/completed','serverRequest/resolved','turn/diff/updated']})){
       const set=JSON.parse(readFileSync(join(out,key+'.json'),'utf8')).oneOf.map((s:any)=>s.properties.method.enum?.[0]??s.properties.method.const);
       if(list.some(m=>!set.includes(m)))throw new Rejection('incompatible_kernel',{detected_version:version});

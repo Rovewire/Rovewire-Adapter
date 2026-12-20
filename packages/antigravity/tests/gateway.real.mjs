@@ -8,6 +8,7 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import test from 'node:test';
 import { GatewayTransport } from '../../dsh/dist/gateway-transport.js';
+import { antigravityHistory } from '../dist/native-history.js';
 import { Host } from '../dist/host.js';
 import { qualify } from '../dist/installation.js';
 import { serve } from '../dist/server.js';
@@ -140,6 +141,15 @@ test('real agy continues one thread across an adapter restart through the R3 Gat
     assert.equal(ids.length, 2);
     assert.equal(ids[0], ids[1]);
     assert.deepEqual(chunks.join('').trim().split(/\s+/), ['reply-1', 'reply-2']);
+    const source=qualify(spec,'antigravity');
+    source.env.GEMINI_API_KEY='loopback-only';
+    source.env.GOOGLE_GEMINI_BASE_URL=endpoint;
+    const threads=await antigravityHistory(source,new Set([root]));
+    assert.equal(threads.length,1);
+    assert.equal(threads[0].id,ids[0]);
+    const transcript=await threads[0].read();
+    assert.deepEqual(transcript.map(m=>m.text),['fixture-question-1','reply-1','fixture-question-2','reply-2']);
+    assert.equal(requests.length,2);
     const context = JSON.stringify(requests[1]);
     assert.match(context, /fixture-question-1.*reply-1.*fixture-question-2/);
   } finally {

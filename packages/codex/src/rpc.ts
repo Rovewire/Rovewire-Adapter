@@ -12,6 +12,8 @@ export interface Channel {
 // A lock diagnostic after dispatch cannot establish that fact.
 export function rpcFailure(method: string, params: Native, error: Native) {
   const message = typeof error.message === 'string' ? error.message : '';
+  if(method==='turn/steer'&&error.code===-32600&&/no active turn|turn.*mismatch|expected active turn/i.test(message))
+    return 'stale_revision';
   if (method === 'thread/resume' && typeof params.threadId === 'string' &&
       (message === 'thread ' + params.threadId + ' already has an active writer' ||
        /\blocked\b|already in use/i.test(message))) return 'external_locked';
@@ -27,7 +29,7 @@ export class Rpc implements Channel{
   private chunks:Buffer[]=[];
   readonly exited:Promise<void>;
   private fault=false;
-  constructor(i:Installation,private readonly handle:Handler){
+  constructor(private readonly i:Installation,private readonly handle:Handler){
     const child=this.child=launch(i);
     this.exited=new Promise(resolve=>child.once('close',()=>{this.fail();resolve()}));
     child.once('error',()=>this.fail());
@@ -63,9 +65,9 @@ export class Rpc implements Channel{
     if(Buffer.byteLength(line)+this.child.stdin.writableLength>8388608)throw new Rejection('backpressure');
     this.child.stdin.write(line);
   }
-  async initialize(){
-    const r=await this.call('initialize',{clientInfo:{name:'rovewire',title:'Rovewire',version:'0.0.1'},capabilities:null});
-    if(!r?.userAgent)throw new Rejection('incompatible_kernel');
+  async initialize(experimental=false){
+    const r=await this.call('initialize',{clientInfo:{name:'rovewire',title:'Rovewire',version:'0.0.1'},capabilities:experimental?{experimentalApi:true}:null});
+    if(!r?.userAgent||this.i.sharedEndpoint&&(r.codexHome!==this.i.home||!r.userAgent.includes('/'+this.i.version+' ')))throw new Rejection('incompatible_kernel');
     this.send({method:'initialized'});
     return this;
   }

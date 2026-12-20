@@ -5,6 +5,10 @@ import {Rejection} from './session-exchange.js';
 try{
   const config=JSON.parse(readFileSync(process.argv[2]!,'utf8'));
   const installation=await qualify(discover(config.exe),config.home,config.state,config.verified_writer);
+  if(config.shared_endpoint!==undefined){
+    if(typeof config.shared_endpoint!=='string'||!config.shared_endpoint)throw new Rejection('invalid_request');
+    Object.assign(installation,{sharedEndpoint:config.shared_endpoint});
+  }
   const host=new Host(installation,config);
   const server=serve(host,readFileSync(config.token_file,'utf8').trim(),config.port);
   server.on('listening',()=>console.log(JSON.stringify({ready:true,host_ref:config.host,version:installation.version})));

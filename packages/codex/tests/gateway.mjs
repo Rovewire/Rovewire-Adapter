@@ -34,8 +34,7 @@ const transport=new GatewayTransport({gatewayCommand:bridge,gatewayArgs:[fixture
   env:{ROVEWIRE_TEST_HOST_REF:h.host_ref,ROVEWIRE_TEST_DSH_ADDRESS:'127.0.0.1:'+proxy.address().port,
     ROVEWIRE_R3_CONTROL_GRANTS:JSON.stringify([{peer:identity,host:h.host_ref,workspace:'ws',operations:['session.release','model.list','permission.list','interaction.read','attempt.cancel']}])},
   identity,requestTimeoutMs:30000,connectTimeoutMs:30000});
-async function call(op,target,body={},if_match){
-  const request_id=randomUUID();
+async function call(op,target,body={},if_match,request_id=randomUUID()){
   const r=await transport.hostExchange({op,target,body,request_id,...(if_match?{if_match}:{})});
   assert.equal(r.op,op);assert.equal(r.request_id,request_id);
   send({observed:op});
@@ -51,23 +50,65 @@ try{
   assert.ok(session);
   const opened=await call('session.bind',ws,{native_handle:session.native_handle,mode:'continue'},epoch);
   const b={session_id:opened.session_id,binding_id:opened.binding_id};
-  const snapshot=await call('sync.snapshot',b);
-  assert.equal(snapshot.records.filter(v=>v.payload.role==='assistant').length,3);
-  assert.match(JSON.stringify(snapshot.records),/native-middle/);
-  const info=await call('state.read',b);
-  assert.equal(info.occupancy,'external_unknown');
-  assert.equal((await call('live.baseline',b)).active,false);
-  const result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'gateway-fourth'}]},
-    {profile_epoch:info.profile_epoch,head:info.head});
-  assert.ok(result.receipt.turn_id);
-  const until=Date.now()+30000;
-  while((await call('state.read',b)).occupancy!=='managed_cooling')assert.ok(Date.now()<until);
-  const release=await call('session.release',b,{}, {profile_epoch:info.profile_epoch});
-  assert.equal(release.receipt.evidence.kind,'process_exit');
-  const history=await call('history.page',b);
-  assert.equal(history.records.filter(v=>v.payload.role==='assistant').length,4);
-  assert.match(JSON.stringify(history.records),/gateway-fourth/);
-  assert.ok((await call('request.lookup',{}, {original_request_id:result.receipt.receipt_id})).found);
+  if(process.argv[3]==='shared'){
+    const state=await call('state.read',b);
+    assert.equal(state.state,'busy');
+    assert.equal(state.controls.can_steer,true);
+    assert.equal(state.controls.can_cancel,false);
+    const lane=state.capabilities.operations['message.submit'].placements.find(l=>l.mode==='queue');
+    assert.equal(lane.requires_turn,true);
+    assert.equal(lane.requires_queue_revision,true);
+    const {turn_id,active_attempt_id:attempt_id}=state.controls;
+    const workbench=process.argv[4];
+    if(workbench){
+      const {SessionHub}=await import(join(workbench,'scripts/local-agents/session-hub.mjs'));
+      const {sendMode}=await import(join(workbench,'packages/ui/session-stream.js'));
+      const hub=new SessionHub({refs:{local:h.host_ref},call:(op,target,body,id,match)=>call(op,target,body,match,id)});
+      const entry=hub.register(ws,opened);
+      await hub.syncSession(entry);
+      let view=hub.snapshot(entry);
+      assert.equal(view.running,true);
+      assert.equal(view.source,'native');
+      for(const [interrupt,expected,text] of [[true,'steer','gateway-steer'],[false,'queue','gateway-queued']]){
+        const mode=sendMode(view,interrupt);
+        assert.equal(mode,expected);
+        const submitted=await hub.submitMessage(view.key,{mode,requestId:randomUUID(),text,
+          attemptId:view.activeAttemptId,acknowledgedQueueRevision:view.queueRevision});
+        view=submitted.snapshot;
+        if(interrupt)assert.equal(submitted.result.receipt.turn_id,turn_id);
+        else assert.equal(view.queue[0].id,submitted.result.queue_id);
+      }
+      hub.close();
+    }else{
+      const steer=await call('message.submit',b,{mode:'steer',client_message_id:randomUUID(),acknowledged_queue_revision:state.queue.queue_revision,
+        content:[{id:'text',type:'text',text:'gateway-steer'}]},
+        {profile_epoch:state.profile_epoch,head:state.head,turn_id,attempt_id});
+      assert.equal(steer.receipt.turn_id,turn_id);
+      const current=await call('state.read',b);
+      const queue=await call('message.submit',b,{mode:'queue',client_message_id:randomUUID(),acknowledged_queue_revision:current.queue.queue_revision,
+        content:[{id:'text',type:'text',text:'gateway-queued'}]},
+        {profile_epoch:current.profile_epoch,head:current.head,turn_id,attempt_id,queue_revision:current.queue.queue_revision});
+      assert.equal((await call('state.read',b)).queue.items[0].queue_id,queue.queue_id);
+    }
+  }else{
+    const snapshot=await call('sync.snapshot',b);
+    assert.equal(snapshot.records.filter(v=>v.payload.role==='assistant').length,3);
+    assert.match(JSON.stringify(snapshot.records),/native-middle/);
+    const info=await call('state.read',b);
+    assert.equal(info.occupancy,'external_unknown');
+    assert.equal((await call('live.baseline',b)).active,false);
+    const result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'gateway-fourth'}]},
+      {profile_epoch:info.profile_epoch,head:info.head});
+    assert.ok(result.receipt.turn_id);
+    const until=Date.now()+30000;
+    while((await call('state.read',b)).occupancy!=='managed_cooling')assert.ok(Date.now()<until);
+    const release=await call('session.release',b,{}, {profile_epoch:info.profile_epoch});
+    assert.equal(release.receipt.evidence.kind,'process_exit');
+    const history=await call('history.page',b);
+    assert.equal(history.records.filter(v=>v.payload.role==='assistant').length,4);
+    assert.match(JSON.stringify(history.records),/gateway-fourth/);
+    assert.ok((await call('request.lookup',{}, {original_request_id:result.receipt.receipt_id})).found);
+  }
   send({done:true});
 }finally{
   await transport.close();

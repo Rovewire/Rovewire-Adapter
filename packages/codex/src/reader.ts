@@ -9,10 +9,10 @@ export class Reader{
   private async open(){
     const rpc=new Rpc(this.install,(_m,_p,id)=>{if(id!==undefined)rpc.drain()});
     void rpc.exited.then(()=>{this.flight=undefined});
-    try{return await rpc.initialize()}catch(e){rpc.drain();throw e}
+    try{return await rpc.initialize(true)}catch(e){rpc.drain();throw e}
   }
   async call(method:string,params:Native={}){
-    if(!methods.includes(method))throw new Rejection('grant_denied');
+    if(!methods.includes(method)&&method!=='thread/queue/list')throw new Rejection('grant_denied');
     this.install.verify();
     const rpc=await(this.flight??=this.open());
     return rpc.call(method,params);
