@@ -20,6 +20,7 @@ try {
   const install = qualify(JSON.parse(readFileSync(file, 'utf8')), driverName);
   const token = readToken(install.token_file);
   const host = new Host(install, runTurn);
+  if(process.env.ROVEWIRE_IMPORT_HISTORY==='1')await host.discoverHistory();
   const server = serve(host, token, install.port);
   const shutdown = () => { void server.shutdown().catch(() => report('shutdown_failed')); };
   server.once('error', () => { report('gateway_unavailable'); shutdown(); });

@@ -1,5 +1,6 @@
+import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
-export type Installation={exe:string;home:string;version:string;verify:()=>void};
+export type Installation={sharedEndpoint?:string;exe:string;home:string;version:string;verify:()=>void};
 export function environment(home:string){
   const env:NodeJS.ProcessEnv={CODEX_HOME:home,HOME:home,USERPROFILE:home};
   for(const k of ['PATH','SystemRoot','WINDIR','COMSPEC','PATHEXT','LANG','LC_ALL','SystemDrive'])
@@ -8,6 +9,7 @@ export function environment(home:string){
 }
 export function launch(i:Installation){
   i.verify();
-  return spawn(i.exe,['app-server','--stdio'],{env:environment(i.home),windowsHide:true,
+  const args=i.sharedEndpoint?[fileURLToPath(new URL('./desktop-bridge.js',import.meta.url)),'attach',i.sharedEndpoint,i.exe]:['app-server','--stdio'];
+  return spawn(i.sharedEndpoint?process.execPath:i.exe,args,{env:environment(i.home),windowsHide:true,
     cwd:i.home,detached:process.platform!=='win32',stdio:['pipe','pipe','ignore']});
 }

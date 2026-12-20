@@ -62,10 +62,10 @@ native host's ownership rules.
 
 | Host | Reader | Writer and return to idle |
 | --- | --- | --- |
-| [Codex](../packages/codex/src/host.ts) | One lazy, allowlisted app-server Reader per resolved home in the connector process. It cannot resume a thread. | Separate app-server per thread. Reuse an idle writer for nine seconds or release explicitly. Three slots per pool and four per process. A slot is reclaimed on process exit. |
+| [Codex](../packages/codex/src/host.ts) | One lazy, allowlisted app-server Reader per resolved home in the connector process. It cannot resume a thread. | Separate stdio process or relay to a shared app-server per thread. Reuse an idle writer for nine seconds or release explicitly. Three slots per pool and four per process. A slot is reclaimed on process exit. |
 | [Pi](../packages/pi/src/host.ts) | Session discovery and JSONL projection. An existing RPC can answer live questions. | A continue open may acquire an adapter lease. Creation, explicit resume and authorized mutations can open a per-session RPC. After nine idle seconds, verify the durable leaf, close the child and release the lease. |
 | [DSH](../packages/dsh/src/dsh-host.ts) | Observe through the native query service and controller. | Keep the shared controller. Route mutations to the addressed session. Pending input or queued work keeps the session occupied even between turns. Never terminate the controller to release one session. |
-| [Claude Code and Antigravity](../packages/cli-host/host.ts) | Read the installation journal. Only locally registered conversations are visible. | Reserve the turn durably before starting a fresh CLI. Resume with the exact recorded conversation ID. Require matching output and clean exit. Allow one active writer per session and four per installation. |
+| [Claude Code and Antigravity](../packages/cli-host/host.ts) | Read the installation journal. Optional discovery indexes native transcripts or ACP sessions within granted roots. | Reserve the turn durably before starting a fresh CLI. Resume with the exact recorded conversation ID. Require matching output and clean exit. Allow one active writer per session and four per installation. |
 
 Pi's command completion returns no live commands when the RPC is absent.
 A cold `model.list` returns `unsupported_capability`. An authorized explicit
@@ -73,6 +73,13 @@ A cold `model.list` returns `unsupported_capability`. An authorized explicit
 not advertise R3 `session.release`. Its lease protects cooperating processes
 using the same state directory. An unrelated terminal may still own the file.
 Keep unmanaged sessions read-only until exclusive continuation is established.
+
+### Workspace identity and active turns
+
+- Report native directories and stable conversation handles under the selected installation. Match canonical directories in the workbench core. Grouping two installations by directory must never copy a session handle or a grant between them.
+- A first-use import may enumerate all eligible directories or restrict results to existing workbench roots. Discovery must not start a model turn. Register a missing native project only in the selected profile and retain existing native IDs.
+- Evaluate each operation from the host capabilities, binding and current controls. A running turn can support steering, a subsequent queued turn, or both. Cancellation and approvals have separate controls. Never emulate steering by cancelling, starting another turn or appending a second copy of the prompt.
+- Bind steering to the observed turn and attempt. Bind native queue additions to the advertised preconditions, including the queue revision. A changed turn requires a refreshed view and an explicit resubmission. Receipt loss requires lookup before retry. Validate provider input order in both directions with a held-open turn.
 
 ### 3.3 Safe retirement and handoff
 

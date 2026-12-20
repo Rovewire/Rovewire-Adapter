@@ -1,8 +1,15 @@
 # CLI host setup
 
 Claude Code and Antigravity each build a private Host Session R3 connector.
-Use an installation per native profile. Only sessions created through that
-installation appear in its catalog. The connector never scans a native home.
+Use an installation per native profile. By default the connector lists its local
+journal. Set `ROVEWIRE_IMPORT_HISTORY=1` for the connector process to discover
+native sessions at startup within the installation's granted workspace roots.
+Claude Code reads bounded JSONL transcripts in the isolated profile's
+`.claude/projects` directory. Antigravity uses ACP session listing and loading.
+When first opened, a discovered thread imports user and assistant text and
+retains its native ID for continuation. A later scan does not merge external
+edits into an already imported transcript. Disabling discovery leaves journal
+entries intact. Removing a workspace grant hides its entries.
 
 ## Start a connector
 

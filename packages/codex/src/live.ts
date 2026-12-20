@@ -1,4 +1,5 @@
-import {Windows} from './live-window.js';
+import {alias} from './session-exchange.js';
+import {TurnWindow,Windows} from './live-window.js';
 import {Interactions} from './interactions.js';
 import {Changes} from './changes.js';
 import type {Writer} from './writer-pool.js';
@@ -11,7 +12,7 @@ export class Feed{
   readonly changes=new Changes();
   private readonly wake=new Set<()=>void>();
   private readonly tools=new Map<string,string>();
-  constructor(readonly writer:Writer,readonly windows:Windows){
+  constructor(readonly writer:Writer,readonly windows:Windows,private readonly shared=false){
     this.cards=new Interactions(writer.rpc,n=>{writer.pending=n;writer.refresh();this.changed()});
   }
   private changed(){for(const notify of this.wake)notify()}
@@ -35,6 +36,13 @@ export class Feed{
       if(!w.active||p.turnId&&p.turnId!==w.turn)w.rpc.reply(id,{code:-32602,message:'stale turn'},true);
       else this.cards.open(method,p,id);
       return;
+    }
+    // A standalone server starts queued turns without a turn/start call.
+    // Keep the writer alive for those turns. A shared desktop owns its own turns.
+    if(method==='turn/started'&&!w.active&&!this.shared&&p.turn?.id){
+      const attempt=alias('native',w.key,p.turn.id);
+      this.windows.reserve(w.key,()=>new TurnWindow(attempt,p.turn.id));
+      w.attempt=attempt;w.active=true;w.refresh();
     }
     const window=this.windows.current(w.key);
     if(method==='turn/started'&&window&&w.active){

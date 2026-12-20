@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -66,7 +66,7 @@ function rig(t, driver) {
     const history = checkpoint => call('history.page', {}, { route: { import: true, checkpoint } });
     return { ...out, call, submit, history };
   }
-  return { calls, send, open, install, duplicate: () => new Host(install, runTurn),
+  return { calls, send, open, install, discover:()=>instance.discoverHistory(), duplicate: () => new Host(install, runTurn),
     restart: async () => { await instance.close(); instance = new Host(install, runTurn); } };
 }
 
@@ -375,4 +375,26 @@ test('escaped text is lossless across serialized R3 block boundaries', async t =
     assert.ok(Buffer.byteLength(JSON.stringify(b)) <= 64 * 1024);
   }
   assert.equal(blocks.map(b => b.text).join(''), answer);
+});
+
+if(driverName==='claude-code')test('import native project transcripts once and resume their original ID',async t=>{
+  const {send,open,calls,install,discover,restart}=rig(t,finish);
+  const folder=join(install.home,'.claude','projects','sample');
+  const cwd=install.workspaces.local.root;
+  mkdirSync(cwd);mkdirSync(folder,{recursive:true});
+  const sessionId=randomUUID();
+  const user={sessionId,cwd,type:'user',message:{content:'first prompt'}};
+  const assistant={sessionId,cwd,type:'assistant',message:{content:[{type:'text',text:'first reply'}]}};
+  writeFileSync(join(folder,sessionId+'.jsonl'),[user,assistant].map(x=>JSON.stringify(x)).join('\n'));
+  const hidden=randomUUID();
+  writeFileSync(join(folder,hidden+'.jsonl'),JSON.stringify({...user,sessionId:hidden,cwd:install.home}));
+  await discover();
+  await restart();await discover();
+  const list=await send('catalog.list',{},{host_ref});
+  assert.equal(list.sessions.length,1);
+  const entry=await open({session:list.sessions[0]});
+  assert.deepEqual((await entry.history()).records.map(r=>r.payload.role),['user','assistant']);
+  assert.equal(calls.length,0);
+  await entry.submit('continue');
+  assert.equal(calls[0].conversationId,sessionId);
 });

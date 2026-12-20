@@ -28,3 +28,6 @@ Thumbs.db
 /packages/antigravity/src/installation.ts
 /packages/antigravity/src/journal.ts
 /packages/antigravity/src/server.ts
+
+/packages/claude-code/src/native-history.ts
+/packages/antigravity/src/native-history.ts
