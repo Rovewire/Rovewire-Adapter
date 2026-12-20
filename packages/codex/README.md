@@ -26,3 +26,14 @@ The test harness launches `node dist/desktop-bridge.js serve <absolute-descripto
 For isolated testing set ROVEWIRE_CODEX_TEST_ROOT to a private native scratch directory and run npm run test:real. The test creates new empty subdirectories and uses a loopback Responses fixture without credentials. A Windows integration run can additionally set ROVEWIRE_GATEWAY_TEST_BASE to the WSL scratch path containing owned/debug binaries. Set ROVEWIRE_GATEWAY_TEST_PACKAGE to the absolute WSL path of this checkout’s packages/codex directory. tests/gateway.mjs relays test frames over child stdio. Native state stays on Windows. No unattended test opens the desktop user's home.
 
 To include the workbench's actual send-mode selection and SessionHub, set ROVEWIRE_TEST_WORKBENCH to the absolute WSL path of the matching Rovewire checkout. The test uses a protocol client in place of a graphical desktop. It checks both directions, turn identity, model request ordering, queue visibility, withdrawal, stale submissions and client disconnect. It does not qualify the graphical app, desktop startup, approval dialogs or latency.
+
+### Shared desktop acceptance
+
+Use a fresh desktop profile and a private app-server instance for manual tests. The desktop connection and the workbench connection must address the same server. No login or production data is needed for the loopback provider. The test provider returns distinct Chinese text for current-turn and next-turn input. Verify actual turn IDs and provider requests as well as the reply text.
+
+1. Keep the provider's first request open. Verify the other client observes an active turn without claiming cancellation or approval rights.
+2. In the workbench, press Ctrl+Enter to queue a message. Confirm one entry is visible through native queue listing before releasing the first request. Press Enter with another message to steer.
+3. Release the first request. Check that steering arrived in the original turn, followed by the queued message in a separate turn. Check the queue is empty and both replies survive a reload.
+4. Reverse the clients, then repeat with the submission order reversed. Check idle Ctrl+Enter preserves the draft. A shared relay can retire during a state wait without requiring a handoff.
+
+A visible queue preview and an immediately visible steering message are separate observations. Native Codex can persist steering input only after a model step advances. Do not treat an early receipt as evidence of display in the other client.

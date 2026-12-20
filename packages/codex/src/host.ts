@@ -68,6 +68,15 @@ export class Host{
       return write?this.journal.execute(peer,x,run):run();
     });
   }
+  private presence(thread:Native,w?:Writer){
+    // A relay in cooldown holds no exclusive lease on the shared server.
+    // Only report idle when the server confirms it and the relay is quiet.
+    if(this.install.sharedEndpoint&&(!w||w.idle&&!w.draining)){
+      if(thread.status?.type==='idle')return 'detached_idle';
+      if(thread.status?.type==='active')return 'managed_active';
+    }
+    return occupancy(w);
+  }
   private async catalog(peer:string){
     const cwd=Object.values(this.config.workspaces).filter(w=>w.read.includes(peer)).map(w=>w.root);
     if(!cwd.length)return [];
@@ -83,7 +92,7 @@ export class Host{
         if(!samePath(thread.cwd,w.root))continue;
         const key=handle(this.config.host,workspace,thread.id);
         sessions.push({thread,session:entry(key,workspace,thread.name??thread.preview??'',!w.write.includes(peer),
-          occupancy(this.domain.pool.members.get(thread.id)))});
+          this.presence(thread,this.domain.pool.members.get(thread.id)))});
       }
     }
     return sessions;
@@ -134,13 +143,19 @@ export class Host{
       const binding_id=alias(peer,native,mode);
       this.journal.put({id,ws,mode,provider:thread.modelProvider},'binding',peer,binding_id);
       return {receipt:receipt(x),session_id:id,binding_id,mode,session:entry(native,ws,thread.name??thread.preview??'',
-        mode==='read',occupancy(pool.members.get(id))),manifest:this.capabilities,view_id:alias(native,peer),persisted:!create,
+        mode==='read',this.presence(thread,pool.members.get(id))),manifest:this.capabilities,view_id:alias(native,peer),persisted:!create,
         head:head(create?[]:await history(reader,id))};
     }
     const binding=this.journal.get('binding',peer,target.session_id);
     const writable=space.write.includes(peer)&&binding?.mode==='continue'&&x.route?.mode==='continue';
     if(!binding||ws!==binding.ws||write&&!writable)throw new Rejection('grant_denied');
     const id=binding.id;
+    // A relay may retire during a wait. Reacquire the current observation
+    // after wakeup rather than using the old channel for another RPC.
+    if(op==='state.wait'){
+      const prior=pool.members.get(id);
+      if(prior&&!prior.draining)await feeds.get(prior)?.wait(Number(body.timeout_ms));
+    }
     const w=pool.members.get(id);
     const owner=w?.owner===peer;
     const feed=w&&feeds.get(w);
@@ -173,7 +188,6 @@ export class Host{
     if(op==='live.baseline')return windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle();
     if(op==='live.pull')return windows.current(id)?.wait(body)??{rebaseline_required:true,reason:'turn_ended'};
     if(op.startsWith('changes.'))return (feed?.changes??new Changes()).read(x);
-    if(op==='state.wait'&&feed)await feed.wait(Number(body.timeout_ms));
     const fresh=w&&!this.journal.get('persisted',id)&&!w.info.thread?.turns?.length&&!w.attempt;
     const t=fresh?w.info.thread:(await reader.call('thread/read',{threadId:id,includeTurns:false})).thread;
     if(t.id!==id||!samePath(space.root,t.cwd)||binding.provider!==t.modelProvider)throw new Rejection('stale_binding');
@@ -195,15 +209,15 @@ export class Host{
     const permissions=policy(w?.info??{});
     if(op==='state.read'||op==='state.wait'){
       const queue=writable&&(w||this.install.sharedEndpoint&&t.status?.type!=='notLoaded')&&!fresh?
-        await readQueue(w?.rpc??reader,id):undefined;
+        await readQueue(this.install.sharedEndpoint?reader:w?.rpc??reader,id):undefined;
       // Finish the native read before taking a synchronous control snapshot:
       // turn/completed can clear the current turn at any await.
       const control=!!owner&&writable&&!!w?.active&&!!w.turn;
       if(shared)return status(this.capabilities,current,'managed_active',false,
         {model:observed,permissions,...(queue?{queue}:{})},{...shared,can_steer:writable&&(!w||owner)});
-      return status(this.capabilities,current,occupancy(w),writable&&(!w||owner),
+      return status(this.capabilities,current,this.presence(t,w),writable&&(!w||owner),
         {model:observed,permissions,...(queue?{queue}:{}),pending_interactions_summary:summary(pending)},
-        {can_steer:control,can_cancel:control,can_release:!!w?.idle&&owner&&writable,can_respond:control&&!!pending.length,
+        {can_steer:control,can_cancel:control,can_release:!this.install.sharedEndpoint&&!!w?.idle&&owner&&writable,can_respond:control&&!!pending.length,
           ...(control?{active_attempt_id:w.attempt,turn_id:w.turn}:{})});
     }
     if(op==='model.list')return models(reader,x,t.modelProvider);

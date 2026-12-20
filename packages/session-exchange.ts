@@ -68,7 +68,16 @@ export async function respond(x:LocalExchange,run:()=>object|Promise<object>){
     if (registry[x.op].target === 'B' && isWrite(x.op) && x.route?.mode !== 'continue') {
       throw new Rejection('grant_denied');
     }
-    return {...header,result:await run()};
+    const result=await run();
+    // A state.wait reply must carry a reason. Derive it from the observed
+    // state after revision calculation so waits do not change the revision.
+    if(x.op==='state.wait'&&row(result)&&!('reason' in result)){
+      const pending=result.pending_interactions_summary;
+      const reason=row(pending)&&pending.blocking?'input_required':
+        result.revision!==x.body.after?'changed':result.state==='idle'?'idle':'timeout';
+      return {...header,result:{...result,reason}};
+    }
+    return {...header,result};
   }
   catch(err){
     if(!(err instanceof Rejection))throw err;

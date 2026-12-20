@@ -12,7 +12,7 @@ import {validReply,validRequest,valid,manifest,reads} from '../src/manifest.js';
 import {responses} from '../src/contract-data.js';
 import {versionOf,checkStore,questions} from '../src/compatibility.js';
 import {discover} from '../src/discovery.js';
-import {exchange,respond,type LocalExchange} from '../src/session-exchange.js';
+import {exchange,respond,status,type LocalExchange} from '../src/session-exchange.js';
 import {project} from '../src/projection.js';
 import {Changes} from '../src/changes.js';
 import {select} from '../src/permissions.js';
@@ -205,5 +205,24 @@ test('queued follow-up protects a standalone writer without taking over desktop 
     feed.push('turn/completed',{threadId:'id',turn:{id:'followup'}});
     assert.equal(writer.idle,true);
     writer.closed=true;writer.refresh();
+  }
+});
+
+test('state.wait preserves a valid wire reply and never revises a snapshot for its reason',async()=>{
+  const caps=manifest({host:'codex:local',version:'1',adapter:'1',enabled:[...reads,'state.wait'],content:['text']});
+  for(const [occupancy,blocking,changed,reason] of [
+    ['managed_active',false,false,'timeout'],['managed_active',false,true,'changed'],
+    ['detached_idle',false,false,'idle'],['managed_active',true,false,'input_required']
+  ] as const){
+    const snapshot=status(caps,'head',occupancy,true,blocking?{
+      pending_interactions_summary:{count:1,kinds:['approval'],blocking:true,claimable:false,unclaimed:false}
+    }:{});
+    const x=exchange({revision:3,method:'host_exchange',op:'state.wait',request_id:randomUUID(),
+      target:{session_id:'s',binding_id:'b'},body:{after:changed?'old':snapshot.revision,timeout_ms:0}});
+    const r:Native=await respond(x,()=>snapshot);
+    assert.equal(r.result.reason,reason);
+    assert.equal(r.result.revision,snapshot.revision);
+    assert.ok(validReply(r),reason);
+    assert.ok(!('reason' in snapshot));
   }
 });

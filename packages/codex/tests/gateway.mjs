@@ -55,6 +55,9 @@ try{
     assert.equal(state.state,'busy');
     assert.equal(state.controls.can_steer,true);
     assert.equal(state.controls.can_cancel,false);
+    const observed=await call('state.wait',b,{after:'older-revision',timeout_ms:0});
+    assert.equal(observed.reason,'changed');
+    assert.equal(observed.controls.turn_id,state.controls.turn_id);
     const lane=state.capabilities.operations['message.submit'].placements.find(l=>l.mode==='queue');
     assert.equal(lane.requires_turn,true);
     assert.equal(lane.requires_queue_revision,true);
@@ -63,19 +66,19 @@ try{
     if(workbench){
       const {SessionHub}=await import(join(workbench,'scripts/local-agents/session-hub.mjs'));
       const {sendMode}=await import(join(workbench,'packages/ui/session-stream.js'));
-      const hub=new SessionHub({refs:{local:h.host_ref},call:(op,target,body,id,match)=>call(op,target,body,match,id)});
+      const hub=new SessionHub({refs:{local:h.host_ref},labels:{local:{runningEnterMode:'steer'}},call:(op,target,body,id,match)=>call(op,target,body,match,id)});
       const entry=hub.register(ws,opened);
       await hub.syncSession(entry);
       let view=hub.snapshot(entry);
       assert.equal(view.running,true);
       assert.equal(view.source,'native');
-      for(const [interrupt,expected,text] of [[true,'steer','gateway-steer'],[false,'queue','gateway-queued']]){
-        const mode=sendMode(view,interrupt);
+      for(const [modified,expected,text] of [[false,'steer','gateway-steer'],[true,'queue','gateway-queued']]){
+        const mode=sendMode(view,modified);
         assert.equal(mode,expected);
         const submitted=await hub.submitMessage(view.key,{mode,requestId:randomUUID(),text,
           attemptId:view.activeAttemptId,acknowledgedQueueRevision:view.queueRevision});
         view=submitted.snapshot;
-        if(interrupt)assert.equal(submitted.result.receipt.turn_id,turn_id);
+        if(expected==='steer')assert.equal(submitted.result.receipt.turn_id,turn_id);
         else assert.equal(view.queue[0].id,submitted.result.queue_id);
       }
       hub.close();

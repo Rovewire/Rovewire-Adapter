@@ -1,3 +1,4 @@
+import {replyFor,respond as reply} from './loopback-responses.js';
 import cp from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
@@ -147,16 +148,7 @@ async function responses(t:import("node:test").TestContext, before?:(payload:str
     for await(const chunk of request)payload+=chunk;
     if(!request.url?.endsWith('/responses')){response.writeHead(404);response.end();return}
     await before?.(payload);
-    response.writeHead(200,{'Content-Type':'text/event-stream'});
-    const emit=(type:string,value:Native)=>response.write('event: '+type+'\ndata: '+JSON.stringify({type,...value})+'\n\n');
-    const id='resp_'+randomUUID(),text='isolated response';
-    const item={id:'msg_'+randomUUID(),type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text,annotations:[]}]};
-    emit('response.created',{response:{id,object:'response',status:'in_progress',output:[]}});
-    emit('response.output_item.added',{item:{...item,status:'in_progress',content:[]},output_index:0});
-    emit('response.output_text.delta',{item_id:item.id,output_index:0,content_index:0,delta:text});
-    emit('response.output_item.done',{item,output_index:0});
-    emit('response.completed',{response:{id,object:'response',status:'completed',output:[item],usage:{input_tokens:2,output_tokens:2,total_tokens:4}}});
-    response.end();
+    reply(response,before?replyFor(JSON.parse(payload).input):'isolated response');
   }).listen(0,'127.0.0.1');
   await once(mock,'listening');
   t.after(()=>{mock.closeAllConnections();mock.close()});
@@ -252,7 +244,15 @@ test('shared desktop stdio and R3 adapter alternate without owner exit or manual
     while(writer.active&&!writer.closed)await host.domain.feeds.get(writer)!.wait(5000);
     assert.equal(writer.closed,false);
   }
+  const sharedIdle=async()=>{
+    const state=await call('state.read');
+    assert.equal(state.occupancy,'detached_idle');
+    assert.equal(state.controls.can_submit,true);
+    assert.equal(state.controls.can_release,false);
+  };
+  await sharedIdle();
   await adapter('workbench-two');
+  await sharedIdle();
   await native('desktop-three');
   await adapter('workbench-four');
   const read=await desktop.call('thread/read',{threadId:thread.id,includeTurns:true});
@@ -352,7 +352,14 @@ test('shared desktop stdio and R3 adapter alternate without owner exit or manual
   assert.equal((await call('state.read')).queue.items.length,0);
   assert.doesNotMatch(JSON.stringify(after.thread.turns),/do-not-send/);
   if(process.env.ROVEWIRE_GATEWAY_TEST_BASE)await t.test('paired Gateway steering and queue on a desktop turn',async()=>{
-    await host.domain.pool.members.get(thread.id)?.release();
+    const idle=await call('state.read');
+    const relay=host.domain.pool.members.get(thread.id);
+    assert.ok(relay);
+    const waiting=call('state.wait',{after:idle.revision,timeout_ms:3000});
+    await relay.release();
+    const refreshed=await waiting;
+    assert.equal(refreshed.occupancy,'detached_idle');
+    assert.equal(refreshed.controls.can_submit,true);
     const current=native('desktop-nine');
     await live;
     try{await gateway(host,process.env.ROVEWIRE_GATEWAY_TEST_BASE!,true)}
@@ -364,6 +371,10 @@ test('shared desktop stdio and R3 adapter alternate without owner exit or manual
     assert.equal(count,13);
     const final=await desktop.call('thread/read',{threadId:thread.id,includeTurns:true});
     assert.equal(final.thread.turns.length,10);
+    const answers=final.thread.turns.slice(-2).map((turn:Native)=>
+      turn.items.filter((item:Native)=>item.type==='agentMessage').at(-1)?.text);
+    assert.match(answers[0],/当前轮/);
+    assert.match(answers[1],/下一轮/);
     assert.ok(final.thread.turns.every((turn:Native)=>turn.status==='completed'));
     assert.equal((await desktop.call('thread/queue/list',{threadId:thread.id})).data.length,0);
   });
