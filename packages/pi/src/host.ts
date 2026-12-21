@@ -282,6 +282,13 @@ export class PiHostService {
     this.factory = config.runtimeFactory ?? RpcPiRuntime.open;
   }
 
+  get busy(){return this.activeAttempts.size>0 || this.runtimeOpens.size>0 || this.managing.size>0}
+
+  private sessions(path:string){
+    if(!this.instanceId.startsWith('managed-'))return this.config.sessionDir;
+    return join(this.config.sessionDir,'--'+path.replace(/^[/\\]/,'').replace(/[/\\:]/g,'-')+'--');
+  }
+
   async catalog(peer: string): Promise<Catalog> {
     const workspaces = [];
     const sessions = [];
@@ -294,7 +301,7 @@ export class PiHostService {
         can_continue: this.canContinue(peer, workspace),
         can_create: this.canCreate(peer, workspace)
       });
-      const list = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
+      const list = await listSessions(workspace.path, this.sessions(workspace.path), this.config.piPackageEntry);
       for (const info of list) {
         const sessionId = this.localSessionId(workspace.id, info.id);
         using use = this.drains.has(sessionId) ? undefined : this.hold(sessionId, false);
@@ -330,7 +337,7 @@ export class PiHostService {
     const search = query.toLowerCase();
     if (kind === 'file') return fileCandidates(workspace.path, search);
     if (kind === 'session') {
-      const sessions = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
+      const sessions = await listSessions(workspace.path, this.sessions(workspace.path), this.config.piPackageEntry);
       return sessions.filter((session) => session.id !== binding.native_session_id)
         .map((session) => ({ id: session.id, label: sanitizeTitle(session.name || session.firstMessage || session.id) || session.id }))
         .filter((candidate) => candidate.label.toLowerCase().includes(search) || candidate.id.toLowerCase().includes(search))
@@ -406,7 +413,7 @@ export class PiHostService {
     const sessionPath = await findSessionPath(
       request.native_session_id,
       workspace.path,
-      this.config.sessionDir,
+      this.sessions(workspace.path),
       this.config.piPackageEntry
     );
     const file = await readSessionFile(sessionPath);
@@ -487,7 +494,7 @@ export class PiHostService {
           'a requester cannot assert adapter-created ownership'
         );
       }
-      const attestation: LeaseAttestation = requested ?? 'adapter_created';
+      const attestation: LeaseAttestation = requested ?? (binding.create_fingerprint?'adapter_created':'native_resume');
       await this.lease.acquire(sessionId, this.owner, attestation, this.config.leaseTtlMs);
       binding.attestation = attestation;
       binding.write_peer = peer;
@@ -587,7 +594,7 @@ export class PiHostService {
     const existingPath = await findSessionPath(
       nativeId,
       workspace.path,
-      this.config.sessionDir,
+      this.sessions(workspace.path),
       this.config.piPackageEntry
     ).catch((error: unknown) => {
       if (error instanceof HostError && error.code === 'not_found') return undefined;
@@ -791,6 +798,21 @@ export class PiHostService {
       const caps=this.capabilities();
       if(x.op==='host.describe')return {hosts:[caps],failures:[]};
       if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
+      if(x.op==='catalog.list'||x.op==='catalog.search'){
+        if(!('host_ref' in x.target)||x.target.host_ref!==this.hostRef)throw new Rejection('grant_denied');
+        const c=await this.catalog(peer);
+        const selected=(id:string)=>!Array.isArray(x.body.workspace_ids)||x.body.workspace_ids.includes(id);
+        const query=String(x.body.query??'').toLowerCase();
+        const sessions=c.sessions.filter(v=>selected(v.workspace_id)&&v.title.toLowerCase().includes(query));
+        const start=Number(x.body.page??0),end=start+Number(x.body.limit??50);
+        if(!Number.isSafeInteger(start)||start<0||start>sessions.length)throw new Rejection('stale_cursor');
+        return {workspaces:c.workspaces.filter(v=>selected(v.workspace_id)).map(v=>({workspace_id:v.workspace_id,label:v.title})),
+          sessions:sessions.slice(start,end).map(v=>entry(alias(peer,this.hostRef,v.workspace_id,v.native_session_id),
+            v.workspace_id,v.title,!this.canContinue(peer,this.workspaceById(v.workspace_id)),v.busy?'managed_active':'detached_idle')),
+          has_more:end<sessions.length,...(end<sessions.length?{next:String(end)}:{})};
+      }
+      // The Gateway owns bind/create, receipts, synchronization and resource transfer.
+      if(!x.target.session_id)throw new Rejection('unsupported_capability');
       const session = x.target.session_id;
       if (this.drains.has(session)) throw new Rejection('release_pending');
       using use = this.hold(session, isWrite(x.op));
@@ -1205,7 +1227,7 @@ export class PiHostService {
       throw new HostError('invalid_request', 'Gateway attachment is unavailable');
     });
     const tools = profile.profile.tools ?? this.config.tools;
-    if (documents.some(document => 'path' in document) && !tools?.includes('read')) {
+    if (documents.some(document => 'path' in document) && tools && !tools.includes('read')) {
       throw new HostError('unsupported_capability', 'Binary or large text attachments require the Pi read tool');
     }
     const effectivePrompt = withAttachmentContext(prompt, documents);
@@ -1895,7 +1917,7 @@ export class PiHostService {
       ...(this.config.extensionPaths ? { extensionPaths: this.config.extensionPaths } : {}),
       workspace: options.workspace,
       agentDir: this.config.agentDir,
-      sessionDir: this.config.sessionDir,
+      sessionDir: this.sessions(options.workspace),
       ...(options.nativeSessionId ? { nativeSessionId: options.nativeSessionId } : {}),
       ...(options.sessionFile ? { sessionFile: options.sessionFile } : {}),
       ...(options.profile.model?.provider && options.profile.model.id
@@ -2046,7 +2068,7 @@ export class PiHostService {
         const sessionPath = await findSessionPath(
           request.native_session_id,
           workspace.path,
-          this.config.sessionDir,
+          this.sessions(workspace.path),
           this.config.piPackageEntry
         );
         await readSessionFile(sessionPath);
@@ -2135,7 +2157,7 @@ export class PiHostService {
     const binding = await this.loadBinding(sessionId);
     if (!binding) throw new HostError('not_found', 'session binding not found');
     const workspace = this.requireWorkspace(peer, binding.workspace_id);
-    if (!this.canRead(peer, workspace)) throw new HostError('grant_denied', 'workspace is not readable');
+    if (!samePath(binding.workspace_path,workspace.path)||!this.canRead(peer, workspace)) throw new HostError('grant_denied', 'workspace is not readable');
     return binding;
   }
 

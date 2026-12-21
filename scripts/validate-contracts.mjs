@@ -57,7 +57,7 @@ export function validateAdapter(id, adapter) {
   if (adapter.min_node_version !== undefined) {
     assert.equal(adapter.min_node_version, id === 'dsh' ? '24.9.0' : '22.19.0');
   }
-  assert.equal(adapter.entry, id === 'dsh' ? 'dist/index.js' : 'dist/cli.js');
+  assert.equal(adapter.entry, 'launch.mjs');
 }
 
 export function readAdapter(id) {

@@ -22,7 +22,7 @@
     "platform": {"enum": ["windows", "linux", "macos"]},
     "arch": {"enum": ["x64", "arm64"]},
     "runtime": {"const": "node"},
-    "entry": {"enum": ["dist/cli.js", "dist/index.js"]},
+    "entry": {"const": "launch.mjs"},
     "protocol_revision": {"const": 3},
     "launch_contract": {"const": 1},
     "min_node_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}

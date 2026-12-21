@@ -1,5 +1,6 @@
 import { realpath, readFile, readdir, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { delimiter, basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { boundedText, oneLine, safeLabel } from '../canonical.js';
 import { HostError } from '../errors.js';
@@ -32,14 +33,26 @@ let cached: { key: string; manager: SessionManagerLike } | undefined;
 // the bridge deadline. Use only the exact module re-exported by pinned builds.
 export async function packageIdentity(entry:string,cli?:string) {
   try {
+    if(!native(entry)||cli&&!native(cli))throw Error();
     const source=await realpath(entry);
+    if(!native(source)||!(await stat(source)).isFile())throw Error();
     const dist=dirname(source);
     const root=join(dist,'..');
+    if(!samePath(join(dirname(entry),'..'),root)||!samePath(await realpath(join(root,'package.json')),join(root,'package.json')))throw Error();
     const pkg=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
     if(pkg.name==='@earendil-works/pi-coding-agent'&&['1.8.0','1.10.0'].includes(pkg.version)&&
       basename(dist)==='dist'&&basename(source)==='index.js'&&pkg.bin?.pi==='dist/bundle/cli.js'){
       const binary=join(dist,'bundle/cli.js');
-      if(await realpath(cli??binary)===binary && (await stat(binary)).isFile())return {source,version:String(pkg.version)};
+      if(samePath(await realpath(cli??binary),binary) && (await stat(binary)).isFile()){
+        const files=[source,binary,join(root,'package.json'),join(dist,'core/session-manager.js')];
+        const stamps=await Promise.all(files.map(async file=>{
+          if(!samePath(await realpath(file),file))throw Error();
+          const st=await stat(file,{bigint:true});
+          if(!st.isFile())throw Error();
+          return [st.dev,st.ino,st.size,st.mtimeNs].join('/');
+        }));
+        return {source,version:String(pkg.version),identity:stamps.join(':')};
+      }
     }
   } catch { /* Missing files and wrong package identities fail closed. */ }
   throw new HostError('invalid_host_binary','Select the matching Pi coding agent package and CLI.');
@@ -52,9 +65,10 @@ async function managerEntry(entry:string){
 }
 
 export async function loadSessionManager(packageEntry?: string): Promise<SessionManagerLike> {
-  const key = packageEntry ?? 'auto';
-  if (cached?.key === key) return cached.manager;
   const entry = packageEntry ?? resolvePiPackageEntry();
+  const key = (await packageIdentity(entry)).identity;
+  if (cached?.key === key) return cached.manager;
+  if (cached) throw new HostError('gateway_unavailable','Restart Pi after a package change');
   const module = (await import(pathToFileURL(await managerEntry(entry)).href)) as unknown as SessionManagerModule;
   if (!module.SessionManager) {
     throw new HostError('gateway_unavailable', 'Pi package does not export SessionManager');
@@ -228,4 +242,29 @@ export async function isSessionFile(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+function native(path:string) {
+  return isAbsolute(path) && !/^(?:[\\/]{2}|\/mnt\/[a-z]\/)/i.test(path) &&
+    (process.platform!=='win32'||/^[a-z]:[\\/]/i.test(path));
+}
+
+/** Read-only enumeration. A version directory is never proof of package identity. */
+export async function discoverPi(roots=(process.env.PATH??'').split(delimiter),
+  releases=join(homedir(),'.pi','agent','install','releases')){
+  const candidates=roots.filter(native).map(base=>join(base,'node_modules'));
+  if(process.env.APPDATA)candidates.push(join(process.env.APPDATA,'npm/node_modules'));
+  if(native(releases)){
+    for(const dir of await readdir(releases,{withFileTypes:true}).catch(()=>[])){
+      if(dir.isDirectory())candidates.push(join(releases,dir.name,'node_modules'));
+    }
+  }
+  const found=new Map<string,Awaited<ReturnType<typeof packageIdentity>>>();
+  for(const base of candidates){
+    const entry=join(base,'@earendil-works/pi-coding-agent/dist/index.js');
+    try{
+      const p=await packageIdentity(entry);
+      if(p.version==='1.8.0')found.set(p.identity,p);
+    }catch{/* An unrelated npm installation does not shadow other roots. */}
+  }
+  return [...found.values()];
 }

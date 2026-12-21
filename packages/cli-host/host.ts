@@ -42,9 +42,11 @@ export class Host {
   }
 
   private readonly discovered = new Map<string,NativeThread>();
+  get busy(){return this.writers.size>0}
   async discoverHistory() {
     const roots=new Set(Object.values(this.install.workspaces).map(w=>w.root));
-    const items=this.install.name==='antigravity'?await antigravityHistory(this.install,roots):claudeHistory(this.install.home,roots);
+    if(!roots.size)return;
+    const items=this.install.name==='antigravity'?await antigravityHistory(this.install,roots):claudeHistory(this.install.home,roots,this.install.env.CLAUDE_CONFIG_DIR);
     for(const [workspace,ws] of Object.entries(this.install.workspaces)){
       const known=new Map(Array.from(this.journal.sessions(ws.root),s=>[s.native,s]));
       for(const item of items){

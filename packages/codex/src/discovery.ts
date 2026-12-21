@@ -1,44 +1,126 @@
 import {execFileSync} from 'node:child_process';
-import {existsSync,realpathSync,statSync,readFileSync} from 'node:fs';
-import {basename,delimiter,dirname,isAbsolute,join,resolve} from 'node:path';
+import {existsSync,realpathSync,statSync,readFileSync,openSync,closeSync,readSync} from 'node:fs';
+import {basename,delimiter,dirname,isAbsolute,join,resolve,relative,sep} from 'node:path';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
 
 const win=process.platform==='win32';
 const binary=win?'codex.exe':'codex';
+const invalid=()=>new Rejection('invalid_host_binary');
 function desktop(){
+  if(!win)return [process.platform==='darwin'?'/Applications/Codex.app/Contents/Resources':'/opt/Codex/resources'];
+  const ps=join(process.env.SystemRoot!,'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const query="$ErrorActionPreference='Stop'; Get-AppxPackage OpenAI.Codex | Where-Object { $_.Name -eq 'OpenAI.Codex' -and $_.PublisherId -eq '2p2nqsd0c76g0' -and $_.Publisher -eq 'CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B' -and $_.Architecture -eq '"+process.arch+"' } | Select-Object -ExpandProperty InstallLocation";
+  return execFileSync(ps,['-NoProfile','-NonInteractive','-Command',query],{encoding:'utf8',windowsHide:true,timeout:15000,
+    stdio:['ignore','pipe','ignore']}).trim().split(/\r?\n/).filter(Boolean).map(path=>join(path,'app/resources'));
+}
+// App Paths and portable installations have no package identity. Require a
+// trusted executable signature before treating one as an installation.
+function standalone(add:(exe:string)=>void) {
+  const ps=join(process.env.SystemRoot!,'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const query=[
+    "$ErrorActionPreference='Stop'",
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
+    "foreach($hive in @('HKCU:','HKLM:')) {",
+    "  $k=$hive+'\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\codex.exe'",
+    "  if(Test-Path -LiteralPath $k){(Get-Item -LiteralPath $k).GetValue('')}",
+    "}",
+    "$base=Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Packages'",
+    "if(Test-Path -LiteralPath $base){",
+    "  Get-ChildItem -LiteralPath $base -Directory -Filter 'OpenAI.Codex_*' | ForEach-Object {",
+    "    Join-Path $_.FullName 'codex-"+(process.arch==='x64'?'x86_64':'aarch64')+"-pc-windows-msvc.exe'",
+    "  }",
+    "}"
+  ].join('\n');
+  try{
+    for(const file of execFileSync(ps,['-NoProfile','-NonInteractive','-Command',query],
+      {encoding:'utf8',windowsHide:true,timeout:15000,stdio:['ignore','pipe','ignore']}).split(/\r?\n/)){
+      if(file)add(file.replace(/^"|"$/g,''));
+    }
+  }catch{/* Other discovery sources remain independent. */}
+  if(process.env.LOCALAPPDATA)add(join(process.env.LOCALAPPDATA,'Programs/OpenAI/Codex/bin/codex.exe'));
+  if(process.env.USERPROFILE)add(join(process.env.USERPROFILE,'.local/bin/codex.exe'));
+}
+function signed(exe:string){
+  const ps=join(process.env.SystemRoot!,'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const query="$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:RW_BINARY; "+
+    "if($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'OpenAI OpCo, LLC'){exit 1}";
+  execFileSync(ps,['-NoProfile','-NonInteractive','-Command',query],
+    {env:{...process.env,RW_BINARY:exe},windowsHide:true,stdio:'ignore',timeout:20000});
+}
+function candidate(path:string,base?:string){
+  const native=(p:string)=>isAbsolute(p)&&(win?/^[a-z]:[\\/]/i.test(p):!/^\/mnt\/[a-z]\//i.test(p));
+  if(!native(path))throw invalid();
+  const exe=realpathSync.native(path);
+  const info=statSync(exe,{bigint:true});
+  const name=win?basename(exe).toLowerCase():basename(exe);
+  const portable=win&&name==='codex-'+(process.arch==='x64'?'x86_64':'aarch64')+'-pc-windows-msvc.exe';
+  if(!native(exe)||name!==binary&&!portable||!info.isFile()||(!win&&(info.mode&2n)))throw invalid();
+  if(base){
+    const rel=relative(realpathSync.native(base),exe);
+    if(isAbsolute(rel)||rel.startsWith('..'+sep))throw invalid();
+  }
   if(win){
-    const ps=join(process.env.SystemRoot!,'System32/WindowsPowerShell/v1.0/powershell.exe');
-    const query="Get-AppxPackage OpenAI.Codex | Where-Object { $_.Publisher -eq 'CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B' -and $_.Architecture -eq '"+process.arch+"' } | Select-Object -First 1 -ExpandProperty InstallLocation";
-    const path=execFileSync(ps,['-NoProfile','-NonInteractive','-Command',query],{encoding:'utf8',windowsHide:true,timeout:15000}).trim();
-    if(path)return join(path,'app/resources',binary);
-  }else return process.platform==='darwin'?'/Applications/Codex.app/Contents/Resources/codex':'/opt/Codex/resources/codex';
+    const fd=openSync(exe,'r');
+    try{
+      const bytes=Buffer.alloc(64);
+      if(readSync(fd,bytes)!==64||bytes.readUInt16LE()!==0x5a4d)throw invalid();
+      if(readSync(fd,bytes,0,6,bytes.readUInt32LE(60))!==6||bytes.readUInt32LE()!==17744||
+          bytes.readUInt16LE(4)!==(process.arch==='x64'?0x8664:0xaa64))throw invalid();
+    }finally{closeSync(fd)}
+  }
+  return {exe,identity:[info.dev,info.ino,info.size,info.mtimeNs].join('/')};
+}
+export function installations(dirs=(process.env.PATH??'').split(delimiter)){
+  const found=new Map<string,ReturnType<typeof candidate>>();
+  const add=(path:string,base?:string)=>{
+    try{
+      const item=candidate(path,base);
+      if(found.has(item.identity))return;
+      if(win&&!base){
+        signed(item.exe);
+        if(candidate(path).identity!==item.identity)return;
+      }
+      found.set(item.identity,item);
+    }catch{/* skip invalid entries independently */}
+  };
+  let appxError=false;
+  try{for(const base of desktop())add(join(base,binary),base)}catch{appxError=true}
+  if(win)standalone(add);
+  const roots=new Set<string>();
+  if(win&&process.env.APPDATA)roots.add(join(process.env.APPDATA,'npm/node_modules/@openai/codex'));
+  for(const dir of dirs){
+    if(!isAbsolute(dir)||win&&!/^[a-z]:[\\/]/i.test(dir))continue;
+    const target=join(dir,binary);
+    add(target);
+    roots.add(join(dir,'node_modules/@openai/codex'));
+    if(!win&&existsSync(target))roots.add(resolve(dirname(realpathSync(target)),'..'));
+  }
+  const variant='codex-'+process.platform+'-'+process.arch;
+  const triple=(process.arch==='x64'?'x86_64':'aarch64')+(win?'-pc-windows-msvc':process.platform==='darwin'?'-apple-darwin':'-unknown-linux-musl');
+  const metadata=(root:string)=>JSON.parse(readFileSync(join(root,'package.json'),'utf8'));
+  for(const root of roots){
+    try{
+      const pkg=metadata(root);
+      if(pkg.name!=='@openai/codex'||pkg.bin?.codex!=='bin/codex.js')continue;
+    }catch{continue}
+    for(const base of [join(root,'node_modules/@openai',variant),join(root,'..',variant),root]){
+      if(base!==root){
+        try{
+          const pkg=metadata(base);
+          if(!['@openai/'+variant,'@openai/codex'].includes(pkg.name)||
+             !pkg.os?.includes(process.platform)||!pkg.cpu?.includes(process.arch))continue;
+        }catch{continue}
+      }
+      for(const layout of ['bin','codex'])add(join(base,'vendor',triple,layout,binary),base);
+    }
+  }
+  return {candidates:[...found.values()],appxError};
 }
 export function discover(override?:string){
-  const candidate=(path:string)=>{
-    if(!isAbsolute(path)||(!win&&/^\/mnt\/[a-z]\//i.test(path)))throw new Rejection('invalid_host_binary');
-    const exe=realpathSync(path);
-    if(basename(exe)!==binary||!statSync(exe).isFile()||(!win&&(statSync(exe).mode&2)))throw new Rejection('invalid_host_binary');
-    return exe;
-  };
-  try{
-    if(override!==undefined)return candidate(override);
-    const app=desktop();
-    if(app&&existsSync(app))return candidate(app);
-    for(const dir of (process.env.PATH??'').split(delimiter)){
-      if(!isAbsolute(dir))continue;
-      const target=join(dir,binary);
-      if(existsSync(target)&&!realpathSync(target).endsWith('.js'))return candidate(target);
-      const root=win?join(dir,'node_modules/@openai/codex'):existsSync(target)?resolve(dirname(realpathSync(target)),'..'):'';
-      if(!root||!existsSync(join(root,'package.json')))continue;
-      const pkg=JSON.parse(readFileSync(join(root,'package.json'),'utf8'));
-      if(pkg.name!=='@openai/codex'||pkg.bin?.codex!=='bin/codex.js')continue;
-      const variant='codex-'+process.platform+'-'+process.arch;
-      const triple=(process.arch==='x64'?'x86_64':'aarch64')+(win?'-pc-windows-msvc':process.platform==='darwin'?'-apple-darwin':'-unknown-linux-musl');
-      for(const base of [join(root,'node_modules/@openai',variant),join(root,'..',variant),root]){
-        const path=join(base,'vendor',triple,'codex',binary);
-        if(existsSync(path))return candidate(path);
-      }
-    }
-  }catch{/* Explicit failures never fall through to another installation. */}
-  throw new Rejection('invalid_host_binary',{remedy:'Select the native Codex executable for this platform.'});
+  if(override!==undefined){
+    try{return candidate(override).exe}catch{throw invalid()}
+  }
+  const {candidates,appxError}=installations();
+  if(candidates.length!==1)throw new Rejection(candidates.length?'installation_required':appxError?'appx_unavailable':'invalid_host_binary');
+  return candidates[0]!.exe;
 }

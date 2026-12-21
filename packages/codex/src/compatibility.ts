@@ -1,8 +1,8 @@
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync,mkdirSync,readFileSync,readdirSync,realpathSync,statSync} from 'node:fs';
+import {mkdtempSync,lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync,statSync} from 'node:fs';
 import {join} from 'node:path';
 import {environment} from './process.js';
-import {Rpc} from './rpc.js';
+import {Rpc,observeCreation} from './rpc.js';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
 import data from "./compatibility-matrix.json" with {type:"json"};
 const matrix:Record<string,typeof data[keyof typeof data]>=data;
@@ -11,17 +11,26 @@ export const questions=['item/commandExecution/requestApproval','item/fileChange
 export function checkStore(files:string[],version:string,writer?:string){
   if(files.length===0)return;
   const row=matrix[version];
-  if(!row||!writer||row.writer!==writer||files.some(f=>/\.(sqlite|db)$/.test(f)&&!row.generations.includes(f)))
-    throw new Rejection('incompatible_store',{detected_version:version,remedy:'Verify store generation and select its matching desktop kernel.'});
+  if(!row||!writer||row.writer!==writer||files.some(f=>{
+    const base=f.replace(/-(wal|shm|journal)$/i,'');
+    return /\.(sqlite|db)$/i.test(base)&&(!row.generations.includes(base)||!files.includes(base));
+  }))
+    throw new Rejection('incompatible_store',{detected_version:version,remedy:'A verified desktop connection is required for this store.'});
 }
 export function versionOf(output:string){
-  const version=output.trim().match(/^codex-cli (\d+)\.(\d+)\.(\d+)(-[\w.-]+)?$/);
-  if(!version||Number(version[1])===0&&Number(version[2])<177)
+  const version=output.trim().match(/^codex-cli (0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/);
+  if(!version||version.slice(1,4).some(n=>!Number.isSafeInteger(+n))||
+    Number(version[1])===0&&(Number(version[2])<177||Number(version[2])===177&&Number(version[3])<3)||
+    version[4]&&!Object.hasOwn(matrix,version[0].slice(10)))
     throw new Rejection('incompatible_kernel',{detected_version:version?.[0].slice(10)??'unknown',required_version:'0.177.3',
       remedy:'Use the desktop kernel or upgrade the official CLI.'});
   return version[0].slice(10);
 }
 export async function qualify(exe:string,home:string,scratch:string,writer?:string){
+  if(writer!==undefined)throw new Rejection('incompatible_store');
+  home=realpathSync(home);
+  const initial=statSync(home,{bigint:true});
+  if(!initial.isDirectory()||readdirSync(home).length)throw new Rejection('incompatible_store');
   const identity=()=>{const s=statSync(exe,{bigint:true});return [s.ino,s.size,s.mtimeNs,s.dev].join('/')};
   const stamp=identity();
   const verify=()=>{if(stamp!==identity())throw new Rejection('incompatible_kernel')};
@@ -40,13 +49,54 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
   }
   const probe=new Rpc({exe,home:dir,version,verify},()=>{});
   try{await probe.initialize()}finally{probe.drain();await probe.exited}
-  home=realpathSync(home);
-  checkStore(readdirSync(home),version,writer);
-  const initial=statSync(home);
-  return {exe,version,home,verify:()=>{
+  // No external assertion establishes authorship. An empty store must still
+  // be empty when the first controlled process is started.
+  const verifyRoot=()=>{
     verify();
-    const current=statSync(home);
-    if(initial.ino!==current.ino||initial.dev!==current.dev)throw new Rejection('incompatible_store');
-    checkStore(readdirSync(home),version,writer??version);
-  }};
+    const current=statSync(home,{bigint:true});
+    if(initial.ino!==current.ino||initial.dev!==current.dev||realpathSync(home)!==home)throw new Rejection('incompatible_store');
+  };
+  // Keep this proof local to the installation that opened a fresh home.
+  // Never accept a caller-supplied version or infer authorship on restart.
+  let created:Map<string,string>|undefined;
+  const inspect=()=>{
+    verifyRoot();
+    const files=readdirSync(home);
+    if(!Object.hasOwn(matrix,version))throw new Rejection('incompatible_kernel');
+    checkStore(files,version,version);
+    const databases=new Map<string,string>();
+    for(const file of files.filter(f=>/\.(sqlite|db)(-(wal|shm|journal))?$/i.test(f))){
+      const path=join(home,file);
+      const s=lstatSync(path,{bigint:true});
+      if(!s.isFile()||s.dev!==initial.dev||s.nlink!==1n||realpathSync(path)!==path)
+        throw new Rejection('incompatible_store');
+      if(/\.(sqlite|db)$/i.test(file))databases.set(file,[s.dev,s.ino,s.birthtimeNs].join('/'));
+    }
+    return databases;
+  };
+  const check=()=>{
+    if(!created){
+      verifyRoot();
+      if(readdirSync(home).length)throw new Rejection('incompatible_store');
+      return;
+    }
+    const now=inspect();
+    if(now.size!==created.size||[...created].some(([name,id])=>now.get(name)!==id))
+      throw new Rejection('incompatible_store');
+  };
+  const installation={exe,version,home,verify:check};
+  observeCreation(installation,event=>{
+    if(!created){
+      if(event!=='initialized')throw new Rejection('incompatible_store');
+      created=inspect();
+    }else if(event==='turn'){
+      // This kernel creates two more databases lazily during its first turn.
+      const now=inspect();
+      for(const [name,id] of created)if(now.get(name)!==id)throw new Rejection('incompatible_store');
+      for(const name of now.keys())if(!created.has(name)&&!['thread_history_1.sqlite','turn_metadata_1.sqlite'].includes(name))
+        throw new Rejection('incompatible_store');
+      created=now;
+    }else check();
+  });
+  return installation;
 }

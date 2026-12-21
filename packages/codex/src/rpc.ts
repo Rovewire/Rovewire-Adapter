@@ -20,6 +20,12 @@ export function rpcFailure(method: string, params: Native, error: Native) {
   return error.code === -32602 ? 'invalid_request' : 'outcome_unknown';
 }
 
+// An owned stdio handshake is the only source of the first-creation record.
+// Cloned descriptors and desktop relays cannot populate it.
+const observers=new WeakMap<Installation,(event:'initialized'|'turn')=>void>();
+export function observeCreation(install:Installation,record:(event:'initialized'|'turn')=>void){
+  observers.set(install,record);
+}
 let outstanding=0,buffered=0;
 export class Rpc implements Channel{
   private id=0;
@@ -46,6 +52,7 @@ export class Rpc implements Channel{
         this.clear();
         try{
           const value=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(line));
+          if(value.method==='turn/completed'&&!this.i.sharedEndpoint)observers.get(this.i)?.('turn');
           if(value.method)this.handle(value.method,value.params??{},value.id);
           else this.pending.get(value.id)?.(!value.error,value.error??value.result);
         }catch{return this.fail()}
@@ -67,8 +74,9 @@ export class Rpc implements Channel{
   }
   async initialize(experimental=false){
     const r=await this.call('initialize',{clientInfo:{name:'rovewire',title:'Rovewire',version:'0.0.1'},capabilities:experimental?{experimentalApi:true}:null});
-    if(!r?.userAgent||this.i.sharedEndpoint&&(r.codexHome!==this.i.home||!r.userAgent.includes('/'+this.i.version+' ')))throw new Rejection('incompatible_kernel');
+    if(!r?.userAgent||(this.i.sharedEndpoint||observers.has(this.i))&&(r.codexHome!==this.i.home||!r.userAgent.includes('/'+this.i.version+' ')))throw new Rejection('incompatible_kernel');
     this.send({method:'initialized'});
+    if(!this.i.sharedEndpoint)observers.get(this.i)?.('initialized');
     return this;
   }
   call(method:string,params:Native):Promise<Native>{
@@ -90,7 +98,7 @@ export class Rpc implements Channel{
   }
   reply(id:number|string,result:Native,failed=false){this.send(failed?{id,error:result}:{id,result})}
   drain(force=false){
-    if(force&&process.platform!=='win32'&&this.child.exitCode===null&&!this.child.signalCode)this.child.kill('SIGTERM');
+    if(force&&!this.i.sharedEndpoint&&this.child.exitCode===null&&!this.child.signalCode)this.child.kill('SIGTERM');
     else this.child.stdin.end();
   }
 }

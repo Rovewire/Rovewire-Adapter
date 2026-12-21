@@ -187,7 +187,7 @@ test('read and write opens report cursor zero; only write open takes a lease', {
     await readFile(join(env.stateDir, 'leases', leaseFiles[0] as string), 'utf8')
   ) as { session_id: string; attestation: string };
   assert.equal(lease.session_id, readOpen.session_id);
-  assert.equal(lease.attestation, 'adapter_created');
+  assert.equal(lease.attestation, 'native_resume');
 });
 
 test(
@@ -1447,4 +1447,17 @@ test('Pi idle retirement respects queue, compaction, route authority and runtime
   assert.equal(await host.releaseIdle(sessionId), true);
   assert.equal(runtime.closeCalls, 1);
   assert.equal(host.runtimeStatus().open_sessions, 0);
+});
+
+test('unbound R3 catalog supports an empty grant table without session lookup',async t=>{
+  const env=await createTestEnvironment();
+  const host=hostFor(env,new FakeRuntimeFactory({sessionId:env.sessionId}));
+  t.after(async()=>{await host.close();await rm(env.root,{recursive:true,force:true})});
+  host.config.workspaces=[];
+  for(const op of ['catalog.list','catalog.search']){
+    const response=await host.exchange('alice',{method:'host_exchange',op,revision:3,
+      request_id:'16727ac3-1e59-4e99-844b-000000000001',target:{host_ref:host.hostRef},
+      body:op==='catalog.list'?{}:{query:'test'}});
+    assert.deepEqual((response as {result:object}).result,{sessions:[],workspaces:[],has_more:false});
+  }
 });

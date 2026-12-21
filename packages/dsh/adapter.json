@@ -6,7 +6,7 @@
   "platform": "windows",
   "arch": "x64",
   "runtime": "node",
-  "entry": "dist/index.js",
+  "entry": "launch.mjs",
   "protocol_revision": 3,
   "launch_contract": 1,
   "min_node_version": "24.9.0"

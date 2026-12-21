@@ -28,8 +28,8 @@ function transcript(path:string,id:string,allowed?:Set<string>){
   return {cwd,messages};
 }
 
-export function claudeHistory(home:string,allowed?:Set<string>){
-  const base=join(home,'.claude','projects');
+export function claudeHistory(home:string,allowed?:Set<string>,config?:string){
+  const base=join(config??join(home,'.claude'),'projects');
   const found:NativeThread[]=[];
   if(!existsSync(base))return found;
   for(const dir of readdirSync(base,{withFileTypes:true})){

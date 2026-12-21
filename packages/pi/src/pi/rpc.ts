@@ -69,7 +69,7 @@ export class PiRpcProcess extends EventEmitter {
       (process.platform === 'win32' ? key.toUpperCase() : key).startsWith('PI_ROVEWIRE_');
     for (const [key, value] of Object.entries(process.env)) {
       // The adapter token must not be readable by tools running in the child.
-      if (isReserved(key)) continue;
+      if (!/^(PATH|PATHEXT|COMSPEC|SystemRoot|SystemDrive|WINDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|LANG|LC_ALL|PI_CODING_AGENT_DIR|XDG_CONFIG_HOME)$/i.test(key)) continue;
       childEnv[key] = value;
     }
     for (const [key, value] of Object.entries(options.env ?? {})) {

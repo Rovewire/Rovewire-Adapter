@@ -2,7 +2,7 @@ import childProcess from 'node:child_process'
 import { isAbsolute } from 'node:path'
 
 const instructions = [
-  '--bare', '--print', '--verbose', '--input-format', 'stream-json',
+  '--print', '--verbose', '--input-format', 'stream-json',
   '--output-format', 'stream-json', '--include-partial-messages',
   '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config',
   '--disable-slash-commands', '--setting-sources', '',
@@ -16,7 +16,8 @@ const deadlineMs = 5 * 60_000
 const exitGraceMs = 5_000
 const messages = {
   invalid_request: 'Invalid Claude Code turn parameters.',
-  authentication: 'Claude Code requires a configured provider for bare mode.',
+  authentication: 'Claude Code authentication failed.',
+  provider_ineligible: 'Provider access denied.',
   execution_failed: 'Claude Code could not execute this turn.',
   cancelled: 'Claude Code invocation cancelled.',
   outcome_unknown: 'Claude Code did not confirm the turn. Check the session before retrying.',
@@ -71,7 +72,8 @@ function transcript({ conversationId: resume, onConversation, onText }, onResult
     read(message) {
       if (!message || typeof message.type !== 'string' || result) throw failure('outcome_unknown')
       if (conversationId && message.session_id !== conversationId) throw failure('outcome_unknown')
-      if (message.error === 'authentication_failed') throw failure('authentication')
+      if (message.status === 403 || message.error === 'permission_error') throw failure('provider_ineligible')
+      if (message.status === 401 || message.error === 'authentication_failed') throw failure('authentication')
       if (message.type === 'result' && (message.is_error || message.subtype !== 'success')) {
         throw failure('execution_failed')
       }
@@ -89,7 +91,7 @@ function transcript({ conversationId: resume, onConversation, onText }, onResult
       }
       // A CLI cache invalidation may precede init. It is neither session
       // identity nor an acknowledgement. Only init can authorize output.
-      if (!conversationId && message.type === 'system' && message.subtype === 'ui_invalidate') return
+      if (!conversationId && message.type === 'system' && ['ui_invalidate','session_title_changed'].includes(message.subtype)) return
       if (!conversationId) throw failure('outcome_unknown')
       if (message.type === 'stream_event' && !message.parent_tool_use_id) {
         const event = message.event
@@ -114,7 +116,9 @@ export async function runTurn(options) {
   if (!options || typeof options !== 'object') throw failure('invalid_request')
   validate(options)
   const { executable, cwd, prompt, conversationId, signal, env } = options
-  const args = conversationId ? [...instructions, '--resume', conversationId] : [...instructions]
+  const flags = env?.ANTHROPIC_API_KEY ? instructions : [...instructions.slice(0,-1), 'user', '--settings', '{"disableAllHooks":true}']
+  const args = conversationId ? [...flags, '--resume', conversationId] : [...flags]
+  if (env?.ANTHROPIC_API_KEY) args.unshift('--bare')
   // Keep the user message as a content block for native history and explicit resume.
   const input = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: prompt }] } }
   let child

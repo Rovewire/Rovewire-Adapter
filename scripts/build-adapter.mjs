@@ -77,8 +77,14 @@ function bundleDsh() {
 }
 
 function smoke(cwd) {
+  const rejected = spawnSync(process.execPath, [
+    '--permission','--allow-fs-read='+cwd,adapter.entry,'managed-1-test',
+  ],{cwd,input:Buffer.from([0,0,0,2,123,125]),timeout:15000,env:{...process.env,NODE_OPTIONS:'',NODE_PATH:''}});
+  assert.equal(rejected.status,1);
+  assert.equal(rejected.stdout.readUInt32BE(),rejected.stdout.length-4);
+  assert.deepEqual(JSON.parse(rejected.stdout.subarray(4)),{error:'invalid_request'});
   const result = spawnSync(process.execPath, [
-    '--permission', '--allow-fs-read=' + cwd, adapter.entry, ...(id === 'pi' ? ['--help'] : []),
+    '--permission', '--allow-fs-read=' + cwd, id==='dsh'?'dist/index.js':'dist/cli.js', ...(id === 'pi' ? ['--help'] : []),
   ], { cwd, encoding: 'utf8', timeout: 15000, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' } });
   if (result.error) throw result.error;
   // Existing CLIs reject an absent installation. Reaching that specific error
@@ -102,6 +108,8 @@ try {
   const compiled = join(work, 'compiled');
   compile(dir, compiled);
   add('adapter.json', join(dir, 'adapter.json'));
+  add('launch.mjs',join(root,'scripts/launch.mjs'));
+  if(id==='dsh')add('dsh-bootstrap.mjs',join(dir,'scripts/bootstrap.mjs'));
   add('licenses/Apache-2.0.txt', join(root, 'LICENSE'));
   const { name, version, type, engines } = json(join(dir, 'package.json'));
   files.set('package.json', encode({ name, version, type, engines, main: './' + adapter.entry }));

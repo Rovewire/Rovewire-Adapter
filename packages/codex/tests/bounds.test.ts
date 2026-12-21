@@ -88,6 +88,13 @@ test('version and storage gates and reader method denial before process launch',
   assert.throws(()=>checkStore(['state_5.sqlite'],version));
   assert.throws(()=>checkStore(['state_6.sqlite'],version,version));
   checkStore(['state_5.sqlite'],version,version);
+  for(const f of ['state_6.SQLITE','state_5.sqlite-wal','state_5.sqlite-SHM','x.DB-journal'])
+    assert.throws(()=>checkStore([f],version,version),/incompatible_store/);
+  checkStore(['state_5.sqlite','state_5.sqlite-wal'],version,version);
+  for(const v of ['0.177.0','0.177.2','0.177.3-beta','0.179.0-alpha.5.2','00.180.0'])
+    assert.throws(()=>versionOf('codex-cli '+v),/incompatible_kernel/);
+  assert.equal(versionOf('codex-cli 0.177.3'),'0.177.3');
+  assert.equal(versionOf('codex-cli '+version),version);
   checkStore(['state_5.sqlite','memories_v2_1.sqlite','.opencodex-native-main.claim.sqlite','.opencodex-native-main.owner.sqlite','.opencodex-native-profile.lock.sqlite'],version,version);
   assert.throws(()=>checkStore(['memories_v2_2.sqlite'],version,version));
   const reader=new Reader({exe:'',home:'',version,verify:()=>assert.fail()});
@@ -139,4 +146,24 @@ test('queued follow-up protects a standalone writer without taking over desktop 
     assert.equal(writer.idle,true);
     writer.closed=true;writer.refresh();
   }
+});
+
+test('writer deadline retains ownership until the child close event',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const pool=new Pool();
+  const rpc=channel();
+  const drains:boolean[]=[];
+  const writer=await pool.acquire('slow',()=>({...rpc,drain:(force=false)=>drains.push(force)}),
+    async()=> 'slow',()=>{});
+  const outcome=writer.release();
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  assert.deepEqual(drains,[false,true]);
+  t.mock.timers.tick(2000);
+  assert.equal(await outcome,false);
+  assert.equal(pool.size,1);
+  await assert.rejects(pool.acquire('slow',channel,async()=> 'slow',()=>{}),/release_pending/);
+  rpc.drain();
+  await rpc.exited;
+  assert.equal(pool.size,0);
 });

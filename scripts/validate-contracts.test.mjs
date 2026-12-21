@@ -9,6 +9,7 @@ const catalog = () => json(join(root, 'catalog.json'));
 
 test('all release manifests, discovery sources and catalog targets agree', () => {
   for (const id of ids) {
+    assert.equal(readAdapter(id).entry,'launch.mjs');
     validateDiscovery(id, discovery(id));
     readAdapter(id);
   }

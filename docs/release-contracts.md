@@ -79,20 +79,7 @@ Import `validLaunchContract`, `validHostUpdateGrantsRequest` and
 `validHostUpdateGrantsReply` from `@rovewire-labs/common/launch-contract`.
 These validators check message shape and path syntax. Hosts must separately
 verify local file identity, ownership, package containment and channel access.
-The four CLI entries and the DSH Cordis plugin entry still use their existing
-startup interfaces. The declared version identifies the target contract.
-
-* Require native absolute paths and a loopback listener. Port 0 requests an
-  ephemeral port. Report the assigned port before registration. Use the
-  token file, never an inline credential. The optional control channel is a
-  local Windows named pipe or an absolute Unix socket path.
-* `workspaces` is a complete snapshot. Each grant has `workspace_id`,
-  `path` and explicit peer ID lists `read`, `write`, `create`. An empty
-  snapshot allows the handshake with no project enumeration or submission.
-* Start at grants revision 0. Authenticate the control channel, match
-  `host_ref` and `generation`, and compare `expected_grants_revision`
-  with live state. Atomically replace all grants at the next revision.
-  Acknowledge success with `op`, `host_ref`, `generation` and the applied
-  `grants_revision`. Reject stale requests without mutation. Empty replacement
-  revokes every grant. Check replies against the pending request before
-  updating routing. This local operation leaves the R3 exchange unchanged.
+All five archives use the [managed host control contract](managed-host-control.md).
+The Gateway starts the extracted launch.mjs over inherited private pipes.
+The builder checks entry loading and invalid-frame rejection. Use native
+acceptance tests to qualify an installation and provider separately.

@@ -1,9 +1,8 @@
 import {capabilities} from '../src/dsh-host.js';
 import { projectDsh } from '../src/dsh-exchange.js';
 import { deepStrictEqual, equal, match, doesNotMatch, rejects, throws } from 'node:assert/strict';
-import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { connect, createServer } from 'node:net';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -47,24 +46,22 @@ function internalUser(seq: number, kind: string): FixtureEvent {
   } };
 }
 
-async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLimits?: object) {
+async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLimits?: object, scoped=false) {
   const dir = await mkdtemp(join(tmpdir(), 'rovewire-host-test-'));
   const tokenFile = join(dir, 'token');
   await writeFile(tokenFile, token, { mode: 0o600 });
-  const reserve = createServer();
-  reserve.listen(0, '127.0.0.1');
-  await once(reserve, 'listening');
-  const address = reserve.address();
-  if (!address || typeof address === 'string') throw new Error('Expected a TCP address');
-  const { port } = address;
-  await new Promise<void>((resolve, reject) => reserve.close(error => error ? reject(error) : resolve()));
+  let port=0;
+  const grants=[{workspace_id:'w',path:dir,read:['b'.repeat(64)],write:[],create:[]}];
   let cleanup: (() => void) | undefined;
   const ctx = {
     get: (name: string) => name === 'attachments' && imageLimits ? { imageLimits } : undefined,
     fiber: { effect: (start: () => () => void) => { cleanup = start(); } },
-    workspaceRegistry: { list: () => [{ id: 'ws', path: 'workspace', sessionIds: ['test'] }], get: () => ({ id: 'ws', path: 'workspace', sessionIds: ['test'] }) },
+    workspaceRegistry: { list: () => [new class {
+      get id(){return 'ws'} get path(){return dir} get sessionIds(){return ['test']}
+    }()], get: () => ({ id: 'ws', path: 'workspace', sessionIds: ['test'] }) },
     sessionQuery: { observeSession: async () => ({ header: {}, events, [Symbol.dispose]() {} }) },
     sessionController: {
+      list: async()=>({items:[{sessionId:'test',updatedAt:0}]}),
       observeEvent: async function* () { yield { type: 'ready' }; },
       state: async () => ({ running: false }),
       prompt: async (payload: object) => { prompts.push(payload); return { accepted: true }; },
@@ -72,11 +69,12 @@ async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLi
     },
     logger: () => ({ warn() {} }),
   } as unknown as Context;
-  try { await apply(ctx, { tokenFile, port }); }
+  try { await apply(ctx, { tokenFile, port,ready(p){port=p},...(scoped?{grants,hostRef:'dsh:test'}:{}) }); }
   catch (error) { cleanup?.(); await rm(dir, { recursive: true, force: true }); throw error; }
   return {
-    async read(after?: number, request?: object): Promise<ReadResult> {
-      const frame = Buffer.from(JSON.stringify({ token, peer: 'b'.repeat(64),
+    grants,
+    async read(after?: number, request?: object,peer="b".repeat(64)): Promise<ReadResult> {
+      const frame = Buffer.from(JSON.stringify({ token, peer,
         revision: 3, command: request ?? { op: 'read', session_id: 'test', after } }));
       const length = Buffer.alloc(4);
       length.writeUInt32BE(frame.length);
@@ -367,4 +365,19 @@ test('R3 read route cannot dispatch a prompt to the shared DSH controller', asyn
   const reply = await host.read(undefined, request);
   match(JSON.stringify(reply), /grant_denied/);
   equal(prompts.length, 0);
+});
+
+test('dynamic port and getter-backed DSH catalog filter both sessions and roots per peer',async t=>{
+  const host=await startHost([],[],undefined,true);
+  t.after(host.close);
+  const command={op:'host_exchange',exchange:{method:'host_exchange',op:'catalog.list',revision:3,
+    request_id:'16727ac3-1e59-4e99-844b-000000000001',target:{host_ref:'dsh:test'},body:{}}};
+  const list=async(peer:string)=>{
+    const r=await host.read(undefined,command,peer.repeat(64)) as unknown as {body:{result:{sessions:unknown[];workspaces:unknown[]}}};
+    return [r.body.result.workspaces.length,r.body.result.sessions.length];
+  };
+  deepStrictEqual(await list('b'),[1,1]);
+  deepStrictEqual(await list('c'),[0,0]);
+  host.grants.length=0;
+  deepStrictEqual(await list('b'),[0,0]);
 });

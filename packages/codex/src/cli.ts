@@ -4,7 +4,8 @@ import {Host,qualify,discover,serve} from './index.js';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
 try{
   const config=JSON.parse(readFileSync(process.argv[2]!,'utf8'));
-  const installation=await qualify(discover(config.exe),config.home,config.state,config.verified_writer);
+  if(Object.hasOwn(config,'verified_writer'))throw new Rejection('incompatible_store');
+  const installation=await qualify(discover(config.exe),config.home,config.state);
   if(config.shared_endpoint!==undefined){
     if(typeof config.shared_endpoint!=='string'||!config.shared_endpoint)throw new Rejection('invalid_request');
     Object.assign(installation,{sharedEndpoint:config.shared_endpoint});

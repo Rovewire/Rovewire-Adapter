@@ -40,9 +40,9 @@ test('one tools-off writer streams text once and reconciles a missing suffix', a
   assert.equal(launch.options.shell, false)
   assert.equal(launch.options.windowsHide, true)
   assert.deepEqual(launch.args, [
-    '--bare', '--print', '--verbose', '--input-format', 'stream-json',
+    ...(process.env.ANTHROPIC_API_KEY ? ['--bare'] : []), '--print', '--verbose', '--input-format', 'stream-json',
     '--output-format', 'stream-json', '--include-partial-messages', '--tools', '',
-    '--permission-mode', 'dontAsk', '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '',
+    '--permission-mode', 'dontAsk', '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', ...(process.env.ANTHROPIC_API_KEY ? [''] : ['user','--settings','{"disableAllHooks":true}']),
   ])
 })
 

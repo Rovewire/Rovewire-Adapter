@@ -142,10 +142,7 @@
           "const": "zip"
         },
         "entry": {
-          "enum": [
-            "dist/cli.js",
-            "dist/index.js"
-          ]
+          "const": "launch.mjs"
         },
         "url": {
           "type": "string",

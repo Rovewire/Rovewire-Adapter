@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { HostError } from './errors.js';
 import { atomicWrite, ensureDir, readJsonSettled } from './store.js';
 
-export type LeaseAttestation = 'adapter_created' | 'operator_closed';
+export type LeaseAttestation = 'adapter_created' | 'operator_closed' | 'native_resume';
 
 interface LeaseRecord {
   session_id: string;
@@ -30,7 +30,7 @@ export class SessionLease {
     try{return await run()}finally{await rmdir(guard)}
   }
   async acquire(sessionId:string,owner:string,attestation:LeaseAttestation,ttlMs=120000):Promise<LeaseRecord>{
-    if(!['adapter_created','operator_closed'].includes(attestation))throw new HostError('session_not_exclusive','Attestation required');
+    if(!['adapter_created','operator_closed','native_resume'].includes(attestation))throw new HostError('session_not_exclusive','Attestation required');
     return this.serial(sessionId,async()=>{
       const current=await this.read(sessionId);
       const ours=current?.pid===process.pid&&current.owner===owner;

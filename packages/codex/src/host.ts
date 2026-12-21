@@ -165,9 +165,10 @@ export class Host{
       if(!w)throw new Rejection('release_pending');
       if(!owner)throw new Rejection('grant_denied');
       const done=await w.release();
+      if(!done)await w.rpc.exited;
       this.journal.put({},...key);
-      return {occupancy:'external_unknown',receipt:done?receipt(x,'completed',{evidence:{kind:'process_exit',entity_id:target.session_id,
-        revision:x.request_id}}):receipt(x,'accepted')};
+      return {occupancy:'external_unknown',receipt:receipt(x,'completed',{evidence:{kind:'process_exit',entity_id:target.session_id,
+        revision:x.request_id}})};
     }
     if(op==='interaction.read'){
       if(!writable||w&&!owner)throw new Rejection('grant_denied');

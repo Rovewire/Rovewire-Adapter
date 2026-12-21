@@ -16,6 +16,7 @@ export interface ServeAddress {
 }
 
 export interface ServeOptions {
+  verify?:()=>void;
   address: ServeAddress;
   tokenFile: string;
   instanceId: string;
@@ -269,6 +270,7 @@ export async function startServe(options: ServeOptions): Promise<RunningServe> {
   const host = new PiHostService(config);
   const server = new LocalHostServer({
     host,
+    ...(options.verify?{verify:options.verify}:{}),
     token,
     address: options.address.host,
     port: options.address.port

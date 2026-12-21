@@ -19,7 +19,7 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
   const home=join(dir,'empty'),workspace=join(dir,'workspace');
   mkdirSync(home);mkdirSync(workspace);
   const address=await responses(t);
-  const install=await qualify(discover(),home,dir);
+  const install=await qualify(discover(process.env.ROVEWIRE_CODEX_TEST_EXE),home,dir);
   // Only this fresh HOME can use the loopback transport, without API keys or configuration files.
   const peer='1'.repeat(64);
   const spawn=cp.spawn;
@@ -180,7 +180,7 @@ test('shared desktop stdio and R3 adapter alternate without owner exit or manual
     if(count===8){reverseReady();await releaseReverse}
     if(count===11){gatewayReady();await wait}
   });
-  const install=await qualify(discover(),home,dir);
+  const install=await qualify(discover(process.env.ROVEWIRE_CODEX_TEST_EXE),home,dir);
   const spawn=cp.spawn;
   const mockSpawn=t.mock.method(cp,'spawn',(cmd:string,args:string[],options:Native)=>{
     if(cmd!==install.exe)return spawn(cmd,args,options);
