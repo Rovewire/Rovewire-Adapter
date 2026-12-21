@@ -1,0 +1,432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {"$ref": "#/$defs/codex"},
+    {"$ref": "#/$defs/claude-code"},
+    {"$ref": "#/$defs/antigravity"},
+    {"$ref": "#/$defs/dsh"},
+    {"$ref": "#/$defs/pi"}
+  ],
+  "$defs": {
+    "codex": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "agent_id", "adapter_id", "display_name", "platforms"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "agent_id": {"const": "codex"},
+        "adapter_id": {"const": "codex"},
+        "display_name": {"const": "Codex"},
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["os", "arch", "runtime_env", "sources", "identity"],
+            "properties": {
+              "os": {"$ref": "#/$defs/os"},
+              "arch": {"$ref": "#/$defs/arch"},
+              "runtime_env": {"$ref": "#/$defs/runtime_env"},
+              "sources": {
+                "type": "array",
+                "minItems": 7,
+                "uniqueItems": true,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "path"],
+                      "properties": {
+                        "type": {"const": "known_path"},
+                        "path": {"const": "${LOCALAPPDATA}/Programs/OpenAI/Codex/bin/codex.exe"}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "path"],
+                      "properties": {"type": {"const": "known_path"},"path": {"const": "~/.local/bin/codex.exe"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "name", "publisher_id", "publisher", "entry"],
+                      "properties": {
+                        "type": {"const": "appx"},
+                        "name": {"const": "OpenAI.Codex"},
+                        "publisher_id": {"const": "2p2nqsd0c76g0"},
+                        "publisher": {"const": "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B"},
+                        "entry": {"const": "app/resources/codex.exe"}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "name"],
+                      "properties": {"type": {"const": "app_paths"},"name": {"const": "codex.exe"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "names"],
+                      "properties": {"type": {"const": "path"},"names": {"const": ["codex.exe", "codex.cmd", "codex.ps1"]}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package_id", "entry"],
+                      "properties": {
+                        "type": {"const": "winget"},
+                        "package_id": {"const": "OpenAI.Codex"},
+                        "entry": {"const": "codex-${target}.exe"}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package", "platform_package", "roots", "entries"],
+                      "properties": {
+                        "type": {"const": "npm"},
+                        "package": {"const": "@openai/codex"},
+                        "platform_package": {"const": "@openai/codex-win32-x64"},
+                        "roots": {"const": ["nested", "hoisted", "package"]},
+                        "entries": {"const": ["vendor/${target}/bin/codex.exe", "vendor/${target}/codex/codex.exe"]}
+                      }
+                    }
+                  ]
+                }
+              },
+              "identity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["executable", "package"],
+                "properties": {"executable": {"const": "codex.exe"},"package": {"const": "@openai/codex"}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "claude-code": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "agent_id", "adapter_id", "display_name", "platforms"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "agent_id": {"const": "claude-code"},
+        "adapter_id": {"const": "claude-code"},
+        "display_name": {"const": "Claude Code"},
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["os", "arch", "runtime_env", "sources", "identity"],
+            "properties": {
+              "os": {"$ref": "#/$defs/os"},
+              "arch": {"$ref": "#/$defs/arch"},
+              "runtime_env": {"$ref": "#/$defs/runtime_env"},
+              "sources": {
+                "type": "array",
+                "minItems": 5,
+                "uniqueItems": true,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "path"],
+                      "properties": {"type": {"const": "known_path"},"path": {"const": "${USERPROFILE}/.local/bin/claude.exe"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "path", "version_depth"],
+                      "properties": {
+                        "type": {"const": "known_path"},
+                        "path": {"const": "${USERPROFILE}/.local/share/claude/versions"},
+                        "version_depth": {"const": 1}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package_id", "entry"],
+                      "properties": {
+                        "type": {"const": "winget"},
+                        "package_id": {"const": "Anthropic.ClaudeCode"},
+                        "entry": {"const": "claude.exe"}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package"],
+                      "properties": {"type": {"const": "npm"},"package": {"const": "@anthropic-ai/claude-code"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "names"],
+                      "properties": {"type": {"const": "path"},"names": {"const": ["claude.exe", "claude.cmd", "claude.ps1"]}}
+                    }
+                  ]
+                }
+              },
+              "identity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["executable", "package"],
+                "properties": {"executable": {"const": "claude.exe"},"package": {"const": "@anthropic-ai/claude-code"}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "antigravity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "agent_id", "adapter_id", "display_name", "platforms"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "agent_id": {"const": "antigravity"},
+        "adapter_id": {"const": "antigravity"},
+        "display_name": {"const": "Antigravity"},
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["os", "arch", "runtime_env", "sources", "identity", "exclusions"],
+            "properties": {
+              "os": {"$ref": "#/$defs/os"},
+              "arch": {"$ref": "#/$defs/arch"},
+              "runtime_env": {"$ref": "#/$defs/runtime_env"},
+              "sources": {
+                "type": "array",
+                "minItems": 4,
+                "uniqueItems": true,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "path"],
+                      "properties": {"type": {"const": "known_path"},"path": {"const": "${LOCALAPPDATA}/agy/bin/agy.exe"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "names"],
+                      "properties": {"type": {"const": "path"},"names": {"const": ["agy.exe"]}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package_id", "entry"],
+                      "properties": {
+                        "type": {"const": "winget"},
+                        "package_id": {"const": "Google.AntigravityCLI"},
+                        "entry": {"const": "agy.exe"}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "name"],
+                      "properties": {"type": {"const": "app_paths"},"name": {"const": "agy.exe"}}
+                    }
+                  ]
+                }
+              },
+              "identity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["executable"],
+                "properties": {"executable": {"const": "agy.exe"}}
+              },
+              "exclusions": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["filenames"],
+                "properties": {"filenames": {"const": ["Antigravity.exe"]}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "dsh": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "agent_id", "adapter_id", "display_name", "platforms"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "agent_id": {"const": "dsh"},
+        "adapter_id": {"const": "dsh"},
+        "display_name": {"const": "DSH"},
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["os", "arch", "runtime_env", "sources", "identity", "exclusions"],
+            "properties": {
+              "os": {"$ref": "#/$defs/os"},
+              "arch": {"$ref": "#/$defs/arch"},
+              "runtime_env": {"$ref": "#/$defs/runtime_env"},
+              "sources": {
+                "type": "array",
+                "minItems": 2,
+                "uniqueItems": true,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package"],
+                      "properties": {"type": {"const": "npm"},"package": {"const": "@deepseek-ai/dsh"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "names"],
+                      "properties": {"type": {"const": "path"},"names": {"const": ["dsh.exe", "dsh.cmd", "dsh.ps1"]}}
+                    }
+                  ]
+                }
+              },
+              "identity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["require_package", "package", "bin", "engines"],
+                "properties": {
+                  "require_package": {"const": true},
+                  "package": {"const": "@deepseek-ai/dsh"},
+                  "bin": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["dsh"],
+                    "properties": {"dsh": {"const": "lib/bin.js"}}
+                  },
+                  "engines": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["node"],
+                    "properties": {"node": {"const": ">=24.9.0"}}
+                  }
+                }
+              },
+              "exclusions": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["segments", "unowned_commands"],
+                "properties": {"segments": {"const": ["_npx"]},"unowned_commands": {"const": true}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "pi": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "agent_id", "adapter_id", "display_name", "platforms"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "agent_id": {"const": "pi"},
+        "adapter_id": {"const": "pi"},
+        "display_name": {"const": "Pi"},
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["os", "arch", "runtime_env", "sources", "identity", "exclusions"],
+            "properties": {
+              "os": {"$ref": "#/$defs/os"},
+              "arch": {"$ref": "#/$defs/arch"},
+              "runtime_env": {"$ref": "#/$defs/runtime_env"},
+              "sources": {
+                "type": "array",
+                "minItems": 4,
+                "uniqueItems": true,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package"],
+                      "properties": {"type": {"const": "npm"},"package": {"const": "@earendil-works/pi-coding-agent"}}
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package", "legacy"],
+                      "properties": {
+                        "type": {"const": "npm"},
+                        "package": {"const": "@mariozechner/pi-coding-agent"},
+                        "legacy": {"const": true}
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "package", "version_file", "package_root"],
+                      "properties": {
+                        "type": {"const": "managed_package"},
+                        "package": {"const": "@earendil-works/pi-coding-agent"},
+                        "version_file": {"const": "~/.pi/agent/install/current-version"},
+                        "package_root": {
+                          "const": "~/.pi/agent/install/releases/${version}/node_modules/@earendil-works/pi-coding-agent"
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["type", "names"],
+                      "properties": {"type": {"const": "path"},"names": {"const": ["pi.exe", "pi.cmd", "pi.ps1"]}}
+                    }
+                  ]
+                }
+              },
+              "identity": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["require_package", "package", "legacy_package", "bin_key"],
+                "properties": {
+                  "require_package": {"const": true},
+                  "package": {"const": "@earendil-works/pi-coding-agent"},
+                  "legacy_package": {"const": "@mariozechner/pi-coding-agent"},
+                  "bin_key": {"const": "pi"}
+                }
+              },
+              "exclusions": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["packages", "unowned_commands"],
+                "properties": {"packages": {"const": ["pi"]},"unowned_commands": {"const": true}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "os": {"enum": ["windows", "linux", "macos"]},
+    "arch": {"enum": ["x64", "arm64"]},
+    "runtime_env": {"enum": ["native", "wsl"]}
+  }
+}

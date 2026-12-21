@@ -24,15 +24,15 @@ import { GatewayTransport } from '@rovewire-labs/common/gateway-transport';
 import { validRequest } from '@rovewire-labs/common/manifest';
 ```
 
-The root exports the same API as the seven subpaths `gateway-transport`,
-`gateway-wire`, `json`, `manifest`, `session-exchange`, `live-window` and
+The root exports the same API as the eight subpaths `gateway-transport`,
+`gateway-wire`, `json`, `manifest`, `session-exchange`, `live-window`, `launch-contract` and
 `contract-data`.
 
 ## Integration archive
 
 From a clean repository checkout, run `node scripts/build-integration.mjs`.
-The build uses Git, Node, npm and the system ZIP tools (zip and unzip on Unix,
-tar.exe on Windows). It verifies all entry points from a fresh extraction with
+The build uses Git, Node and npm. It verifies the frozen catalog, all five
+discovery rules and all entry points from a fresh extraction with
 filesystem reads restricted to that extraction. The ZIP and its SHA-256 sidecar
 are written to `dist/` at the repository root.
 

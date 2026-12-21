@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "catalog_version",
+    "protocol_revision",
+    "adapters"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "catalog_version": {
+      "const": "0.0.1"
+    },
+    "protocol_revision": {
+      "const": 3
+    },
+    "adapters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "codex",
+        "claude-code",
+        "antigravity",
+        "dsh",
+        "pi"
+      ],
+      "properties": {
+        "codex": {
+          "$ref": "#/$defs/adapter"
+        },
+        "claude-code": {
+          "$ref": "#/$defs/adapter"
+        },
+        "antigravity": {
+          "$ref": "#/$defs/adapter"
+        },
+        "dsh": {
+          "$ref": "#/$defs/adapter"
+        },
+        "pi": {
+          "$ref": "#/$defs/adapter"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "adapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "qualification",
+        "artifacts"
+      ],
+      "properties": {
+        "qualification": {
+          "$ref": "#/$defs/qualification"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artifact"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "qualification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "supported_installations"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "unverified",
+            "discoverable",
+            "connectable",
+            "chat_qualified",
+            "release_qualified"
+          ]
+        },
+        "supported_installations": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "native",
+              "npm",
+              "appx",
+              "managed_package"
+            ]
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "os",
+        "arch",
+        "runtime_env",
+        "format",
+        "entry",
+        "url",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "os": {
+          "enum": [
+            "windows",
+            "linux",
+            "macos"
+          ]
+        },
+        "arch": {
+          "enum": [
+            "x64",
+            "arm64"
+          ]
+        },
+        "runtime_env": {
+          "enum": [
+            "native",
+            "wsl"
+          ]
+        },
+        "format": {
+          "const": "zip"
+        },
+        "entry": {
+          "enum": [
+            "dist/cli.js",
+            "dist/index.js"
+          ]
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https://github\\.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v0\\.0\\.1/[a-z0-9-]+-v0\\.0\\.1\\.zip$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    }
+  }
+}

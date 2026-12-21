@@ -41,6 +41,10 @@
     "./contract-data": {
       "types": "./dist/contract-data.d.ts",
       "default": "./dist/contract-data.js"
+    },
+    "./launch-contract": {
+      "types": "./dist/launch-contract.d.ts",
+      "default": "./dist/launch-contract.js"
     }
   },
   "files": [

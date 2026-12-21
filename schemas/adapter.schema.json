@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "adapter_id",
+    "agent_id",
+    "version",
+    "platform",
+    "arch",
+    "runtime",
+    "entry",
+    "protocol_revision",
+    "launch_contract"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "adapter_id": {"enum": ["codex", "claude-code", "antigravity", "dsh", "pi"]},
+    "agent_id": {"enum": ["codex", "claude-code", "antigravity", "dsh", "pi"]},
+    "version": {"const": "0.0.1"},
+    "platform": {"enum": ["windows", "linux", "macos"]},
+    "arch": {"enum": ["x64", "arm64"]},
+    "runtime": {"const": "node"},
+    "entry": {"enum": ["dist/cli.js", "dist/index.js"]},
+    "protocol_revision": {"const": 3},
+    "launch_contract": {"const": 1},
+    "min_node_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}
+  }
+}
