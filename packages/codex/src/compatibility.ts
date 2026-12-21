@@ -3,7 +3,7 @@ import {mkdtempSync,mkdirSync,readFileSync,readdirSync,realpathSync,statSync} fr
 import {join} from 'node:path';
 import {environment} from './process.js';
 import {Rpc} from './rpc.js';
-import {Rejection} from './session-exchange.js';
+import {Rejection} from '@rovewire-labs/common/session-exchange';
 import data from "./compatibility-matrix.json" with {type:"json"};
 const matrix:Record<string,typeof data[keyof typeof data]>=data;
 export const methods=['thread/list','thread/read','thread/turns/list','thread/items/list','modelProvider/list','model/list','permissionProfile/list'];

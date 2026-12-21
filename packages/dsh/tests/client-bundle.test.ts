@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
 
-const root = fileURLToPath(new URL('../../', import.meta.url));
+const root = fileURLToPath(new URL('../../../', import.meta.url));
 
 async function attachmentBinding(sender: object, timeout: () => AbortSignal = () => new AbortController().signal,
   attachmentLimits: object | null = { image: true, file: true, transferBytes: 8388608 }) {

@@ -9,7 +9,7 @@
  */
 import { spawn } from 'node:child_process';
 
-const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 20000)'],
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 20000)'],
   { stdio: ['ignore', 'inherit', 'inherit'] });
 child.unref();
-setInterval(() => {}, 1000);
+process.stdin.resume();

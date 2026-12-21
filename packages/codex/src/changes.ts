@@ -1,4 +1,4 @@
-import {alias,Rejection,type LocalExchange} from './session-exchange.js';
+import {alias,Rejection,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
 import {slice} from './catalog.js';
 export class Changes{

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { alias, Rejection, type LocalExchange, type Row } from '../session-exchange.js';
+import { alias, Rejection, type LocalExchange, type Row } from '@rovewire-labs/common/session-exchange';
 
 type Dialog = { native: string; attempt: string; until: number; view: Row; options?: string[] };
 const string = (s: unknown): s is string => typeof s === 'string' && Buffer.byteLength(s) <= 16384;

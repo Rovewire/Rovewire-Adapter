@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type Socket } from 'node:net';
-import { hello, limits, validReply, validRequest } from './manifest.js';
-import { row, type Row } from './session-exchange.js';
+import { hello, limits, validReply, validRequest } from '@rovewire-labs/common/manifest';
+import { row, type Row } from '@rovewire-labs/common/session-exchange';
 import type { Host } from './host.js';
 
 type Connector = Pick<Host, 'exchange' | 'close'>;

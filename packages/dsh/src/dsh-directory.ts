@@ -1,4 +1,4 @@
-import {alias,row, Rejection, type LocalExchange, type Row } from './session-exchange.js';
+import {alias,row, Rejection, type LocalExchange, type Row } from '@rovewire-labs/common/session-exchange';
 
 type Event = { seq: number; type: string; data: unknown };
 type ModelChoice = { provider: string; model: string; reasoningEffort?: string };

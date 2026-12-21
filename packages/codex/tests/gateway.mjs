@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {createServer} from 'node:net';
 import {createInterface} from 'node:readline';
 import assert from 'node:assert/strict';
-import {GatewayTransport} from '../../dsh/dist/gateway-transport.js';
+import {GatewayTransport} from '@rovewire-labs/common/gateway-transport';
 const base=process.argv[2];
 const state=mkdtempSync(join(base,'paired-'));
 const bridge=join(base,'owned/debug/rovewire-gateway-bridge');

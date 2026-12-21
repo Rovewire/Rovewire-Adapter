@@ -22,7 +22,8 @@ described in the [build guide](../README.md). The implementation rules are in
 | --- | --- |
 | `PI_ROVEWIRE_REAL=1 npm --prefix packages/pi test` | The real Pi test waits for the idle retirement event. Subsequent passive reads leave zero live writers. The next authorized prompt continues the original session. Queue, compaction and timer races also have isolated tests. |
 | `npm --prefix packages/dsh test` | A read-only prompt never reaches the controller. A pending question blocks a fresh start even when the loop is paused. Record any skipped native controller and Gateway tests. |
-| `npm --prefix packages/codex test` | Read routes cannot dispatch writes. A conflicting native writer and an ambiguous post-dispatch failure produce different results. |
+| `node scripts/build-common.mjs` | All paired R3 fixtures validate. Read routes cannot dispatch binding writes. |
+| `npm --prefix packages/codex test` | A conflicting native writer and an ambiguous post-dispatch failure produce different results. |
 | `npm --prefix packages/claude-code test` and `npm --prefix packages/antigravity test` | The two drivers run separately. Each also executes the same shared journal, admission, cancellation and restart suite. Count the shared suite once when reporting unique cases. |
 
 For the native Codex test, point `ROVEWIRE_CODEX_TEST_ROOT` at an isolated

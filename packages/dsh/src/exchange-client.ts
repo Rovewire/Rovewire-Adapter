@@ -1,8 +1,8 @@
 import { SessionPreview } from './session-preview.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { dshSubmissionScope, GatewayTransport } from './gateway-transport.js';
-import { GatewayError } from './gateway-wire.js';
-import { isRecord, type JsonValue } from './json.js';
+import { dshSubmissionScope, GatewayTransport } from '@rovewire-labs/common/gateway-transport';
+import { GatewayError } from '@rovewire-labs/common/gateway-wire';
+import { isRecord, type JsonValue } from '@rovewire-labs/common/json';
 import type { RemoteUiSettingsController } from './remote-ui.js';
 
 type Fields = Record<string, JsonValue>;

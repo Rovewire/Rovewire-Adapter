@@ -1,11 +1,11 @@
-import {alias} from './session-exchange.js';
-import {TurnWindow,Windows} from './live-window.js';
+import {alias} from '@rovewire-labs/common/session-exchange';
+import {TurnWindow,Windows} from '@rovewire-labs/common/live-window';
 import {Interactions} from './interactions.js';
 import {Changes} from './changes.js';
 import type {Writer} from './writer-pool.js';
 import type {Native} from './rpc.js';
 import {tool} from './projection.js';
-import {toolArguments} from './session-exchange.js';
+import {toolArguments} from '@rovewire-labs/common/session-exchange';
 
 export class Feed{
   readonly cards:Interactions;

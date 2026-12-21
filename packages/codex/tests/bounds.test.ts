@@ -1,18 +1,17 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {randomUUID} from 'node:crypto';
-import {budgets,Windows,TurnWindow,tail} from '../src/live-window.js';
+import {Windows} from '@rovewire-labs/common/live-window';
 import {Feed} from '../src/live.js';
 import {Pool,Writer} from '../src/writer-pool.js';
 import {Interactions} from '../src/interactions.js';
 import {Reader} from '../src/reader.js';
 import {Journal} from '../src/journal.js';
-import {validReply,validRequest,valid,manifest,reads} from '../src/manifest.js';
-import {responses} from '../src/contract-data.js';
+import {valid} from '@rovewire-labs/common/manifest';
+import {responses} from '@rovewire-labs/common/contract-data';
 import {versionOf,checkStore,questions} from '../src/compatibility.js';
 import {discover} from '../src/discovery.js';
-import {exchange,respond,status,type LocalExchange} from '../src/session-exchange.js';
+import {exchange,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import {project} from '../src/projection.js';
 import {Changes} from '../src/changes.js';
 import {select} from '../src/permissions.js';
@@ -29,58 +28,6 @@ function channel(){
   return {call:async()=>({}),reply:(id:string|number,data:Native,failed=false)=>{replies.push({id,data,failed})},
     exited,drain:()=>exit(),replies} satisfies Channel&{replies:Native[]};
 }
-test('closed paired request and response fixtures, including unknown field and revision rejection',()=>{
-  assert.equal(fixtures.length,51);
-  for(const {request,data}of fixtures){
-    assert.ok(validRequest(request)&&validReply(data));
-    assert.throws(()=>exchange({...request,revision:2}));
-    assert.equal(validReply({...data,extra:true}),false);
-    assert.equal(validRequest({...request,body:{...request.body,unexpected:true}}),false);
-  }
-  shape('Manifest',manifest({host:'generic',adapter:'3',version:'v',content:['text'],enabled:reads}));
-});
-test('UTF-8 and escaped tail, block, argument and output hard limits',()=>{
-  for(const limit of [budgets.block,budgets.tool])for(const length of [limit-2,limit-1]){
-    const s='a'.repeat(length);assert.equal(size(tail(s,limit)),limit);
-    const text=tail('茶"😀\n'.repeat(60000),limit);
-    assert.ok(size(text)<=limit&&!text.includes('�'));
-  }
-  const w=new TurnWindow('a','t');
-  w.text('id','text','a'.repeat(65537));
-  w.tool('call','shell','start','running',{arguments:'x'.repeat(32769),output:'u'.repeat(32769)});
-  const b=w.baseline() as Native;
-  shape('Baseline',b);
-  assert.ok(size(b.blocks[0])<=65536&&size(b.blocks[0])>=65534);
-  assert.equal(size(b.blocks[1].tool.arguments),32768);
-  assert.equal(size(b.blocks[1].tool.output),32768);
-  assert.ok(b.truncated&&b.gaps.length);
-});
-test('late readers, atomic baselines, byte/frame overflow, 8 producer slots and immediate cleanup',async()=>{
-  const pool=new Windows();
-  let retained=0;
-  for(let i=0;i<8;i++){
-    const w=pool.reserve(String(i),()=>new TurnWindow('a','t'));
-    const old=w.baseline();
-    for(let n=0;n<19;n++)w.text(String(n),'reasoning','😀'.repeat(18000));
-    assert.equal(w.pull(old).reason,'ring_overflow');
-    assert.ok(w.counts.ring<=1048576&&w.counts.baseline<=524288);
-    for(let n=0;n<1025;n++)w.text('part','text','x');
-    assert.equal(w.counts.frames,1024);
-    for(let n=0;n<257;n++)w.text('b'+n,'text','');
-    assert.equal(w.counts.blocks,256);
-    const baseline=w.baseline();
-    const first=w.wait({...baseline,wait_ms:10000});
-    w.text('b256','text','end');
-    const batch=await first;
-    assert.deepEqual(batch,w.pull(baseline));shape('Live',batch);
-    retained+=w.counts.ring+w.counts.baseline+budgets.pending+budgets.queue;
-  }
-  assert.ok(retained<=18*1024*1024);
-  assert.throws(()=>pool.reserve('9',()=>new TurnWindow('x','x')),/backpressure/);
-  const old=pool.current('0')!;
-  pool.clear();old.text('late','text','ignored');
-  assert.deepEqual(old.counts,{blocks:0,baseline:0,frames:0,ring:0});
-});
 test('writer single flight, soft 3, hard 4, pending, unknown and stale timer exclusion',async t=>{
   t.mock.timers.enable({apis:['setTimeout','Date']});
   const a=new Pool(),b=new Pool();
@@ -179,20 +126,6 @@ test('only a matching resume refusal establishes an external writer before dispa
   assert.equal(rpcFailure('turn/start', {}, {message:'database locked'}), 'outcome_unknown');
 });
 
-test('read routes cannot dispatch binding writes, including claims and resource writes', async () => {
-  for (const op of ['message.submit','session.release','attempt.cancel','interaction.claim',
-    'interaction.respond','resource.write','model.select','session.resume']) {
-    const fixture = fixtures.find((v:Native) => v.request.op === op);
-    for (const mode of [undefined, 'read']) {
-      const x = exchange({...fixture.request, route:{mode}});
-      const reply = await respond(x, () => assert.fail('dispatched ' + op));
-      assert.ok('error' in reply);
-      assert.equal(reply.error.code, 'grant_denied', op);
-      assert.equal(reply.error?.effect, 'none', op);
-    }
-  }
-});
-
 test('queued follow-up protects a standalone writer without taking over desktop turns',()=>{
   for(const shared of [false,true]){
     const writer=new Writer('id',channel(),9000);
@@ -205,24 +138,5 @@ test('queued follow-up protects a standalone writer without taking over desktop 
     feed.push('turn/completed',{threadId:'id',turn:{id:'followup'}});
     assert.equal(writer.idle,true);
     writer.closed=true;writer.refresh();
-  }
-});
-
-test('state.wait preserves a valid wire reply and never revises a snapshot for its reason',async()=>{
-  const caps=manifest({host:'codex:local',version:'1',adapter:'1',enabled:[...reads,'state.wait'],content:['text']});
-  for(const [occupancy,blocking,changed,reason] of [
-    ['managed_active',false,false,'timeout'],['managed_active',false,true,'changed'],
-    ['detached_idle',false,false,'idle'],['managed_active',true,false,'input_required']
-  ] as const){
-    const snapshot=status(caps,'head',occupancy,true,blocking?{
-      pending_interactions_summary:{count:1,kinds:['approval'],blocking:true,claimable:false,unclaimed:false}
-    }:{});
-    const x=exchange({revision:3,method:'host_exchange',op:'state.wait',request_id:randomUUID(),
-      target:{session_id:'s',binding_id:'b'},body:{after:changed?'old':snapshot.revision,timeout_ms:0}});
-    const r:Native=await respond(x,()=>snapshot);
-    assert.equal(r.result.reason,reason);
-    assert.equal(r.result.revision,snapshot.revision);
-    assert.ok(validReply(r),reason);
-    assert.ok(!('reason' in snapshot));
   }
 });

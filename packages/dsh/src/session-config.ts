@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { SELECTION_ID } from './config-schema.js';
-import { isNonEmptyString, isRecord } from './json.js';
+import { isNonEmptyString, isRecord } from '@rovewire-labs/common/json';
 import {
   READ_ONLY_PRESET, validateProfile, WorkspacePolicyError,
   type AgentPermissionPreset, type ProfileCeiling, type RemoteDevice, type WorkspaceExposure, type WorkspaceMode,

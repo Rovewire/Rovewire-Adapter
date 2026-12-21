@@ -1,5 +1,5 @@
 import {resolve} from 'node:path';
-import {alias,Rejection,type LocalExchange} from './session-exchange.js';
+import {alias,Rejection,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
 export interface ReadApi{call(method:string,p:Native):Promise<Native>}
 export async function all(reader:ReadApi,method:string,params:Native){

@@ -1,11 +1,11 @@
 /** Cordis entry point for the Rovewire connection and optional host adapter. */
 import { Service, type Context, type Plugin } from '@deepseek-ai/cordis';
-import { isInteger, isNonEmptyString, isRecord, isStringArray } from './json.js';
+import { isInteger, isNonEmptyString, isRecord, isStringArray } from '@rovewire-labs/common/json';
 import { REQUESTER_ID_PATTERN } from './receipts.js';
-import { GATEWAY_CAPABILITIES } from './gateway-wire.js';
+import { GATEWAY_CAPABILITIES } from '@rovewire-labs/common/gateway-wire';
 import { ExchangePanel } from './exchange-client.js';
 export { ExchangeClient, ExchangePanel } from './exchange-client.js';
-import { GatewayTransport, type GatewayAttach } from './gateway-transport.js';
+import { GatewayTransport, type GatewayAttach } from '@rovewire-labs/common/gateway-transport';
 
 import { Config as configSchema } from './config-schema.js';
 import { ConfigError, parseDevice, parseExposure, parsePresets } from './session-config.js';
@@ -23,11 +23,11 @@ export { ConfigError };
 export * from './workspace-policy.js';
 export * from './remote-lifecycle.js';
 export type { ConversationRow, ConversationView } from './conversation-view.js';
-export * from './json.js';
+export * from '@rovewire-labs/common/json';
 export * from './receipts.js';
 export * from './storage.js';
-export * from './gateway-wire.js';
-export * from './gateway-transport.js';
+export * from '@rovewire-labs/common/gateway-wire';
+export * from '@rovewire-labs/common/gateway-transport';
 export * from './session-replica.js';
 export * from './session-catalog.js';
 export * from './remote-ui.js';

@@ -1,0 +1,59 @@
+{
+  "name": "@rovewire-labs/common",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./gateway-transport": {
+      "types": "./dist/gateway-transport.d.ts",
+      "default": "./dist/gateway-transport.js"
+    },
+    "./gateway-wire": {
+      "types": "./dist/gateway-wire.d.ts",
+      "default": "./dist/gateway-wire.js"
+    },
+    "./json": {
+      "types": "./dist/json.d.ts",
+      "default": "./dist/json.js"
+    },
+    "./manifest": {
+      "types": "./dist/manifest.d.ts",
+      "default": "./dist/manifest.js"
+    },
+    "./session-exchange": {
+      "types": "./dist/session-exchange.d.ts",
+      "default": "./dist/session-exchange.js"
+    },
+    "./live-window": {
+      "types": "./dist/live-window.d.ts",
+      "default": "./dist/live-window.js"
+    },
+    "./contract-data": {
+      "types": "./dist/contract-data.d.ts",
+      "default": "./dist/contract-data.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "generate": "node generate.mjs",
+    "typecheck": "npm run generate && tsc --noEmit",
+    "build": "npm run generate && tsc -p tsconfig.build.json",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test \".test-dist/tests/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3"
+  }
+}

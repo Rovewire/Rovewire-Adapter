@@ -52,7 +52,7 @@ that explicitly rejects the current account's eligibility yields
 Investigate uncertain turns in the native conversation before sending
 another request. There is no automatic replay.
 
-Run `npm ci --ignore-scripts` and `npm test` from this directory. The deterministic
+Run `node ../../scripts/build-common.mjs` from this directory before installing the adapter. Run `npm ci --ignore-scripts` and `npm test` from this directory. The deterministic
 suite uses a local child process and requires no login or model requests.
 
 ## Native signed-out check

@@ -13,7 +13,8 @@ entries intact. Removing a workspace grant hides its entries.
 
 ## Start a connector
 
-From either package directory, run `npm ci --ignore-scripts` and `npm run build`
+From either connector directory, run `node ../../scripts/build-common.mjs`,
+`npm ci --ignore-scripts` and `npm run build`
 with Node 22.19 or newer. Use an official native executable on the same system.
 The version check accepts Claude Code 2.x from 2.1.220 and Antigravity 1.x
 from 1.6.1. Select the `claude` or `agy` executable directly (`.exe` on Windows).

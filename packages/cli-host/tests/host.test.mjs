@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,8 +11,8 @@ import { setImmediate } from 'node:timers/promises';
 const load = name => import(pathToFileURL(resolve('dist', name + '.js')));
 const { Host } = await load('host');
 const { driverName } = await load('driver');
-const { validReply } = await load('manifest');
-const { alias } = await load('session-exchange');
+const connector = createRequire(resolve('dist/host.js'));
+const { validReply, alias } = await import(pathToFileURL(connector.resolve('@rovewire-labs/common')).href);
 const peer = 'a'.repeat(64);
 const stranger = 'b'.repeat(64);
 const host_ref = driverName + ':local';

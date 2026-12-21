@@ -6,20 +6,16 @@ on:
     paths:
       - 'packages/pi/**'
       - '.github/workflows/pi.yml'
-      - 'packages/session-exchange.ts'
-      - 'packages/live-window.ts'
-      - 'packages/manifest.ts'
-      - 'packages/prepare.mjs'
+      - 'packages/common/**'
+      - 'scripts/build-common.mjs'
       - 'packages/*.json'
   push:
     branches: [main]
     paths:
       - 'packages/pi/**'
       - '.github/workflows/pi.yml'
-      - 'packages/session-exchange.ts'
-      - 'packages/live-window.ts'
-      - 'packages/manifest.ts'
-      - 'packages/prepare.mjs'
+      - 'packages/common/**'
+      - 'scripts/build-common.mjs'
       - 'packages/*.json'
 
 defaults:
@@ -55,6 +51,8 @@ jobs:
           cache: npm
           cache-dependency-path: packages/pi/package-lock.json
 
+      - name: Build and verify common
+        run: node ../../scripts/build-common.mjs
       - name: Install dependencies
         run: npm ci
 

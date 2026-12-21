@@ -11,7 +11,7 @@ import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {Host,qualify,discover} from '../src/index.js';
-import {validReply} from '../src/manifest.js';
+import {validReply} from '@rovewire-labs/common/manifest';
 import {Rpc,type Native} from '../src/rpc.js';
 const root=process.env.ROVEWIRE_CODEX_TEST_ROOT;
 test('isolated native stdio, two writer generations on a loopback Responses fixture',{skip:!root,timeout:120000},async t=>{

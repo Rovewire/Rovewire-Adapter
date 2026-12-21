@@ -1,5 +1,5 @@
 import {launch,type Installation} from './process.js';
-import {Rejection} from './session-exchange.js';
+import {Rejection} from '@rovewire-labs/common/session-exchange';
 export type Native=Record<string,any>;
 export type Handler=(method:string,p:Native,id?:number|string)=>void;
 export interface Channel {

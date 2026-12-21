@@ -2,7 +2,7 @@ import {spawn} from 'node:child_process';
 import {existsSync,readdirSync,realpathSync,statSync,readFileSync} from 'node:fs';
 import {isAbsolute,join} from 'node:path';
 import type {Installation} from './installation.js';
-import {Rejection,type Row} from './session-exchange.js';
+import {Rejection,type Row} from '@rovewire-labs/common/session-exchange';
 
 export type Transcript = {role:'assistant'|'user';text:string}[];
 export type NativeThread = {id:string;cwd:string;title:string;read:()=>Promise<Transcript>};

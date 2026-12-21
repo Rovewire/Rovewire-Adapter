@@ -3,12 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { Installation } from './installation.js';
 import { Journal, type Decision, type Session } from './journal.js';
-import { idle, TurnWindow } from './live-window.js';
-import { lanes, manifest, reads } from './manifest.js';
+import { idle, TurnWindow } from '@rovewire-labs/common/live-window';
+import { lanes, manifest, reads } from '@rovewire-labs/common/manifest';
 import {
   alias, entry, exchange, isWrite, receipt, Rejection, respond, row, status,
   type LocalExchange, type Row,
-} from './session-exchange.js';
+} from '@rovewire-labs/common/session-exchange';
 
 export type RunTurn = (options: {
   executable: string; cwd: string; env: NodeJS.ProcessEnv; prompt: string;

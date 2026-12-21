@@ -1,7 +1,7 @@
 import childProcess from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
-import { Rejection, row } from './session-exchange.js';
+import { Rejection, row } from '@rovewire-labs/common/session-exchange';
 
 type Workspace = { root: string; read: string[]; write: string[]; create: string[] };
 export interface Installation {

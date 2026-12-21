@@ -5,7 +5,7 @@ import { driverName, runTurn } from './driver.js';
 import { Host } from './host.js';
 import { qualify, readToken } from './installation.js';
 import { serve } from './server.js';
-import { Rejection } from './session-exchange.js';
+import { Rejection } from '@rovewire-labs/common/session-exchange';
 
 function report(code: string) {
   console.error(JSON.stringify({ code }));

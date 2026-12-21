@@ -9,7 +9,7 @@ export interface HostInputCandidate {
 }
 
 export type HostSessionRequest =
-  | { op: 'host_exchange'; exchange: import('./session-exchange.js').LocalExchange }
+  | { op: 'host_exchange'; exchange: import('@rovewire-labs/common/session-exchange').LocalExchange }
   | { op: 'describe' }
   | { op: 'catalog' }
   | { op: 'input_candidates'; session_id: string; kind: HostInputKind; query: string }

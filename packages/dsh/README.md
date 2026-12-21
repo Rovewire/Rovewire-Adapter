@@ -1,6 +1,6 @@
 # DSH connector and requester
 
-Build from this repository with Node.js 24. From `packages/dsh`, run `npm run typecheck`, `npm run build` and `npm test` with the locked development dependencies installed. Both packages copy the shared `packages/session-exchange.ts` before compiling. Edit that file directly. Generated copies are ignored.
+Run `node ../../scripts/build-common.mjs` from this directory before installing the adapter. Use Node.js 24 and run `npm ci`, `npm run typecheck`, `npm run build` and `npm test`.
 
 The Cordis entry keeps the original DSH home page. Without a Gateway endpoint the panel displays setup information. Configure a local Gateway command or supply an authenticated attachment. The Gateway checks `host_session_v1_r3` and the connector handshake. Each session request uses `host_exchange` and numeric revision 3. The authenticated local envelope carries a peer, a token, revision 3 and a command. Never log the token.
 

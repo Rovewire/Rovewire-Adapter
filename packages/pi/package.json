@@ -43,10 +43,7 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run compile:tests && node --test \".test-dist/tests/**/*.test.js\"",
     "test:real": "npm run compile:tests && node --import ./tests/support/enable-real.mjs --test \".test-dist/tests/real-*.test.js\" .test-dist/tests/cli-real.test.js",
-    "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json",
-    "prebuild": "node ../prepare.mjs",
-    "pretypecheck": "node ../prepare.mjs",
-    "precompile:tests": "node ../prepare.mjs"
+    "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0"
@@ -61,5 +58,8 @@
     "@types/node": "^24.10.1",
     "typescript": "^5.9.3"
   },
-  "private": true
+  "private": true,
+  "dependencies": {
+    "@rovewire-labs/common": "file:../common"
+  }
 }

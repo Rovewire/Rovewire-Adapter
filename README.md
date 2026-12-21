@@ -1,7 +1,7 @@
 # Rovewire Adapter
 
 First-party host connectors for [Rovewire](https://github.com/Rovewire/Rovewire).
-This repository contains **five independently built packages** implementing the sole **Host Session revision 3 (`host_session_v1_r3`)** contract. The Gateway, Core, and host applications are not bundled into any adapter.
+This repository contains **five adapters** sharing [a dependency-free runtime](packages/common/README.md) implementing the sole **Host Session revision 3 (`host_session_v1_r3`)** contract. The Gateway, Core, and host applications are not bundled into any adapter.
 
 | Package | Role | Entry points |
 | --- | --- | --- |
@@ -27,6 +27,8 @@ Use Node 24 for all five packages (Pi also tests Node 22.19.0; DSH also tests No
 Run these commands from the repository root. There is no shared install or workspace hoisting: each package owns its dependencies, TypeScript toolchain, and lockfile.
 
 ```sh
+node scripts/build-common.mjs
+
 npm --prefix packages/pi ci
 npm --prefix packages/pi run typecheck
 npm --prefix packages/pi run build
@@ -50,7 +52,9 @@ for package in claude-code antigravity; do
 done
 ```
 
-All five packages generate their local copy of the shared R3 modules (`packages/session-exchange.ts`, `packages/live-window.ts`, `packages/manifest.ts`, `packages/operations.json`, `packages/host-session-r3-{request,response}.schema.json`) via `packages/prepare.mjs` during `pretypecheck` / `prebuild` / `precompile:tests`. Edit the single source files in `packages/`, never the generated copies inside each package.
+Each adapter resolves the compiled `@rovewire-labs/common` through `file:../common`. Rebuild common after editing its sources or the registry and schemas. Only Claude Code and Antigravity use `packages/prepare.mjs --cli` to include their shared CLI host.
+
+Run `node scripts/build-integration.mjs` from a clean checkout to produce and verify the [standalone integration ZIP](packages/common/README.md#integration-archive).
 
 ## Integration and verification
 

@@ -1,7 +1,7 @@
 import {Rpc,type Native} from './rpc.js';
 import {methods} from './compatibility.js';
 import type {Installation} from './process.js';
-import {Rejection} from './session-exchange.js';
+import {Rejection} from '@rovewire-labs/common/session-exchange';
 
 export class Reader{
   private flight:Promise<Rpc>|undefined;

@@ -1,4 +1,4 @@
-import {isRecord} from './json.js';
+import {isRecord} from '@rovewire-labs/common/json';
 type Block={kind:string;text:string;order:number};
 function invalid():never{throw new Error('Live baseline required')}
 function seq(v:unknown){

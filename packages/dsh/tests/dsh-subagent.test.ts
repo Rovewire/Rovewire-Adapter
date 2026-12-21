@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { alias } from '../src/session-exchange.js';
+import { alias } from '@rovewire-labs/common/session-exchange';
 import { client, installedHost } from './support/installed-dsh.js';
 import { reply, waitFor, withInstalledProvider } from './support/dsh-provider.js';
 

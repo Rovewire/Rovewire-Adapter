@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import {readFileSync} from 'node:fs';
 import {Host,qualify,discover,serve} from './index.js';
-import {Rejection} from './session-exchange.js';
+import {Rejection} from '@rovewire-labs/common/session-exchange';
 try{
   const config=JSON.parse(readFileSync(process.argv[2]!,'utf8'));
   const installation=await qualify(discover(config.exe),config.home,config.state,config.verified_writer);

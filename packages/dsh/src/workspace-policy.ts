@@ -1,6 +1,6 @@
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { isRecord, isNonEmptyString } from './json.js';
+import { isRecord, isNonEmptyString } from '@rovewire-labs/common/json';
 
 export const AGENT_PROFILE_SCHEMA = 'roverire.agent-profile.v1';
 export const FULL_ACCESS_WARNING =

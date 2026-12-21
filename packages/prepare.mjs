@@ -1,15 +1,11 @@
-import {mkdirSync, readdirSync, copyFileSync,readFileSync,writeFileSync} from 'node:fs';
-if (process.argv.includes('--cli')) {
-  mkdirSync('src', { recursive: true });
-  const shared = new URL('./cli-host/', import.meta.url);
-  for (const file of readdirSync(shared).filter(file => file.endsWith('.ts'))) {
-    copyFileSync(new URL(file, shared), 'src/' + file);
-  }
+import { copyFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { basename } from 'node:path';
+
+if (!process.argv.includes('--cli') || !['antigravity', 'claude-code'].includes(basename(process.cwd()))) {
+  throw new Error('Run with --cli from a text CLI connector');
 }
-for(const file of ['session-exchange','manifest','live-window']){
-  copyFileSync(new URL('./'+file+'.ts',import.meta.url),'src/'+file+'.ts');
+mkdirSync('src', { recursive: true });
+const shared = new URL('./cli-host/', import.meta.url);
+for (const file of readdirSync(shared).filter(file => file.endsWith('.ts'))) {
+  copyFileSync(new URL(file, shared), 'src/' + file);
 }
-const json=file=>JSON.stringify(JSON.parse(readFileSync(new URL(file+'.json',import.meta.url),'utf8')));
-writeFileSync('src/contract-data.ts',[
-  ['registry','operations'],['requests','host-session-r3-request.schema'],['responses','host-session-r3-response.schema']
-].map(([name,file])=>'export const '+name+' = JSON.parse('+JSON.stringify(json(file))+');').join('\n'));

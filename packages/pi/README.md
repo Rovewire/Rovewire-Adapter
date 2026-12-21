@@ -98,6 +98,7 @@ A paired Gateway test and a Windows-native run require separate evidence.
 ## Build and verify
 
 ```sh
+node ../../scripts/build-common.mjs
 npm install
 npm run typecheck
 npm run build

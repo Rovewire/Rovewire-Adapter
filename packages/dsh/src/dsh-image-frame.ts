@@ -1,8 +1,8 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import { isRecord } from './json.js';
-import { limits } from './manifest.js';
-import { Rejection, type Row } from './session-exchange.js';
+import { isRecord } from '@rovewire-labs/common/json';
+import { limits } from '@rovewire-labs/common/manifest';
+import { Rejection, type Row } from '@rovewire-labs/common/session-exchange';
 
 const REQUEST_LIMIT = 24 * 1024 * 1024;
 const IMAGE_LIMIT = 8 * 1024 * 1024;

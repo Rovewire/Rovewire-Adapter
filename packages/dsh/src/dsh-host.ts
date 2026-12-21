@@ -1,5 +1,5 @@
-import {manifest,lanes,reads,resources,summary} from './manifest.js';
-import {idle} from './live-window.js';
+import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
+import {idle} from '@rovewire-labs/common/live-window';
 import { directory } from './dsh-directory.js';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -11,8 +11,8 @@ import { DshInteractions } from './dsh-interactions.js';
 import { control, controlState, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
-import { exchange, page, respond as replyR3, receipt,entry,status,alias,Rejection,type Row,type LocalExchange } from './session-exchange.js';
-import { isRecord } from './json.js';
+import { exchange, page, respond as replyR3, receipt,entry,status,alias,Rejection,type Row,type LocalExchange } from '@rovewire-labs/common/session-exchange';
+import { isRecord } from '@rovewire-labs/common/json';
 import { DshSubmissionStateError, DshSubmitJournal } from './dsh-submit-journal.js';
 import { DshFrames, RequestError, promptContent, type PromptPart } from './dsh-image-frame.js';
 

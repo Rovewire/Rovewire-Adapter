@@ -1,7 +1,7 @@
 import { sanitizeTitle } from './pi/discovery.js';
 import { projectedUserPrompt } from './attachments.js';
 import { randomUUID } from 'node:crypto';
-import { toolArguments, toolOutput, alias, gap, record, row, usage, Rejection, type Row } from './session-exchange.js';
+import { toolArguments, toolOutput, alias, gap, record, row, usage, Rejection, type Row } from '@rovewire-labs/common/session-exchange';
 import type { PiSessionEntry, PiRpcRecord } from './types.js';
 
 function accounting(key: string, native: Row, time: number, scope: string): Row {
@@ -121,7 +121,7 @@ function assistantUpdate(record: PiRpcRecord): Row | undefined {
   return { type: reason === 'aborted' || reason === 'error' ? 'error' : 'done' };
 }
 
-import {TurnWindow} from './live-window.js';
+import {TurnWindow} from '@rovewire-labs/common/live-window';
 export class LiveWindow extends TurnWindow{
   private stream:string=randomUUID();
   constructor(attempt:string=randomUUID()){super(attempt,attempt)}

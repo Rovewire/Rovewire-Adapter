@@ -1,5 +1,5 @@
 import {all,type ReadApi} from './catalog.js';
-import {alias,page,type LocalExchange} from './session-exchange.js';
+import {alias,page,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import {project} from './projection.js';
 import type {Native} from './rpc.js';
 export async function history(reader:ReadApi,threadId:string){

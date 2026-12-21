@@ -42,7 +42,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { TASK_ID_PATTERN } from './receipts.js';
-import { isInteger, isLowerHex, isNonEmptyString, isRecord } from './json.js';
+import { isInteger, isLowerHex, isNonEmptyString, isRecord } from '@rovewire-labs/common/json';
 
 /** Request identity width: 32 lowercase hex characters. */
 export const REQUEST_ID_LENGTH = 32;

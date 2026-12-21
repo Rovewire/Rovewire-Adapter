@@ -2,7 +2,7 @@
 
 This guide explains how to design, implement, and qualify a Host Session revision 3 (`host_session_v1_r3`) adapter for a local coding agent or harness in `Rovewire-Adapter`.
 
-The canonical protocol design and compiled JSON Schemas live in the public [`Rovewire`](https://github.com/Rovewire/Rovewire) repository (`docs/design/host-session-r3.md` and `docs/schemas/host-session-r3/`). Shared TypeScript helpers in this repository (`packages/session-exchange.ts`, `packages/live-window.ts`, `packages/manifest.ts`) implement the common wire, windowing, and manifest validation layers.
+The canonical protocol design and compiled JSON Schemas live in the public [`Rovewire`](https://github.com/Rovewire/Rovewire) repository (`docs/design/host-session-r3.md` and `docs/schemas/host-session-r3/`). Shared TypeScript helpers in this repository (`packages/common/src/session-exchange.ts`, `packages/common/src/live-window.ts`, `packages/common/src/manifest.ts`) implement the common wire, windowing, and manifest validation layers.
 
 ---
 
@@ -22,7 +22,7 @@ Adapters must **never** bypass Core authorization, fabricate capabilities the ho
 ## 2. Protocol handshake and Capability Manifest
 
 1. **Single wire contract:** Negotiate `capability: "host_session_v1_r3"`, `method: "host_exchange"`, and integer `revision: 3` over authenticated local transport. Reject wrong revisions, unknown fields, and retired operations before dispatch with `unsupported_capability` or `invalid_request`.
-2. **Closed Capability Manifest:** Advertise every operation in `packages/operations.json` explicitly via `Manifest.operations` (using `packages/manifest.ts`).
+2. **Closed Capability Manifest:** Advertise every operation in `packages/operations.json` explicitly via `Manifest.operations` (using `packages/common/src/manifest.ts`).
    - Only set `enabled: true` when the native host version and active runtime services actually support that operation.
    - Declare exact `directions`, `modes`, `kinds`, `scopes`, `preconditions`, `receipts`, `placements`, and hard `limits`.
    - Use first-class R3 operations for permissions (`permission.list`/`permission.select`), turn file changes (`changes.summary`/`changes.diff`), model/reasoning selection (`model.list`/`model.select`/`reasoning.select`), interactions (`interaction.claim`/`interaction.read`/`interaction.respond`), and writer release (`session.release`). Do **not** smuggle core session features into `extension.invoke`.
@@ -39,7 +39,7 @@ native host's ownership rules.
 
 ### 3.1 Dispatch rules
 
-1. Classify the operation with the R3 registry in [session-exchange.ts](../packages/session-exchange.ts).
+1. Classify the operation with the R3 registry in [session-exchange.ts](../packages/common/src/session-exchange.ts).
    A binding operation of kind `R` or `K` may read or acknowledge a cursor.
    All other binding operations require a trusted `continue` route. A missing
    mode or a read route must fail with `grant_denied` and `effect: none`
@@ -127,7 +127,7 @@ Report session ownership honestly instead of collapsing everything into `busy | 
 
 ## 5. Turn-scoped bounded live windows and memory discipline
 
-Every adapter uses `packages/live-window.ts` to support seamless mid-turn joining (switching tabs, refreshing the workbench, or opening a second view) without memory leaks:
+Every adapter uses `packages/common/src/live-window.ts` to support seamless mid-turn joining (switching tabs, refreshing the workbench, or opening a second view) without memory leaks:
 
 1. **Allocate before turn start:** Create the turn's live window and attach native stream listeners **before** dispatching the native turn start, even if zero UI subscribers are currently connected.
 2. **Capture full authorized execution:** Include text, authorized reasoning, tool calls (name, call ID, phase, status, bounded arguments), tool execution updates, and pending interaction summaries in `live.baseline`.
@@ -162,7 +162,7 @@ Every adapter uses `packages/live-window.ts` to support seamless mid-turn joinin
 
 Create a new package under `packages/<host>/` mirroring `packages/codex/`:
 
-- `package.json` (`prebuild`/`pretypecheck`/`precompile:tests` calling `node ../prepare.mjs`, independent `package-lock.json`, `typecheck`, `build`, `test`, `test:real`)
+- `package.json` (`@rovewire-labs/common` dependency set to `file:../common`, independent `package-lock.json`, `typecheck`, `build`, `test`, `test:real`)
 - `src/{discovery,compatibility,rpc,reader,writer-pool,occupancy,host,catalog,history,projection,live,interactions,controls,models,permissions,changes,server,cli,index}.ts`
 - `tests/` covering:
   - Discovery and incompatible binary/store fail-closed rejection;
@@ -171,6 +171,6 @@ Create a new package under `packages/<host>/` mirroring `packages/codex/`:
   - Mid-turn live baseline join, hard byte/frame budget boundary checks, and post-settlement zero retention;
   - Interaction decision validation, race/withdrawal handling, and cancel/unknown recovery;
   - Isolated real-host tests (`test:real`) against a temporary home and loopback mock model without secrets or fixed `sleep` waits.
-- `.github/workflows/<host>.yml` running `npm ci`, `typecheck`, `build`, and `test`.
+- `.github/workflows/<host>.yml` running `node ../../scripts/build-common.mjs` from the adapter directory before `npm ci`, `typecheck`, `build`, and `test`.
 
 Before claiming support, complete the paired Gateway qualification in [docs/acceptance.md](acceptance.md).

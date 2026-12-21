@@ -64,11 +64,8 @@
     "typecheck": "tsc --noEmit",
     "license:check": "node scripts/check-licenses.mjs",
     "build": "tsc -p tsconfig.build.json",
-    "test": "npm run compile:tests && node --test \".test-dist/tests/**/*.test.js\"",
-    "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json",
-    "prebuild": "node ../prepare.mjs",
-    "pretypecheck": "node ../prepare.mjs",
-    "precompile:tests": "node ../prepare.mjs"
+    "test": "npm run compile:tests && node --test \".test-dist/dsh/tests/**/*.test.js\"",
+    "compile:tests": "node -e \"for (const dir of ['.test-dist/dsh', '.test-dist/common']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0"
@@ -79,7 +76,8 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "3.19.0"
+    "@deepseek-ai/schemastery": "3.19.0",
+    "@rovewire-labs/common": "file:../common"
   },
   "private": true
 }

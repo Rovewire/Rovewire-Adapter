@@ -1,4 +1,4 @@
-import { toolArguments, toolOutput, alias, gap, record, row, usage, type Row } from './session-exchange.js';
+import { toolArguments, toolOutput, alias, gap, record, row, usage, type Row } from '@rovewire-labs/common/session-exchange';
 
 export function projectDsh(scope: string, event: { seq: number; time?: number; type: string; data: unknown }, details = false): Row[] {
   const { type, data, time } = event;

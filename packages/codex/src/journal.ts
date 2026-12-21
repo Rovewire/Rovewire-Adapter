@@ -1,5 +1,5 @@
 import {DatabaseSync} from 'node:sqlite';
-import {alias,Rejection,type LocalExchange} from './session-exchange.js';
+import {alias,Rejection,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
 export class Journal{
   private readonly db;

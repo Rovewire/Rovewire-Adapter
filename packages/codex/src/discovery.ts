@@ -1,7 +1,7 @@
 import {execFileSync} from 'node:child_process';
 import {existsSync,realpathSync,statSync,readFileSync} from 'node:fs';
 import {basename,delimiter,dirname,isAbsolute,join,resolve} from 'node:path';
-import {Rejection} from './session-exchange.js';
+import {Rejection} from '@rovewire-labs/common/session-exchange';
 
 const win=process.platform==='win32';
 const binary=win?'codex.exe':'codex';

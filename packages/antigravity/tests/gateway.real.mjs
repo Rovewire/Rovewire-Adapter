@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import test from 'node:test';
-import { GatewayTransport } from '../../dsh/dist/gateway-transport.js';
+import { GatewayTransport } from '@rovewire-labs/common/gateway-transport';
 import { antigravityHistory } from '../dist/native-history.js';
 import { Host } from '../dist/host.js';
 import { qualify } from '../dist/installation.js';

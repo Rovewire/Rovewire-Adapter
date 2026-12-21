@@ -14,14 +14,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import type { JsonValue } from '../src/json.js';
+import type { JsonValue } from '@rovewire-labs/common/json';
 import {
   GatewayError,
   type EventBatch,
   type SessionLogEntry,
   type SnapshotPage,
   type SnapshotTask,
-} from '../src/gateway-wire.js';
+} from '@rovewire-labs/common/gateway-wire';
 import {
   FileReplicaStore,
   MemoryReplicaStore,
@@ -35,7 +35,7 @@ import {
   type ReplicaTransport,
 } from '../src/session-replica.js';
 
-const FIXTURE_URL = new URL('../../tests/fixtures/replica-sync-v1.json', import.meta.url);
+const FIXTURE_URL = new URL('../../../tests/fixtures/replica-sync-v1.json', import.meta.url);
 
 interface IncrementalStep {
   after: number;

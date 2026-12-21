@@ -1,7 +1,7 @@
 import {createServer} from 'node:net';
 import {timingSafeEqual} from 'node:crypto';
-import {hello,validReply} from './manifest.js';
-import {row} from './session-exchange.js';
+import {hello,validReply} from '@rovewire-labs/common/manifest';
+import {row} from '@rovewire-labs/common/session-exchange';
 import type {Host} from './host.js';
 export function serve(host:Host,token:string,port:number){
   if(token.length<32)throw new Error('Missing adapter token');

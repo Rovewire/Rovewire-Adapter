@@ -1,4 +1,4 @@
-import { alias, Rejection, row, type LocalExchange, type Row } from './session-exchange.js';
+import { alias, Rejection, row, type LocalExchange, type Row } from '@rovewire-labs/common/session-exchange';
 
 type Text = { type: 'text'; text: string };
 type Action = { kind: 'edit'; content: Text[] } | { kind: 'remove' | 'steer' };
