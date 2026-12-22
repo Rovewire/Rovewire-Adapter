@@ -74,7 +74,7 @@ export class Rpc implements Channel{
   }
   async initialize(experimental=false){
     const r=await this.call('initialize',{clientInfo:{name:'rovewire',title:'Rovewire',version:'0.0.1'},capabilities:experimental?{experimentalApi:true}:null});
-    if(!r?.userAgent||(this.i.sharedEndpoint||observers.has(this.i))&&(r.codexHome!==this.i.home||!r.userAgent.includes('/'+this.i.version+' ')))throw new Rejection('incompatible_kernel');
+    if(!r?.userAgent||(r.codexHome!==this.i.home||!r.userAgent.includes('/'+this.i.version+' ')))throw new Rejection('incompatible_kernel');
     this.send({method:'initialized'});
     if(!this.i.sharedEndpoint)observers.get(this.i)?.('initialized');
     return this;

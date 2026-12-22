@@ -49,7 +49,7 @@ and when changing grants. Use the actual user environment for native history.
 | claude-code | claude.exe | 2.x from 2.1.220, normal user configuration. Explicit API key mode requires ROVEWIRE_CLAUDE_API_KEY_MODE=1 and an API key in the inherited environment |
 | dsh | @deepseek-ai/dsh/lib/bin.js | Windows x64, 0.2.2-rc.5 with Node 24.17.0 or 24.22.1 and a routable provider |
 | pi | @earendil-works/pi-coding-agent/dist/index.js | Verified 1.8.0 package, matching bundled CLI and session manager |
-| codex | codex.exe or a verified portable executable | Existing stores currently fail closed. A desktop running its own private stdio transport cannot be attached through this entry |
+| codex | codex.exe or a verified portable executable | Verify the kernel and database families. For a running Windows desktop with private stdio, wait for exit |
 
 The Gateway allocates a fresh instance ID with a random suffix and passes
 it to Node as the first argument after the script path. It fills in
@@ -83,7 +83,7 @@ lost response. Only one slot per agent can be current.
 An empty grant set allows host description and empty catalog reads.
 The connected status has `chat_ready: false` and blocker
 `workspace_required`. Chat readiness means at least one peer holds read
-and write access to the same workspace. Provider billing, quota and model
+and write access to the same workspace and no reported provider blocker. Provider billing, quota and model
 availability are checked independently at execution time.
 
 Each grant has a stable `workspace_id`, an absolute `path`, and three arrays
@@ -121,7 +121,56 @@ diagnostics, user paths, native messages or credentials in the reply.
 | bad_ready, disconnected, adapter_failed, spawn_failed, timeout | Check installation health and recover through status and re-registration |
 | gateway_unavailable, core_required, core_unavailable | Check Gateway features, Core availability and static host conflicts |
 
-Use the native Codex shared relay only with an authenticated endpoint owned
-by its original server. A relay exit never authorizes termination of another
-desktop. Empty-store tests track creation only during the controlled process
-lifetime. There is no persistent proof for reopening an arbitrary store.
+## Managed Pi
+
+A direct host manifest omits Gateway-owned operations. The Gateway sets
+`gateway_composed` on the private host exchange envelope to include binding,
+creation, resource transfer, durable synchronization, lookup and starting a
+turn. Standalone queue submissions target an already running turn.
+
+Pi inherits native provider configuration, environment references and
+credential command lookup. The launcher reserves control variables and removes
+Node preload overrides. For an explicit ephemeral OpenAI-compatible provider,
+set `ROVEWIRE_PI_BASE_URL` to an HTTPS endpoint, `ROVEWIRE_PI_MODEL` to a
+model ID and `ROVEWIRE_PI_API_KEY` in the process environment. Keep these
+values out of launch frames. Leave them unset to use native configuration.
+
+The managed child loads a bundled guard and checks registration before a
+prompt. Workspace-local extensions remain disabled. Pi exposes read, search,
+listing, file mutation and shell tools. The writer of a continuing binding
+reads pending prompts with `interaction.read` and answers a specific revision
+with `interaction.respond`. Decisions are `allow_once`, `decline` or `cancel`.
+A timeout or missing answer blocks the call. Review the full arguments before
+allowing a shell command. Approval grants the privileges of the local process.
+
+Provider failures produce a provider diagnostic and a failed turn on the
+durable stream. The owner can read `provider_error` through `host.status`.
+The transport stays connected while chat readiness reflects authentication,
+rate limiting, access denial, timeout or provider unavailability. A successful
+response in the affected session clears its diagnostic.
+
+## Codex store admission
+
+On Windows, when another Codex process occupies the selected native profile,
+registration can return `waiting_for_desktop_exit` with `external_locked`.
+Close the desktop application once. The controller resumes automatically.
+Observe progress with `host.status` or use the returned host reference and
+generation to cancel with `host.unregister`. The controller never terminates
+another application. Independent CLI processes can also keep the wait active.
+
+The launcher checks the executable identity, generated API schemas and
+initialize response in a private qualification directory. A pre-existing
+store also requires stable file identities, a consistent database and WAL
+copy, SQLite checks, and an isolated kernel handshake with unchanged schema.
+Only the selected native home serves sessions. The private state directory
+must persist across restarts. Its source record binds the home, kernel and
+database identities and is updated after controlled initialization or
+recognized lazy creation. A source record alone cannot authorize a store.
+Keep the directory private and protect it from replacement.
+
+Stop on `occupancy_unknown`, `store_busy` or `store_changed` and check for
+another writer. On `store_copy_failed`, check private storage and permissions.
+Investigate `store_corrupt`, `store_schema_mismatch` and `source_mismatch`
+before retrying. Never edit a database or supply a writer assertion to force
+admission. Process discovery is a point-in-time check. Native writer locking
+remains necessary after the handshake.

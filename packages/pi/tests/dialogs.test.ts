@@ -31,3 +31,18 @@ test('dialog handles expire on runtime progress, timeout and the first successfu
   dialogs.capture(item, 'a');
   assert.deepEqual(dialogs.list('scope', 'b'), []);
 });
+
+test('one writer confirms or declines one native tool invocation and cannot replay it',()=>{
+  const dialogs=new PiDialogs();
+  for(const decision of ['allow_once','decline']){
+    dialogs.capture({type:'extension_ui_request',method:'confirm',title:'Rovewire: write',id:decision},'turn');
+    const item=dialogs.list('writer','turn')[0]!;
+    assert.deepEqual(item.available_decisions,['allow_once','decline','cancel']);
+    const answer=request({interaction_id:item.interaction_id,revision:item.revision,decision});
+    assert.throws(()=>dialogs.take('reader','turn',answer),/interaction_expired/);
+    assert.deepEqual(dialogs.take('writer','turn',answer),{
+      type:'extension_ui_response',id:decision,confirmed:decision==='allow_once'
+    });
+    assert.throws(()=>dialogs.take('writer','turn',answer),/interaction_expired/);
+  }
+});

@@ -5,6 +5,7 @@ function effective(s?:PiSessionState){
     thinking_level:s?.thinking_level??null,source:s?'effective':'unknown'};
   return {...v,revision:alias(v)};
 }
+import { providerFailure } from './pi-exchange.js';
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
 import { alias, exchange, isWrite, page, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
@@ -220,6 +221,8 @@ export class PiHostService {
   private readonly outbox: Outbox;
   private readonly factory: RuntimeFactory;
   private readonly queues = new WeakMap<PiRuntime, PiQueue>();
+  private readonly providerErrors = new Map<string,string>();
+  get providerError() { return [...this.providerErrors.values()].at(-1); }
   private readonly dialogs = new WeakMap<PiRuntime, PiDialogs>();
   private readonly managing = new Set<string>();
   private readonly activeAttempts = new Map<string, string>();
@@ -781,21 +784,22 @@ export class PiHostService {
     };
   }
 
-  capabilities(){
+  capabilities(composed = false){
     const settings={scopes:['session']};
-    return manifest({host:this.hostRef,version:'1.8.0',adapter:'0.0.1',content:['text','image','file'],
-      enabled:[...reads,...resources,'state.wait','session.create','session.resume','session.rename','message.submit',
+    return manifest({host:this.hostRef,version:'1.8.0',adapter:'0.0.1',content:composed?['text','image','file']:['text'],
+      enabled:[...(composed ? [...reads,...resources,'session.create'] :
+        ['host.describe','catalog.list','catalog.search','state.read','live.baseline','live.pull']),'session.resume','session.rename','message.submit',
       'attempt.cancel','interaction.read','interaction.respond','model.list','model.select','reasoning.select','context.compact',
       'input.candidates','command.invoke','extension.invoke'],
-      features:{'message.submit':lanes('steer','follow_up'),'input.candidates':{kinds:['command','file','session']},
+      features:{'message.submit':composed?lanes('steer','follow_up'):{...lanes('steer','follow_up'),modes:['steer','follow_up']},'input.candidates':{kinds:['command','file','session']},
         'model.select':settings,'reasoning.select':settings,'extension.invoke':{modes:['read']}},
       extensions:[{namespace:'rovewire.pi.stats',version:1,action:'read'}]});
   }
 
-  async exchange(peer: string, input: unknown): Promise<object> {
+  async exchange(peer: string, input: unknown, composed = false): Promise<object> {
     const x = exchange(input);
     return respond(x, async () => {
-      const caps=this.capabilities();
+      const caps=this.capabilities(composed);
       if(x.op==='host.describe')return {hosts:[caps],failures:[]};
       if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
       if(x.op==='catalog.list'||x.op==='catalog.search'){
@@ -814,6 +818,8 @@ export class PiHostService {
       // The Gateway owns bind/create, receipts, synchronization and resource transfer.
       if(!x.target.session_id)throw new Rejection('unsupported_capability');
       const session = x.target.session_id;
+      // History imports read the durable file and can follow a confirmed idle exit.
+      if (!isWrite(x.op) && this.drains.has(session)) await this.drains.get(session);
       if (this.drains.has(session)) throw new Rejection('release_pending');
       using use = this.hold(session, isWrite(x.op));
       const binding = await this.requireBinding(peer, session);
@@ -843,7 +849,7 @@ export class PiHostService {
         return {receipt:receipt(x,'completed',{attempt_id:attempt,turn_id:attempt,evidence:{kind:'aborted_by_user',entity_id:attempt,
           attempt_id:attempt,turn_id:attempt,revision:x.request_id}})};
       }
-      if(x.op==='state.read'||x.op==='state.wait'||x.op==='interaction.read'){
+      if(x.op==='state.read'||x.op==='interaction.read'){
         const runtime=this.runtimes.get(session);
         const info=await runtime?.state();
         if(info&&(info.session_id!==binding.native_session_id||runtime!==this.runtimes.get(session)))throw new Rejection('stale_binding');
@@ -1320,7 +1326,7 @@ export class PiHostService {
           }
         });
       }
-      const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
+      const settledPromise = runtime.waitForSettled(80_000, settleBaseline);
       settledPromise.catch(() => undefined);
       this.windows.beginTurn(sessionId,attemptId);
       promptAttempted = true;
@@ -1960,6 +1966,10 @@ export class PiHostService {
     this.dialogs.set(runtime, dialogs);
     const unsubscribe = runtime.onEvent((record) => {
       if (this.runtimes.get(sessionId) !== runtime) return;
+      if (record.type === 'message_end' && row(record.message) && record.message.role === 'assistant') {
+        if (record.message.stopReason === 'error') this.providerErrors.set(sessionId, providerFailure(record.message.errorMessage));
+        else if (record.message.stopReason !== 'aborted') this.providerErrors.delete(sessionId);
+      }
       queue.capture(record);
       dialogs.capture(record, this.activeAttempts.get(sessionId));
       this.windows.current(sessionId)?.push(record, this.config.publishReasoning !== false);

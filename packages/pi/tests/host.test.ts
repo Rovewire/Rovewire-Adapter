@@ -1461,3 +1461,19 @@ test('unbound R3 catalog supports an empty grant table without session lookup',a
     assert.deepEqual((response as {result:object}).result,{sessions:[],workspaces:[],has_more:false});
   }
 });
+
+test('only the Gateway composition advertises binding, start, resources and durable synchronization',async t=>{
+  const env=await createTestEnvironment();
+  const host=hostFor(env,new FakeRuntimeFactory());
+  t.after(async()=>{await host.close();await rm(env.root,{recursive:true,force:true})});
+  const direct=host.capabilities().operations;
+  const composed=host.capabilities(true).operations;
+  for(const op of ['session.bind','session.create','request.lookup','history.page','sync.pull','sync.snapshot',
+    'sync.ack','resource.read','resource.write','resource.begin','resource.finish']){
+    assert.equal(direct[op]!.enabled,false,op);
+    assert.equal(composed[op]!.enabled,true,op);
+  }
+  assert.deepEqual(direct['message.submit']!.modes,['steer','follow_up']);
+  assert.equal(direct['state.wait']!.enabled,false);
+  assert.equal(direct['interaction.respond']!.enabled,true);
+});

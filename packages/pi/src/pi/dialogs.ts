@@ -42,7 +42,7 @@ export class PiDialogs {
     return [...this.open.values()].map(d => {
       const { nonce, ...view } = d.view;
       return {kind:view.kind,revision:view.revision,state:'open',scope:'once',deadline:view.deadline,
-        attempt_id:view.attempt_id,is_blocking:true,available_decisions:['cancel'],prompt:[view.title,view.reason].filter(Boolean).join(' '),
+        attempt_id:view.attempt_id,is_blocking:true,available_decisions:view.kind==='confirm'?['allow_once','decline','cancel']:['cancel'],prompt:[view.title,view.reason].filter(Boolean).join(' '),
         ...(view.choices?{choices:view.choices}:{}),interaction_id:alias(scope,nonce)};
     });
   }
@@ -53,11 +53,12 @@ export class PiDialogs {
     if (!d) throw new Rejection('interaction_expired');
     if (d.view.revision !== x.body.revision) throw new Rejection('stale_revision');
     const { decision, value } = x.body;
-    if (x.body.answers !== undefined || (decision !== undefined && (value !== undefined || decision !== 'cancel'))) {
+    if (x.body.answers !== undefined || (decision !== undefined && (value !== undefined || decision !== 'cancel' && !(d.view.kind === 'confirm' && (decision === 'allow_once' || decision === 'decline'))))) {
       throw new Rejection('invalid_request');
     }
     let input: Row;
     if (decision === 'cancel') input = { cancelled: true };
+    else if (d.view.kind === 'confirm' && decision !== undefined) input = { confirmed: decision === 'allow_once' };
     else if (d.view.kind === 'confirm' && typeof value === 'boolean') input = { confirmed: value };
     else if (d.options && typeof value === 'string' && d.options.some((_, i) => String(i) === value)) {
       input = { value: d.options[Number(value)] };

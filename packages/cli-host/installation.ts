@@ -121,7 +121,7 @@ function binary(value: unknown, name: string, state: string) {
         "if ($r.ReadUInt32() -ne 17744 -or $r.ReadUInt16() -ne "+expected+") { exit 1 }"
       ].join(';');
       childProcess.execFileSync(ps,['-NoProfile','-NonInteractive','-Command',check],
-        { windowsHide:true,timeout:15000,stdio:'ignore',env:{...environment(state),RW_BINARY:exe} });
+        { windowsHide:true,timeout:45000,stdio:'ignore',env:{...environment(state),RW_BINARY:exe} });
       verify();
     }
     const scratch = mkdtempSync(join(state, 'qualification-'));

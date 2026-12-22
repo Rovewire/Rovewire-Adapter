@@ -15,5 +15,22 @@
       ".opencodex-native-main.owner.sqlite",
       ".opencodex-native-profile.lock.sqlite"
     ]
+  },
+  "0.179.0": {
+    "writer": "0.179.0",
+    "generations": [
+      "state_5.sqlite",
+      "thread_history_1.sqlite",
+      "logs_2.sqlite",
+      "goals_1.sqlite",
+      "memories_1.sqlite",
+      "queue_1.sqlite",
+      "turn_metadata_1.sqlite",
+      ".codex-global-state.sqlite",
+      "memories_v2_1.sqlite",
+      ".opencodex-native-main.claim.sqlite",
+      ".opencodex-native-main.owner.sqlite",
+      ".opencodex-native-profile.lock.sqlite"
+    ]
   }
 }

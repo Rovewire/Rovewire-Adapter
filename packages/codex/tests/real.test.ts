@@ -109,6 +109,16 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
   }
 
   if(process.env.ROVEWIRE_GATEWAY_TEST_BASE)await t.test('R3 paired requester to Codex through real Gateway',async()=>{await gateway(host,process.env.ROVEWIRE_GATEWAY_TEST_BASE!);assert.ok(tally.has('session.release'))});
+  await host.domain.reader.close();
+  mockSpawn.mock.restore();
+  syncBuiltinESMExports();
+  const reopened=await qualify(install.exe,home,dir);
+  const reader=new Rpc(reopened,()=>{});
+  try{
+    await reader.initialize(true);
+    const result=await reader.call('thread/read',{threadId:opened.session_id,includeTurns:true});
+    assert.equal(result.thread.turns.length,3);
+  }finally{reader.drain();await reader.exited}
 });
 
 async function gateway(host:Host,base:string,shared=false){
@@ -378,4 +388,29 @@ test('shared desktop stdio and R3 adapter alternate without owner exit or manual
     assert.ok(final.thread.turns.every((turn:Native)=>turn.status==='completed'));
     assert.equal((await desktop.call('thread/queue/list',{threadId:thread.id})).data.length,0);
   });
+});
+
+test('adopt an independently initialized native store, restart, and reject a different volume/file identity',
+  {skip:!root,timeout:180000},async()=>{
+    const dir=mkdtempSync(join(root!,'adoption-'));
+    const home=join(dir,'native'),other=join(dir,'other'),state=join(dir,'state');
+    for(const path of [home,other,state])mkdirSync(path);
+    const exe=discover(process.env.ROVEWIRE_CODEX_TEST_EXE);
+    const {versionOf}=await import('../src/compatibility.js');
+    const {environment}=await import('../src/process.js');
+    const version=versionOf(cp.execFileSync(exe,['--version'],{encoding:'utf8',cwd:dir,env:environment(dir)}));
+    const independent=new Rpc({exe,home,version,verify:()=>{}},()=>{});
+    try{await independent.initialize()}finally{independent.drain();await independent.exited}
+    const fs=await import('node:fs');
+    const identity=()=>fs.statSync(join(home,'state_5.sqlite'),{bigint:true}).ino;
+    const before=identity();
+    const adopted=await qualify(exe,home,state);
+    adopted.verify();
+    assert.ok(fs.existsSync(join(state,'codex-source.json')));
+    const resumed=await qualify(exe,home,state);
+    resumed.verify();
+    assert.equal(identity(),before);
+    await assert.rejects(qualify(exe,other,state),/source_mismatch/);
+    assert.deepEqual(fs.readdirSync(other),[]);
+    await assert.rejects(qualify(exe,home,state,version),/incompatible_store/);
 });

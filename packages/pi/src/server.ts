@@ -201,7 +201,7 @@ export class LocalHostServer {
   private async dispatch(peer: string, request: HostSessionRequest): Promise<unknown> {
     switch (request.op) {
       case 'host_exchange':
-        return this.options.host.exchange(peer, request.exchange);
+        return this.options.host.exchange(peer, request.exchange, request.gateway_composed === true);
       case 'describe':
         return this.options.host.describe();
       case 'input_candidates':

@@ -1,4 +1,5 @@
 // One owner, one generation. Stdio is a private, length-prefixed control channel.
+import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -80,10 +81,12 @@ async function start(c, instanceId, verify) {
     const sessionDir = native(join(agentDir,'sessions'));
     const running = await startServe({instanceId,address:c.listen,tokenFile:c.token_file,dataDir:c.state_dir,
       agentDir,sessionDir,workspaces:piGrants(c.workspaces),piPackage:source,
-      piCli:join(source,'..','bundle','cli.js'),tools:['read'],verify});
+      piCli:join(source,'..','bundle','cli.js'),tools:['read','ls','grep','find','write','edit','bash','powershell'],
+      extensionPaths:[fileURLToPath(new URL('./dist/pi/approval.js',import.meta.url))],
+      ...(process.env.ROVEWIRE_PI_API_KEY?{provider:'rovewire-runtime',model:process.env.ROVEWIRE_PI_MODEL}:{}),verify});
     if (running.host.hostRef !== c.host_ref) { await running.close(); fail('bad_ready'); }
     return {version,port:running.address.port,agent_dir:agentDir,session_dir:sessionDir,
-      busy:()=>running.host.busy,update:g=>{running.host.config.workspaces=piGrants(g);},stop:()=>running.close()};
+      health:()=>running.host.providerError,busy:()=>running.host.busy,update:g=>{running.host.config.workspaces=piGrants(g);},stop:()=>running.close()};
   }
   if (agent === 'dsh') {
     const { bootstrap } = await import('./dsh-bootstrap.mjs');
@@ -95,6 +98,9 @@ async function start(c, instanceId, verify) {
     const exe=discover(c.installation.entry_path);
     const {installations}=await import('./dist/discovery.js');
     if(process.platform==='win32' && !installations().candidates.some(x=>x.exe===exe))fail('invalid_host_binary');
+    const {awaitDesktopExit}=await import('./dist/desktop.js');
+    await awaitDesktopExit(native(codexHome),send);
+    verify();
     const installation=await qualify(exe,native(codexHome),c.state_dir);
     const host = new Host(installation,config);
     const server = serve({exchange(...args){verify();return host.exchange(...args);}},token,c.listen.port);
@@ -168,8 +174,10 @@ try {
       remember(config.workspaces);
       runtime=await start(config,instance_id,()=>verify());
       const {port,version,agent_dir,session_dir}=runtime;
-      send({ready:true,instance_id,installation_id:config.installation_id,host_ref:config.host_ref,
+      send({ready:true,...(runtime.health?{provider_health:true}:{}),instance_id,installation_id:config.installation_id,host_ref:config.host_ref,
         generation:config.generation,port,version,agent_dir,session_dir});
+    } else if(request.op==='health' && runtime.health) {
+      send({provider_error:runtime.health()??null});
     } else if(await runtime.busy()) {
       send({error:'wait_confirmation'});
     } else if(request.op==='stop'){

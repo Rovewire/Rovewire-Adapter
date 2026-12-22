@@ -65,17 +65,13 @@ export class PiRpcProcess extends EventEmitter {
       );
     }
     const childEnv: NodeJS.ProcessEnv = {};
-    const isReserved = (key: string) =>
-      (process.platform === 'win32' ? key.toUpperCase() : key).startsWith('PI_ROVEWIRE_');
-    for (const [key, value] of Object.entries(process.env)) {
-      // The adapter token must not be readable by tools running in the child.
-      if (!/^(PATH|PATHEXT|COMSPEC|SystemRoot|SystemDrive|WINDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|LANG|LC_ALL|PI_CODING_AGENT_DIR|XDG_CONFIG_HOME)$/i.test(key)) continue;
+    // Native credential resolvers may refer to arbitrary environment names,
+    // including commands backed by the user's keychain or an agent socket.
+    for (const [key, value] of Object.entries({ ...process.env, ...options.env })) {
+      if (/^(PI_ROVEWIRE_|ROVEWIRE_(?!PI_(API_KEY|MODEL|BASE_URL)$)|RW_|NODE_OPTIONS$|NODE_PATH$)/i.test(key)) continue;
       childEnv[key] = value;
     }
-    for (const [key, value] of Object.entries(options.env ?? {})) {
-      if (isReserved(key)) continue;
-      childEnv[key] = value;
-    }
+    if (managedTools(options)) childEnv.PI_ROVEWIRE_TOOLS = options.tools?.join(',') ?? '';
     if (options.offline !== false) childEnv.PI_OFFLINE = '1';
     try {
       this.child = spawn(command, finalArgs, {
@@ -452,4 +448,8 @@ export function buildArgs(options: PiProcessOptions): string[] {
   else args.push('--no-tools');
   if (options.extraArgs) args.push(...options.extraArgs);
   return args;
+}
+
+export function managedTools(options: PiProcessOptions) {
+  return options.extraArgs?.some(path => /[\\/]pi[\\/]approval\.js$/.test(path));
 }

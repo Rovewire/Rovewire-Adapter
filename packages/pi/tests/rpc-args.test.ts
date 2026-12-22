@@ -79,3 +79,25 @@ test('Pi must echo the command as well as the RPC id and a boolean verdict', asy
   await assert.rejects(rpc.queue('steer', 'next'), /malformed Pi response/);
   assert.deepEqual(await rpc.queue('follow_up', 'next'), { disposition: 'queued' });
 });
+
+test('native environment lookup survives process isolation while control variables stay private',async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'pi-env-'));
+  const cli=join(cwd,'resolver.cjs');
+  t.after(()=>rm(cwd,{recursive:true,force:true}));
+  await writeFile(cli, `
+    require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+      const {id,type}=JSON.parse(line);
+      const env=process.env;
+      const allowed=env.CUSTOM_PI_RESOLVER==='configured' && !env.PI_ROVEWIRE_CONTROL && !env.ROVEWIRE_OWNER;
+      console.log(JSON.stringify({type:'response',command:type,id,success:true,data:{sessionId:allowed?'ok':'bad'}}));
+    });
+  `);
+  const original=process.env;
+  let child:PiRpcProcess;
+  try {
+    process.env={...original,CUSTOM_PI_RESOLVER:'configured',PI_ROVEWIRE_CONTROL:'private',ROVEWIRE_OWNER:'private'};
+    child=new PiRpcProcess({cli,cwd});
+  } finally {process.env=original}
+  try {assert.equal((await child.getState()).session_id,'ok')}
+  finally {await child.close()}
+});
