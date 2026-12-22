@@ -1,3 +1,4 @@
+import {workspaceIdentity} from '@rovewire-labs/common/workspace';
 import {ensureProject} from './projects.js';
 import {Changes} from './changes.js';
 import {join,relative,isAbsolute} from 'node:path';
@@ -77,19 +78,33 @@ export class Host{
     }
     return occupancy(w);
   }
+  async inventory(){
+    const reader=this.domain.reader;
+    const threads=await all(reader,'thread/list',{archived:false,currentAccountOnly:true,modelProviders:[]});
+    const projects=await all(reader,'project/list',{});
+    return [...threads.map(t=>({path:t.cwd,count:1})),
+      ...projects.flatMap(p=>p.roots.map((r:Native)=>({path:r.path,count:0})))];
+  }
   private async catalog(peer:string){
     const cwd=Object.values(this.config.workspaces).filter(w=>w.read.includes(peer)).map(w=>w.root);
     if(!cwd.length)return [];
     const threads=await all(this.domain.reader,'thread/list',{
-      archived:false,currentAccountOnly:true,modelProviders:[],cwd
+      archived:false,currentAccountOnly:true,modelProviders:[]
     });
     this.inconsistent=this.config.known?.some(id=>!threads.some(t=>t.id===id))??false;
     if(this.inconsistent)throw new Rejection('catalog_inconsistent');
     const sessions=[];
+    const identities=new Map<string,string|undefined>();
+    const keyFor=(path:string)=>{
+      if(!identities.has(path))identities.set(path,workspaceIdentity(path));
+      return identities.get(path);
+    };
     for(const [workspace,w] of Object.entries(this.config.workspaces)){
       if(!w.read.includes(peer))continue;
+      const identity=keyFor(w.root);
+      if(!identity)continue;
       for(const thread of threads){
-        if(!samePath(thread.cwd,w.root))continue;
+        if(keyFor(thread.cwd)!==identity)continue;
         const key=handle(this.config.host,workspace,thread.id);
         sessions.push({thread,session:entry(key,workspace,thread.name??thread.preview??'',!w.write.includes(peer),
           this.presence(thread,this.domain.pool.members.get(thread.id)))});

@@ -60,8 +60,12 @@ test('real agy continues one thread across an adapter restart through the R3 Gat
   const host = 'antigravity:local';
   const spec = { host, port: 17868, exe, home, state, token_file,
     workspaces: { ws: { root, read: [peer], write: [peer], create: [peer] } } };
+  // The desktop host inherits the OS environment. Pin the test CLI and its ACP
+  // reader to exactly the same empty profile used for the signed-out check.
+  const isolated={HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,
+    XDG_CONFIG_HOME:join(home,'.config'),XDG_CACHE_HOME:join(home,'.cache'),TMPDIR:home,PATH:''};
   const probe = qualify(spec, 'antigravity');
-  requireSignedOut({ executable: exe, cwd: root, env: { HOME: home, PATH: '', TMPDIR: home } });
+  requireSignedOut({ executable: exe, cwd: root, env: isolated });
   t.diagnostic('agy ' + probe.version);
   const settings = join(home, '.gemini', 'antigravity-cli');
   mkdirSync(settings, { recursive: true });
@@ -71,6 +75,7 @@ test('real agy continues one thread across an adapter restart through the R3 Gat
   async function launch(port) {
     const install = qualify({ ...spec, port: port || spec.port }, 'antigravity');
     // Inject only into this isolated test instance. Leave launcher policy unchanged.
+    install.env={...isolated};
     install.env.GEMINI_API_KEY = 'loopback-only';
     install.env.GOOGLE_GEMINI_BASE_URL = endpoint;
     const connector = new Host(install, options => runTurn({
@@ -142,6 +147,7 @@ test('real agy continues one thread across an adapter restart through the R3 Gat
     assert.equal(ids[0], ids[1]);
     assert.deepEqual(chunks.join('').trim().split(/\s+/), ['reply-1', 'reply-2']);
     const source=qualify(spec,'antigravity');
+    source.env={...isolated};
     source.env.GEMINI_API_KEY='loopback-only';
     source.env.GOOGLE_GEMINI_BASE_URL=endpoint;
     const threads=await antigravityHistory(source,new Set([root]));

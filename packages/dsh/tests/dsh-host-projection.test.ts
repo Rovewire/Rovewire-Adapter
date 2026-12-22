@@ -51,7 +51,7 @@ async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLi
   const tokenFile = join(dir, 'token');
   await writeFile(tokenFile, token, { mode: 0o600 });
   let port=0;
-  const grants=[{workspace_id:'w',path:dir,read:['b'.repeat(64)],write:[],create:[]}];
+  const grants=[{workspace_id:'w',path:dir,read:['b'.repeat(64)],write:[] as string[],create:[] as string[]}];
   let cleanup: (() => void) | undefined;
   const ctx = {
     get: (name: string) => name === 'attachments' && imageLimits ? { imageLimits } : undefined,
@@ -72,7 +72,7 @@ async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLi
   try { await apply(ctx, { tokenFile, port,ready(p){port=p},...(scoped?{grants,hostRef:'dsh:test'}:{}) }); }
   catch (error) { cleanup?.(); await rm(dir, { recursive: true, force: true }); throw error; }
   return {
-    grants,
+    grants,ctx,
     async read(after?: number, request?: object,peer="b".repeat(64)): Promise<ReadResult> {
       const frame = Buffer.from(JSON.stringify({ token, peer,
         revision: 3, command: request ?? { op: 'read', session_id: 'test', after } }));
@@ -380,4 +380,31 @@ test('dynamic port and getter-backed DSH catalog filter both sessions and roots 
   deepStrictEqual(await list('c'),[0,0]);
   host.grants.length=0;
   deepStrictEqual(await list('b'),[0,0]);
+});
+
+test('unknown granted folder is listed virtually and registered once on first authorized create',async t=>{
+  const h=await startHost([],[],undefined,true);
+  t.after(h.close);
+  const registry:{id:string,path:string,sessionIds:string[]}[]=[];
+  let creates=0;
+  Object.assign(h.ctx,{workspaceRegistry:{
+    list:()=>registry,get:(id:string)=>registry.find(w=>w.id===id),
+    async create(path:string){creates++;registry.push({id:'native',path,sessionIds:[]});return registry[0]}
+  }});
+  Object.assign((h.ctx as any).sessionController,{create:async(input:any)=>input});
+  const call=(op:string,peer='b')=>h.read(undefined,{op:'host_exchange',exchange:{
+    method:'host_exchange',revision:3,op,request_id:'16727ac3-1e59-4e99-844b-000000000001',
+    target:{host_ref:'dsh:test',...(op==='session.create'?{workspace_id:'w'}:{})},body:op==='session.create'?{profile:{}}:{},
+    ...(op==='session.create'?{if_match:{profile_epoch:capabilities({hostRef:'dsh:test',port:0,tokenFile:''}).profile_epoch}}:{})
+  }},peer.repeat(64));
+  match(JSON.stringify(await call('catalog.list')),/workspace_id/);
+  await call('session.create');
+  equal(creates,0);
+  h.grants[0]!.write.push('b'.repeat(64));
+  h.grants[0]!.create.push('b'.repeat(64));
+  await call('session.create','c');
+  equal(creates,0);
+  match(JSON.stringify(await call('session.create')),/binding_id/);
+  await call('session.create');
+  equal(creates,1);
 });

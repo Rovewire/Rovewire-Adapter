@@ -67,3 +67,11 @@ test('full replacement and revocation require the next safe revision', () => {
   assert.ok(!validHostUpdateGrantsReply({ ...reply, grants_revision: 2 ** 53 }));
   assert.ok(!validHostUpdateGrantsReply(request));
 });
+
+test('WSL share is workspace-only, other UNC and traversal stay denied',()=>{
+  const path='\\\\wsl.localhost\\Ubuntu\\home\\developer\\project';
+  assert.ok(validLaunchContract({...launch,workspaces:[{...grant,path}]}));
+  assert.ok(!validLaunchContract({...launch,state_dir:path}));
+  for(const bad of [path.replace('localhost','invalid'),path+'\\..',path+'\\NUL',path+'\\a:b'])
+    assert.ok(!validHostUpdateGrantsRequest({...request,workspaces:[{...grant,path:bad}]}));
+});

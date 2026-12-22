@@ -4,12 +4,13 @@ import { once } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import {localPath,workspaceIdentity} from '@rovewire-labs/common/workspace';
 import { validHostUpdateGrantsRequest, validLaunchContract } from '@rovewire-labs/common/launch-contract';
 
 const fail = code => { throw new Error(code); };
 const native = path => {
   const result = realpathSync.native(path);
-  if (process.platform === 'win32' && !/^[a-z]:\\/i.test(result)) fail('invalid_request');
+  if (!localPath(result)) fail('invalid_request');
   return result;
 };
 const contains = (a,b) => {
@@ -23,6 +24,15 @@ const home = homedir();
 const piDir = process.env.PI_CODING_AGENT_DIR || join(home,'.pi','agent');
 const codexHome = process.env.CODEX_HOME || join(home,'.codex');
 const dshHome = process.env.DSH_HOME || join(home,'.dsh');
+
+function safeRoot(path){
+  const system=[process.env.SystemRoot,process.env.ProgramFiles,process.env['ProgramFiles(x86)'],
+    process.env.ProgramData,process.env.LOCALAPPDATA].filter(Boolean);
+  const tail=path.replace(/^\\\\wsl\.localhost\\[^\\]+/i,'').replaceAll('\\','/');
+  if(system.some(dir=>contains(dir,path))||/^[a-z]:\/$/i.test(tail)||
+     /^\/(?:$|home(?:\/[^/]+)?$|(?:root|bin|boot|dev|etc|lib\d*|proc|run|sbin|sys|usr|var|System|Library)(?:\/|$))/i.test(tail)||
+     /(?:^|\/)\.(?:codex|claude|dsh|pi|gemini|antigravity)(?:\/|$)/i.test(tail))fail('invalid_request');
+}
 
 function checkPaths(c, grants) {
   const pins = [];
@@ -51,7 +61,9 @@ function checkPaths(c, grants) {
   for (const root of roots) { separate(root,state); separate(root,token); }
   const seen = new Set();
   for (const g of grants) {
+    if(!localPath(g.path))fail('invalid_request');
     const path = pin(g.path);
+    safeRoot(path);
     if (contains(path,home) || seen.has(path)) fail('invalid_request');
     seen.add(path);
     separate(path,state);
@@ -73,7 +85,7 @@ async function start(c, instanceId, verify) {
   if (!/^[0-9a-f]{64}$/i.test(token)) fail('invalid_request');
   if (agent === 'pi') {
     const { startServe } = await import('./dist/cli.js');
-    const { packageIdentity } = await import('./dist/pi/discovery.js');
+    const { packageIdentity,loadSessionManager } = await import('./dist/pi/discovery.js');
     const entry = c.installation.entry_path;
     const { source,version } = await packageIdentity(entry);
     if (version !== '1.8.0') fail('incompatible_kernel');
@@ -86,6 +98,7 @@ async function start(c, instanceId, verify) {
       ...(process.env.ROVEWIRE_PI_API_KEY?{provider:'rovewire-runtime',model:process.env.ROVEWIRE_PI_MODEL}:{}),verify});
     if (running.host.hostRef !== c.host_ref) { await running.close(); fail('bad_ready'); }
     return {version,port:running.address.port,agent_dir:agentDir,session_dir:sessionDir,
+      inventory:async()=>(await (await loadSessionManager(source)).listAll()).map(s=>({path:s.cwd,count:1})),
       health:()=>running.host.providerError,busy:()=>running.host.busy,update:g=>{running.host.config.workspaces=piGrants(g);},stop:()=>running.close()};
   }
   if (agent === 'dsh') {
@@ -106,6 +119,7 @@ async function start(c, instanceId, verify) {
     const server = serve({exchange(...args){verify();return host.exchange(...args);}},token,c.listen.port);
     await once(server,'listening');
     return {version:installation.version,port:server.address().port,
+      inventory:()=>host.inventory(),
       busy:()=>[...host.domain.pool.members.values()].some(w=>!w.idle),
       update:g=>{config.workspaces=table(g);},
       async stop(){
@@ -124,11 +138,16 @@ async function start(c, instanceId, verify) {
   if (agent!==driverName) fail('invalid_request');
   const install=qualify({...config,exe:c.installation.entry_path,home,port:c.listen.port,token_file:c.token_file},agent);
   checkLogin(install);
+  const {claudeHistory,antigravityHistory}=await import('./dist/native-history.js');
   const host=new Host(install,runTurn);
   await host.discoverHistory();
   const server=serve({exchange(...args){verify();return host.exchange(...args);},close:()=>host.close()},token,c.listen.port);
   await once(server,'listening');
   return {version:install.version,port:server.address().port,busy:()=>host.busy,
+    async inventory(){
+      const items=agent==='claude-code'?claudeHistory(home,undefined,install.env.CLAUDE_CONFIG_DIR):await antigravityHistory(install);
+      return items.map(s=>({path:s.cwd,count:1}));
+    },
     async update(g){install.workspaces=table(g);await host.discoverHistory();},stop:()=>server.shutdown()};
 }
 
@@ -178,7 +197,29 @@ try {
         generation:config.generation,port,version,agent_dir,session_dir});
     } else if(request.op==='health' && runtime.health) {
       send({provider_error:runtime.health()??null});
-    } else if(await runtime.busy()) {
+    } else if(request.op==='host.inventory'&&request.host_ref===config.host_ref&&request.generation===config.generation){
+      // Only the private owner pipe sees candidate paths. Never publish titles or handles.
+      try{
+        const roots=new Map();
+        for(const {path:raw,count} of await runtime.inventory()){
+          const path=localPath(raw);
+          if(!path)continue;
+          const id=workspaceIdentity(path);
+          if(!id)continue;
+          if(!roots.has(id)){
+            try{
+              const root=native(path);
+              checkPaths(config,[{path:root,read:[],write:[],create:[]}]);
+              roots.set(id,{path:root,count:0});
+            }catch{continue}
+          }
+          roots.get(id).count+=count;
+        }
+        const result={roots:[...roots.values()]};
+        if(Buffer.byteLength(JSON.stringify(result))>900000)fail('inventory_limit');
+        send(result);
+      }catch{send({error:'inventory_unavailable'})}
+    } else if(request.op==='stop'&&await runtime.busy()) {
       send({error:'wait_confirmation'});
     } else if(request.op==='stop'){
       await runtime.stop();
@@ -188,10 +229,17 @@ try {
     } else {
       if(!validHostUpdateGrantsRequest(request)||request.host_ref!==config.host_ref||
         request.generation!==config.generation||request.expected_grants_revision!==revision)fail('invalid_request');
-      verify();
+      const additive=config.workspaces.every(g=>request.workspaces.some(n=>
+        n.workspace_id===g.workspace_id&&n.path===g.path&&['read','write','create'].every(k=>
+          g[k].length===n[k].length&&g[k].every(p=>n[k].includes(p)))));
+      if((!additive||config.agent_id==='pi')&&await runtime.busy()){
+        send({error:'wait_confirmation'});
+        continue;
+      }
       const next=checkPaths(config,request.workspaces);
       remember(request.workspaces);
       await runtime.update(request.workspaces);
+      config.workspaces=request.workspaces;
       verify=next;
       send({op:request.op,host_ref:config.host_ref,generation:config.generation,grants_revision:++revision});
     }

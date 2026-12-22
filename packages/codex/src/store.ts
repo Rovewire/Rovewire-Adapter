@@ -20,6 +20,9 @@ export function inventory(home:string,allowed:readonly string[]){
   const root=lstatSync(home,{bigint:true});
   for(const name of readdirSync(home).sort()){
     if(!family.test(name))continue;
+    // Third-party databases do not participate in busy checks, copying or provenance.
+    // Unknown generations of Codex databases must still fail closed.
+    if(!/^(?:state_|thread_history_|logs_|goals_|memories_|queue_|turn_metadata_|\.codex-)/i.test(name))continue;
     const base=name.replace(/-(wal|shm|journal)$/i,'');
     if(name!==name.toLowerCase()||!allowed.includes(base)||!existsSync(join(home,base)))throw new Rejection('incompatible_store');
     const path=join(home,name);
@@ -70,7 +73,6 @@ export async function evaluate(home:string,scratch:string,allowed:readonly strin
     verify();
     const shapes=new Map<string,string>();
     for(const name of before.ids.keys()){
-      if(name.startsWith('.opencodex-')&&lstatSync(join(copy,name)).size===0)continue;
       const shape=schema(join(copy,name));
       if(existsSync(join(reference,name))&&shape!==schema(join(reference,name)))throw new Rejection('store_schema_mismatch');
       shapes.set(name,shape);

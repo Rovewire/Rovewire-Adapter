@@ -88,6 +88,8 @@ export function resolvePiPackageEntry(): string {
   }
 }
 
+import {sameWorkspace} from '@rovewire-labs/common/workspace';
+
 export async function canonicalWorkspace(path: string): Promise<string> {
   if (!isAbsolute(path)) throw new HostError('invalid_request', 'workspace path must be absolute');
   // Pi compares resolved paths without resolving symlinks; use the same rule so
@@ -103,19 +105,19 @@ export function samePath(left: string, right: string): boolean {
 
 export async function listSessions(
   workspace: string,
-  sessionDir: string,
+  sessionDir: string | undefined,
   packageEntry?: string
 ): Promise<SessionManagerInfo[]> {
   const manager = await loadSessionManager(packageEntry);
   const canonical = await canonicalWorkspace(workspace);
-  const list = await manager.list(canonical, sessionDir);
-  return list.filter((item) => samePath(item.cwd, canonical));
+  const list = await manager.listAll(sessionDir);
+  return list.filter((item) => sameWorkspace(item.cwd, canonical));
 }
 
 export async function findSessionPath(
   nativeSessionId: string,
   workspace: string,
-  sessionDir: string,
+  sessionDir: string | undefined,
   packageEntry?: string
 ): Promise<string> {
   if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/.test(nativeSessionId)) {
@@ -123,6 +125,11 @@ export async function findSessionPath(
   }
   const manager = await loadSessionManager(packageEntry);
   const canonical = await canonicalWorkspace(workspace);
+  if(!sessionDir){
+    const match=(await manager.listAll()).find(s=>s.id===nativeSessionId&&sameWorkspace(s.cwd,canonical));
+    if(match)return match.path;
+    throw new HostError('not_found','session not found in this workspace');
+  }
   try {
     const path = await manager.findById(canonical, nativeSessionId, sessionDir);
     if (path) return path;
@@ -152,7 +159,7 @@ async function findByHeader(
     const path = join(sessionDir, name);
     try {
       const file = await readSessionFile(path);
-      if (file.header.id === nativeSessionId && samePath(file.header.cwd, workspace)) return path;
+      if (file.header.id === nativeSessionId && sameWorkspace(file.header.cwd, workspace)) return path;
     } catch {
       // Keep scanning; a damaged unrelated session is not a lookup failure.
     }

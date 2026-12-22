@@ -23,8 +23,9 @@ function workspaceSnapshot(grants) {
   return grants.map(g=>{
     const path=realpathSync.native(g.path);
     const identity=()=>{
-      const stat=statSync(realpathSync.native(g.path),{bigint:true});
-      return [realpathSync.native(g.path),stat.dev,stat.ino].join('|');
+      const real=realpathSync.native(g.path);
+      const stat=statSync(real,{bigint:true});
+      return [real,stat.dev,stat.ino].join('|');
     };
     const pinned=identity();
     return {...g,path,valid:()=>identity()===pinned};
@@ -62,6 +63,10 @@ async function worker(c) {
     environment:boot.loadLayeredEnv('dsh'),resolvedProfile:{profile,installAnchor:anchor}});
   const port=await ready;
   process.on('message',async msg=>{
+    if(msg.inventory){
+      process.send({items:current.registry.list().map(w=>({path:w.path,count:w.sessionIds.length}))});
+      return;
+    }
     if(msg.busy){
       for(const sessionId of current.tracked){
         // A mounted native Agent may stay active while idle. Only settled
@@ -94,6 +99,7 @@ export async function apply(ctx){
     process.send({error:'credentials_required'});
     throw Error('credentials_required');
   }
+  current.registry=ctx.workspaceRegistry;
   current.controller=ctx.sessionController;
   current.config={track:id=>current.tracked.add(id),hostRef:c.host_ref,version,tokenFile:c.token_file,port:c.listen.port,grants:workspaceSnapshot(c.workspaces),ready:resolve};
   await install(ctx,current.config);
@@ -117,7 +123,7 @@ export async function bootstrap(c){
   };
   try{
     const ready=await rpc(c);
-    return {...ready,busy:async()=>(await rpc({busy:true})).busy,update:grants=>rpc({grants}),
+    return {...ready,inventory:async()=>(await rpc({inventory:true})).items,busy:async()=>(await rpc({busy:true})).busy,update:grants=>rpc({grants}),
       async stop(){stopping=true;child.send({stop:true});const [code]=await exit;if(code!==0)throw Error('release_pending')}};
   }catch(e){stopping=true;child.kill();await exit;throw e}
 }

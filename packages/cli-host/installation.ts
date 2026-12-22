@@ -1,3 +1,4 @@
+import {localPath} from '@rovewire-labs/common/workspace';
 import { homedir } from 'node:os';
 import childProcess from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -166,7 +167,9 @@ export function qualify(config: unknown, name: string): Installation {
     const workspaces: Record<string, Workspace> = Object.create(null);
     for (const [key, value] of Object.entries(config.workspaces)) {
       if (!identifier(key) || !row(value) || Object.keys(value).length !== 4) throw invalid();
-      const root = directory(value.root);
+      if(typeof value.root!=='string'||!localPath(value.root))throw invalid();
+      const root = realpathSync.native(localPath(value.root)!);
+      if(!localPath(root)||!statSync(root).isDirectory())throw invalid();
       if(contains(root,home))throw invalid();
       separate(root,protectedRoot);
       separate(root, state);

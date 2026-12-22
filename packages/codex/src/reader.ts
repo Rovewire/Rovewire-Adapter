@@ -12,7 +12,7 @@ export class Reader{
     try{return await rpc.initialize(true)}catch(e){rpc.drain();throw e}
   }
   async call(method:string,params:Native={}){
-    if(!methods.includes(method)&&method!=='thread/queue/list')throw new Rejection('grant_denied');
+    if(!methods.includes(method)&&method!=='thread/queue/list'&&method!=='project/list')throw new Rejection('grant_denied');
     this.install.verify();
     const rpc=await(this.flight??=this.open());
     return rpc.call(method,params);

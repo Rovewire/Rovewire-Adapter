@@ -1,3 +1,4 @@
+import {sameWorkspace,workspaceIdentity} from '@rovewire-labs/common/workspace';
 import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
 import {idle} from '@rovewire-labs/common/live-window';
 function effective(s?:PiSessionState){
@@ -36,6 +37,7 @@ import {
   canonicalWorkspace,
   findSessionPath,
   listSessions,
+  loadSessionManager,
   readSessionFile,
   samePath,
   sanitizeTitle,
@@ -295,6 +297,10 @@ export class PiHostService {
   async catalog(peer: string): Promise<Catalog> {
     const workspaces = [];
     const sessions = [];
+    const managed=this.instanceId.startsWith('managed-');
+    const inventory=managed&&this.config.workspaces.some(w=>this.canRead(peer,w))?
+      await (await loadSessionManager(this.config.piPackageEntry)).listAll():[];
+    const keys=new Map(inventory.map(info=>[info.cwd,workspaceIdentity(info.cwd)]));
     for (const workspace of this.config.workspaces) {
       if (!this.canRead(peer, workspace)) continue;
       workspaces.push({
@@ -304,7 +310,9 @@ export class PiHostService {
         can_continue: this.canContinue(peer, workspace),
         can_create: this.canCreate(peer, workspace)
       });
-      const list = await listSessions(workspace.path, this.sessions(workspace.path), this.config.piPackageEntry);
+      const key=workspaceIdentity(workspace.path);
+      const list = managed ? inventory.filter(info=>key&&keys.get(info.cwd)===key)
+        : await listSessions(workspace.path,this.config.sessionDir,this.config.piPackageEntry);
       for (const info of list) {
         const sessionId = this.localSessionId(workspace.id, info.id);
         using use = this.drains.has(sessionId) ? undefined : this.hold(sessionId, false);
@@ -340,7 +348,7 @@ export class PiHostService {
     const search = query.toLowerCase();
     if (kind === 'file') return fileCandidates(workspace.path, search);
     if (kind === 'session') {
-      const sessions = await listSessions(workspace.path, this.sessions(workspace.path), this.config.piPackageEntry);
+      const sessions = await listSessions(workspace.path, this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path), this.config.piPackageEntry);
       return sessions.filter((session) => session.id !== binding.native_session_id)
         .map((session) => ({ id: session.id, label: sanitizeTitle(session.name || session.firstMessage || session.id) || session.id }))
         .filter((candidate) => candidate.label.toLowerCase().includes(search) || candidate.id.toLowerCase().includes(search))
@@ -416,14 +424,14 @@ export class PiHostService {
     const sessionPath = await findSessionPath(
       request.native_session_id,
       workspace.path,
-      this.sessions(workspace.path),
+      this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path),
       this.config.piPackageEntry
     );
     const file = await readSessionFile(sessionPath);
     if (file.header.id !== request.native_session_id) {
       throw new HostError('conflict', 'session file identity does not match the requested ID');
     }
-    if (!samePath(file.header.cwd, workspace.path)) {
+    if (!sameWorkspace(file.header.cwd, workspace.path)) {
       throw new HostError('grant_denied', 'session belongs to a different workspace');
     }
     const sessionId = this.localSessionId(workspace.id, request.native_session_id);
@@ -597,7 +605,7 @@ export class PiHostService {
     const existingPath = await findSessionPath(
       nativeId,
       workspace.path,
-      this.sessions(workspace.path),
+      this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path),
       this.config.piPackageEntry
     ).catch((error: unknown) => {
       if (error instanceof HostError && error.code === 'not_found') return undefined;
@@ -708,7 +716,7 @@ export class PiHostService {
     if (file.header.id !== binding.native_session_id) {
       throw new HostError('conflict', 'session file identity no longer matches the binding');
     }
-    if (!samePath(file.header.cwd, binding.workspace_path)) {
+    if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
       throw new HostError('grant_denied', 'session file moved outside its workspace');
     }
     const runtime = this.runtimes.get(sessionId);
@@ -1080,7 +1088,7 @@ export class PiHostService {
       for (let scan = 0; cached?.stamp !== current.key; scan++) {
         if (scan === 4) throw new Rejection('backpressure');
         const file = await readSessionFile(binding.session_file);
-        if (file.header.id !== binding.native_session_id || !samePath(file.header.cwd, binding.workspace_path)) {
+        if (file.header.id !== binding.native_session_id || !sameWorkspace(file.header.cwd, binding.workspace_path)) {
           throw new Rejection('grant_denied');
         }
         const end = await stamp();
@@ -1698,7 +1706,7 @@ export class PiHostService {
     ) {
       return { receipt: 'unavailable', note: 'native session identity does not match the binding' };
     }
-    if (!samePath(file.header.cwd, binding.workspace_path)) {
+    if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
       return { receipt: 'unavailable', note: 'native session moved outside its workspace' };
     }
     const inspection = inspectReceipt(
@@ -1771,7 +1779,7 @@ export class PiHostService {
     if (!eligible()) return false;
     const file = await readSessionFile(binding.session_file);
     if (!leafId || file.entries.at(-1)?.id !== leafId ||
-        !samePath(file.header.cwd, binding.workspace_path) ||
+        !sameWorkspace(file.header.cwd, binding.workspace_path) ||
         file.header.id !== state.session_id || !eligible() || this.uncertain.has(runtime) ||
         this.dialogs.get(runtime)?.pending ||
         this.queues.get(runtime)?.view(0).queue_status !== 'current') return false;
@@ -1870,7 +1878,7 @@ export class PiHostService {
       if (file.header.id !== binding.native_session_id) {
         throw new HostError('conflict', 'session file identity no longer matches the binding');
       }
-      if (!samePath(file.header.cwd, binding.workspace_path)) {
+      if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
         throw new HostError('grant_denied', 'session file moved outside its workspace');
       }
       const opened = await this.openRuntime({
@@ -2018,7 +2026,7 @@ export class PiHostService {
   }
 
   private workspaceIdForPath(path: string): string {
-    const workspace = this.config.workspaces.find((item) => samePath(item.path, path));
+    const workspace = this.config.workspaces.find((item) => sameWorkspace(item.path, path));
     if (!workspace) throw new HostError('grant_denied', 'workspace is not registered');
     return workspace.id;
   }
@@ -2078,7 +2086,7 @@ export class PiHostService {
         const sessionPath = await findSessionPath(
           request.native_session_id,
           workspace.path,
-          this.sessions(workspace.path),
+          this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path),
           this.config.piPackageEntry
         );
         await readSessionFile(sessionPath);

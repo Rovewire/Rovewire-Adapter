@@ -72,12 +72,18 @@ function absolute(value: unknown): value is string {
 function peers(value: unknown): boolean {
   return Array.isArray(value) && new Set(value).size === value.length && Array.from(value).every(id);
 }
+function workspacePath(path: unknown): boolean {
+  if (absolute(path)) return true;
+  if (typeof path !== 'string' || !/^\\\\wsl\.localhost\\[^\\]+\\.+/i.test(path)) return false;
+  return absolute('C:\\' + path.slice(16));
+}
+
 function grants(value: unknown): boolean {
   if (!Array.isArray(value)) return false;
   const seen = new Set<string>();
   for (const item of value) {
     if (!closed(item, ['workspace_id', 'path', 'read', 'write', 'create']) ||
-        !id(item.workspace_id) || seen.has(item.workspace_id) || !absolute(item.path) ||
+        !id(item.workspace_id) || seen.has(item.workspace_id) || !workspacePath(item.path) ||
         !peers(item.read) || !peers(item.write) || !peers(item.create)) return false;
     seen.add(item.workspace_id);
   }
