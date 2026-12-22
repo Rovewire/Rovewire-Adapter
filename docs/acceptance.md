@@ -45,6 +45,13 @@ to both clients. Record the kernel version, provider and original thread identit
 Send a distinct message in the desktop, continue it in the workbench, hand back
 the idle session and reply again in the desktop. Check the history in both
 directions without restarting either app. Repeat after reopening both clients.
-Verify the order and unique occurrence of every message. Try to send while
-the other side owns the thread and check that the draft survives. A pair of
+Verify the order and unique occurrence of every message. While the other side
+owns the thread, the workbench must report `external_locked`, reject the send
+without effect and keep the draft. After that owner releases the thread, a
+recheck must report `detached_idle` and the send must succeed. A residual
+writer-lock file left by an exited owner must not block continuation, and
+Rovewire must never remove or modify the lock file. Forking the latest
+completed turn while the source is still externally owned must create a new
+ordinary thread with `forked_from`, without interrupting or changing the
+source. Confirm that neither client signals or terminates the other. A pair of
 app-server processes cannot establish desktop refresh or provider compatibility.

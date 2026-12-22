@@ -277,7 +277,13 @@ test(
     const beforeColdRead = mock.requestCount;
     await host.catalog('desktop');
     await host.read('desktop', opened.session_id, 0, 256);
-    assert.match(JSON.stringify(await r3('model.list', {})), /unsupported_capability/);
+    const coldModelList = await r3('model.list', {}) as {
+      result: { models: Array<{ provider_id: string; model_id: string }> };
+    };
+    assert.ok(
+      coldModelList.result.models.some((m) => m.provider_id === PROVIDER_ID && m.model_id === MODEL_ID),
+      'cold model.list returns the model directory without starting the runtime'
+    );
     assert.deepEqual(await host.inputCandidates('desktop', opened.session_id, 'command', ''), []);
     assert.equal(host.runtimeStatus().open_sessions, 0);
     assert.equal(mock.requestCount, beforeColdRead);

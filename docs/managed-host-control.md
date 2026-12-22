@@ -49,7 +49,7 @@ and when changing grants. Use the actual user environment for native history.
 | claude-code | claude.exe | 2.x from 2.1.220, normal user configuration. Explicit API key mode requires ROVEWIRE_CLAUDE_API_KEY_MODE=1 and an API key in the inherited environment |
 | dsh | @deepseek-ai/dsh/lib/bin.js | Windows x64, 0.2.2-rc.5 with Node 24.17.0 or 24.22.1 and a routable provider |
 | pi | @earendil-works/pi-coding-agent/dist/index.js | Verified 1.8.0 package, matching bundled CLI and session manager |
-| codex | codex.exe or a verified portable executable | Verify the kernel and database families. For a running Windows desktop with private stdio, wait for exit |
+| codex | codex.exe or a verified portable executable | Verify the kernel and database families. A running desktop is not by itself a blocker for qualification, registration or catalog reads; continuation is decided per thread by its native writer lock |
 
 The Gateway allocates a fresh instance ID with a random suffix and passes
 it to Node as the first argument after the script path. It fills in
@@ -149,14 +149,37 @@ The transport stays connected while chat readiness reflects authentication,
 rate limiting, access denial, timeout or provider unavailability. A successful
 response in the affected session clears its diagnostic.
 
-## Codex store admission
+## Codex coexistence and writer locks
 
-On Windows, when another Codex process occupies the selected native profile,
-registration can return `waiting_for_desktop_exit` with `external_locked`.
-Close the desktop application once. The controller resumes automatically.
-Observe progress with `host.status` or use the returned host reference and
-generation to cancel with `host.unregister`. The controller never terminates
-another application. Independent CLI processes can also keep the wait active.
+Rovewire manages its own Codex process and never attaches to a desktop
+application's private stdio app-server. A running desktop is not by itself a
+blocker for qualification, registration or catalog reads. Rovewire never
+signals, stops or terminates another Codex process.
+
+Writer ownership is per thread. Codex represents it as an operating-system
+lock on `<codex-home>/thread-writer-locks/<threadId>.lock`. The lock file is
+zero bytes and can remain after its owner exits, so its presence alone proves
+nothing. Probe it without writing to it: try a non-blocking exclusive lock,
+record whether another holder has it, then release and close. The probe never
+creates, truncates, deletes or modifies the lock file.
+
+| Probe result | Occupancy | Behavior |
+| --- | --- | --- |
+| Held by another process | `external_locked` | Keep the session read-only and reject continuation with `external_locked` and no effect; do not queue or wait for the holder |
+| Acquired and released, or no lock file | `detached_idle` | The thread is free to continue |
+| Probe failed or unavailable | `external_unknown` | Do not report idle; allow an explicit recheck or a continuation attempt, whose native acceptance still decides |
+
+A later state read after the external owner releases its lock reports
+`detached_idle` and a retry can continue. A native refusal because another
+writer is active maps to the same `external_locked` result.
+
+`session.fork_latest` creates an ordinary fork at the source thread's last
+completed turn without acquiring the source writer lock. It can run while the
+source is `external_locked`; it does not signal or stop the source owner. An
+in-progress turn is not included, no attached or auxiliary thread is created,
+and the source session is left unchanged. The new thread is owned by Rovewire
+and its Entry and state carry `forked_from`. A source with no completed turn
+is refused without changing it.
 
 The launcher checks the executable identity, generated API schemas and
 initialize response in a private qualification directory. A pre-existing
@@ -168,9 +191,10 @@ database identities and is updated after controlled initialization or
 recognized lazy creation. A source record alone cannot authorize a store.
 Keep the directory private and protect it from replacement.
 
-Stop on `occupancy_unknown`, `store_busy` or `store_changed` and check for
-another writer. On `store_copy_failed`, check private storage and permissions.
-Investigate `store_corrupt`, `store_schema_mismatch` and `source_mismatch`
-before retrying. Never edit a database or supply a writer assertion to force
-admission. Process discovery is a point-in-time check. Native writer locking
-remains necessary after the handshake.
+Stop on `store_busy` or `store_changed` and check for another writer. On
+`store_copy_failed`, check private storage and permissions. Investigate
+`store_corrupt`, `store_schema_mismatch` and `source_mismatch` before retrying.
+Never edit a database or supply a writer assertion to force admission. Process
+discovery is not an ownership check, and a lock probe is a point-in-time
+observation; the native host still enforces its writer lock when the thread is
+resumed.

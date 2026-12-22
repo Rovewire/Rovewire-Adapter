@@ -111,8 +111,6 @@ async function start(c, instanceId, verify) {
     const exe=discover(c.installation.entry_path);
     const {installations}=await import('./dist/discovery.js');
     if(process.platform==='win32' && !installations().candidates.some(x=>x.exe===exe))fail('invalid_host_binary');
-    const {awaitDesktopExit}=await import('./dist/desktop.js');
-    await awaitDesktopExit(native(codexHome),send);
     verify();
     const installation=await qualify(exe,native(codexHome),c.state_dir);
     const host = new Host(installation,config);

@@ -1,7 +1,6 @@
 import {execFileSync} from 'node:child_process';
 import {mkdtempSync,mkdirSync,readFileSync,readdirSync,realpathSync,statSync} from 'node:fs';
 import {join,relative,sep,isAbsolute} from 'node:path';
-import {assertIdle} from './desktop.js';
 import {inventory,evaluate,provenance} from './store.js';
 import {environment} from './process.js';
 import {Rpc,observeCreation} from './rpc.js';
@@ -35,7 +34,6 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
   const delta=relative(home,scratch);
   if(!delta||!isAbsolute(delta)&&delta!=='..'&&!delta.startsWith('..'+sep))throw new Rejection('invalid_request');
   const initial=statSync(home,{bigint:true});
-  assertIdle(home);
   if(!initial.isDirectory())throw new Rejection('incompatible_store');
   const identity=()=>{const s=statSync(exe,{bigint:true});return [s.ino,s.size,s.mtimeNs,s.dev].join('/')};
   const stamp=identity();
@@ -78,7 +76,6 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
     const now=inspect();
     if(now.size!==known.size||[...known].some(([name,id])=>now.get(name)!==id))throw new Rejection('store_changed');
     if(!admitted){
-      assertIdle(home);
       if(!existing&&readdirSync(home).length)throw new Rejection('store_changed');
       confirm?.();
     }

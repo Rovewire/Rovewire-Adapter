@@ -54,7 +54,9 @@ native host's ownership rules.
    Report unavailable metadata when a safe read source is absent.
 4. Serialize competing starts per native session and storage domain. Preserve
    native ownership across aliases. Reject excess work before dispatch.
-   Do not evict active writers or claim an external lock based on a file name.
+   Do not evict active writers or signal another process. Claim an external
+   lock only from a real native ownership probe, never from a file name or
+   process presence; a residual lock file does not prove occupancy.
 5. A tab disconnect detaches its view. It does not cancel work or hand back
    a session. A connector shutdown must stop only its own processes.
 
@@ -68,11 +70,18 @@ native host's ownership rules.
 | [Claude Code and Antigravity](../packages/cli-host/host.ts) | Read the installation journal. Optional discovery indexes native transcripts or ACP sessions within granted roots. | Reserve the turn durably before starting a fresh CLI. Resume with the exact recorded conversation ID. Require matching output and clean exit. Allow one active writer per session and four per installation. |
 
 Pi's command completion returns no live commands when the RPC is absent.
-A cold `model.list` returns `unsupported_capability`. An authorized explicit
-`session.resume` can reopen the RPC. Pi's idle cleanup is internal and does
-not advertise R3 `session.release`. Its lease protects cooperating processes
-using the same state directory. An unrelated terminal may still own the file.
-Keep unmanaged sessions read-only until exclusive continuation is established.
+A cold `model.list` reads Pi's effective model directory from the installed
+package without opening a session RPC, acquiring a write lease, or writing
+session or state files. An authorized explicit `session.resume` can reopen
+the RPC. Host provider/model configuration seeds new sessions without
+narrowing the models selectable in an existing session; an explicit profile
+model pins that session's choices. `model.select` and `reasoning.select`
+still require the write lease and a quiet session; a selection applies to
+subsequent turns of that session without rewriting earlier messages. Pi's
+idle cleanup is internal and does not advertise R3 `session.release`. Its
+lease protects cooperating processes using the same state directory. An
+unrelated terminal may still own the file. Keep unmanaged sessions read-only
+until exclusive continuation is established.
 
 ### Workspace identity and active turns
 
@@ -119,9 +128,40 @@ Report session ownership honestly instead of collapsing everything into `busy | 
 | --- | --- | --- | --- |
 | `managed_active` | `busy` | This adapter instance owns an active turn, pending interaction, or active queue | Maintain live baseline/frames; expose only supported live controls |
 | `managed_cooling` | `idle` | This adapter recently finished a turn and still holds an exclusive writer lock during the short cooling window | Allow instant follow-up or explicit `session.release` |
-| `external_locked` | `unknown` | Verified external process (such as a native desktop app) holds the writer lock | Keep read-only; suppress misleading cold-read `interrupted` states; forbid fake cancel/approval actions |
-| `detached_idle` | `idle` | Verified quiescent and free to continue | Permit authorized write intents |
-| `external_unknown` | `unknown` | External occupancy cannot be proven (for example, uncoordinated terminal process or unverified OS lock probe) | Never silently report `idle` on probe failure; allow explicit user recheck or safe continuation attempt |
+| `external_locked` | `unknown` | A real ownership probe finds a live external writer (for example, a native desktop app) holding the native writer lock | Keep read-only; reject writes without queueing or waiting; suppress misleading cold-read `interrupted` states; forbid fake cancel/approval actions; permit retry after release or a fork that leaves the source untouched |
+| `detached_idle` | `idle` | No adapter writer owns the session and a real ownership probe confirms that no external writer holds it; for Codex, an absent or unheld lock file, including a residual file | Permit authorized write intents |
+| `external_unknown` | `unknown` | External occupancy cannot be proven (for example, an uncoordinated terminal process, an absent ownership mechanism, or a failed or unavailable OS lock probe) | Never silently report `idle` on probe failure; allow explicit user recheck or safe continuation attempt |
+
+For Codex, writer ownership is per thread. The native host records it as an
+operating-system lock on `thread-writer-locks/<threadId>.lock` under the
+selected Codex home. The file is zero bytes and can remain after its owner
+exits, so probe the lock itself: attempt a non-blocking exclusive lock,
+observe whether a live owner holds it, release it and close. The probe never
+creates, truncates, deletes or replaces the lock file. Use the same probe for
+catalog, state and continuation decisions, and do not report a stale cached
+result as current occupancy.
+
+- A missing lock file or a successful probe reports `detached_idle`.
+- An occupied lock reports `external_locked`. Reject continuation with
+  `external_locked` and no effect, without queueing or waiting for the owner.
+  The user can stop the external turn and retry. A later state read after the
+  release reports `detached_idle`.
+- A failed or unavailable probe reports `external_unknown`, never `idle`.
+
+A running Codex desktop or CLI does not block registration, catalog reads or
+session reads; process discovery is not an ownership probe. Never send
+signals to or terminate another Codex process. If the native host rejects a
+resume because another writer became active, report the same `external_locked`
+result without effect.
+
+`session.fork_latest` creates an ordinary new thread from the source thread's
+last completed turn. It uses native `thread/fork` without acquiring or
+resuming the source writer lock, so it remains available while the source is
+`external_locked` and it never interrupts an in-progress turn. The source
+record is unchanged. The new thread is Rovewire-owned and continues normally;
+its Entry and state carry `forked_from: {title, native_id?}` naming the source.
+Do not request an attached or auxiliary thread, and refuse without changing
+the source when no completed turn exists.
 
 ---
 
@@ -168,6 +208,7 @@ Create a new package under `packages/<host>/` mirroring `packages/codex/`:
   - Discovery and incompatible binary/store fail-closed rejection;
   - Reader write-method allowlist enforcement (zero writer spawns during read flows);
   - Writer pool concurrency, idle cooling release, interaction protection, and `session.release` exit proof;
+  - Native writer-lock probe tests for occupied, free, residual-lock and probe-failure states where the host exposes a per-thread writer lock, including a fork of the latest completed turn while the source is externally locked;
   - Mid-turn live baseline join, hard byte/frame budget boundary checks, and post-settlement zero retention;
   - Interaction decision validation, race/withdrawal handling, and cancel/unknown recovery;
   - Isolated real-host tests (`test:real`) against a temporary home and loopback mock model without secrets or fixed `sleep` waits.

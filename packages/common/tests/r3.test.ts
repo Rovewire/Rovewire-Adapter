@@ -15,7 +15,7 @@ function shape(k: string, v: unknown) {
 }
 
 test('closed paired request and response fixtures, including unknown field and revision rejection',()=>{
-  assert.equal(fixtures.length,51);
+  assert.equal(fixtures.length,52);
   assert.deepEqual(fixtures.map((f: Native) => f.request.op).sort(), Object.keys(registry).sort());
   for(const {request,data}of fixtures){
     assert.ok(validRequest(request)&&validReply(data));

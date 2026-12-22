@@ -6,6 +6,12 @@ function effective(s?:PiSessionState){
     thinking_level:s?.thinking_level??null,source:s?'effective':'unknown'};
   return {...v,revision:alias(v)};
 }
+function allowedModels(profile: PiAgentProfile, models: readonly PiModelChoice[]): PiModelChoice[] {
+  // An explicit profile model pins the session. config.provider/model only
+  // seeds a newly created session; it must not hide switchable models.
+  return models.filter(m => !profile.model ||
+    (profile.model.provider === m.provider && profile.model.id === m.model_id));
+}
 import { providerFailure } from './pi-exchange.js';
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
@@ -45,6 +51,7 @@ import {
 } from './pi/discovery.js';
 import { PiDialogs } from './pi/dialogs.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
+import { readPiModelDirectory, type PiModelChoice } from './pi/models.js';
 import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
 import { fileCandidates } from './pi/references.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
@@ -647,7 +654,8 @@ export class PiHostService {
       const opened = await this.openRuntime({
         workspace: workspace.path,
         nativeSessionId: nativeId,
-        profile: profile.profile
+        profile: profile.profile,
+        configDefault: true
       });
       const runtime = opened.runtime;
       try {
@@ -977,33 +985,55 @@ export class PiHostService {
         const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, workspace.id);
         let runtime = this.runtimes.get(session);
         if (x.op === 'model.list') {
-          // Pi exposes the effective model directory through an open RPC only.
-          if (!runtime) throw new Rejection('unsupported_capability');
-        } else {
-          await this.ensureWriteLease(binding);
-          runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+          // A pure read: borrow the live runtime's directory when there is one,
+          // otherwise read Pi's model directory without acquiring a write lease
+          // or starting a runtime for the cold session.
+          const choices = allowedModels(profile.profile, await this.modelDirectory(runtime));
+          const start = Number(offset);
+          if (start > choices.length) throw new Rejection('stale_cursor');
+          const more = choices.length > start + 64;
+          return {
+            models: choices.slice(start, start + 64).map(m => ({
+              provider_id: m.provider,
+              model_id: m.model_id,
+              label: m.label,
+              available: true,
+              efforts: m.efforts
+            })),
+            providers: [...new Set(choices.map(m => m.provider))].map(id => ({
+              provider_id: id,
+              label: id,
+              configured: true,
+              is_default: false
+            })),
+            failures: [],
+            has_more: more,
+            ...(more ? { next: String(start + 64) } : {})
+          };
         }
+        const wasCold = !runtime;
+        await this.ensureWriteLease(binding);
+        runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
         let current = await runtime.state();
         if (current.session_id !== binding.native_session_id) throw new Rejection('grant_denied');
-        if(model&&effective(current).revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
-        if (x.op === 'model.list' || x.op === 'model.select'||x.op==='reasoning.select') {
-          if (!runtime.models) throw new Rejection('unsupported_capability');
-          const choices = (await runtime.models()).filter(m =>
-            (!this.config.provider || this.config.provider === m.provider) &&
-            (!this.config.model || this.config.model === m.model_id) &&
-            (!profile.profile.model || (profile.profile.model.provider === m.provider && profile.profile.model.id === m.model_id)));
-          if (x.op === 'model.list') {
-            const start = Number(offset);
-            if (start > choices.length) throw new Rejection('stale_cursor');
-            const more = choices.length > start + 64;
-            return { models: choices.slice(start, start + 64).map(m=>({provider_id:m.provider,model_id:m.model_id,
-              label:m.model_id,available:true,efforts:['off','minimal','low','medium','high']})),
-              providers:[...new Set(choices.map(m=>m.provider))].map(id=>({provider_id:id,label:id,configured:true,is_default:false})),
-              failures: [], has_more: more,
-              ...(more ? { next: String(start + 64) } : {}) };
+        if(model&&effective(current).revision!==x.if_match?.entity_revision){
+          // state.read reports the model as unknown while no runtime is open.
+          // The first selection on such a cold session warms the runtime and
+          // reveals the restored model (same provider/model as the file), so
+          // the placeholder revision from that cold state is still accepted.
+          if (!wasCold || x.if_match?.entity_revision !== effective(undefined).revision) {
+            throw new Rejection('stale_revision');
           }
+        }
+        if (x.op === 'model.select'||x.op==='reasoning.select') {
+          const choices = allowedModels(profile.profile, await this.modelDirectory(runtime));
           if (!row(model) || !choices.some(m => m.provider === model.provider && m.model_id === model.model_id)) {
             throw new Rejection('grant_denied');
+          }
+          if (x.op === 'reasoning.select' && !(choices.find(m =>
+              m.provider === model.provider && m.model_id === model.model_id)?.efforts ?? [])
+              .includes(String(x.body.thinking_level))) {
+            throw new Rejection('unsupported_semantics');
           }
         }
         if (x.op !== 'session.resume') {
@@ -1037,8 +1067,7 @@ export class PiHostService {
             if (x.op === 'session.rename' && typeof title === 'string' && runtime.rename) await runtime.rename(title);
             else if (x.op === 'model.select' && row(model) && runtime.selectModel) {
               await runtime.selectModel(String(model.provider), String(model.model_id));
-            } else if(x.op==='reasoning.select'&&runtime.selectThinking&&model?.model_id===current.model&&model?.provider===current.provider&&
-              ['off','minimal','low','medium','high'].includes(String(x.body.thinking_level))){
+            } else if(x.op==='reasoning.select'&&runtime.selectThinking&&model?.model_id===current.model&&model?.provider===current.provider){
               await runtime.selectThinking(String(x.body.thinking_level));
             } else throw new Rejection('unsupported_capability');
             current = await runtime.state();
@@ -1834,6 +1863,19 @@ export class PiHostService {
     }
   }
 
+  private async modelDirectory(runtime?: PiRuntime): Promise<PiModelChoice[]> {
+    try {
+      if (runtime?.models) return await runtime.models();
+      return await readPiModelDirectory({
+        agentDir: this.config.agentDir,
+        ...(this.config.piPackageEntry ? { piPackageEntry: this.config.piPackageEntry } : {}),
+        env: process.env
+      });
+    } catch {
+      throw new Rejection('gateway_unavailable');
+    }
+  }
+
   private async ensureWriteLease(binding: Binding): Promise<void> {
     const sessionId = binding.session_id;
     await this.lease.assertOwned(sessionId, this.owner).catch(async () => {
@@ -1905,6 +1947,8 @@ export class PiHostService {
     nativeSessionId?: string;
     sessionFile?: string;
     profile: PiAgentProfile;
+    /** Apply the adapter's configured provider/model as a new session's default only. */
+    configDefault?: boolean;
   }): Promise<{ runtime: PiRuntime; sessionId: string }> {
     const configuredTools = this.config.tools;
     let tools: string[] | undefined;
@@ -1936,7 +1980,7 @@ export class PiHostService {
       ...(options.sessionFile ? { sessionFile: options.sessionFile } : {}),
       ...(options.profile.model?.provider && options.profile.model.id
         ? { provider: options.profile.model.provider, model: options.profile.model.id }
-        : this.config.provider && this.config.model
+        : options.configDefault && this.config.provider && this.config.model
           ? { provider: this.config.provider, model: this.config.model }
           : {}),
       ...(options.profile.thinking

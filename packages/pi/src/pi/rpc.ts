@@ -8,6 +8,7 @@ import type {
   PiSessionState,
   ThinkingLevel
 } from '../types.js';
+import { piModelEfforts, piModelLabel, type PiModelChoice } from './models.js';
 
 export interface PiProcessOptions {
   cli: string;
@@ -241,13 +242,19 @@ export class PiRpcProcess extends EventEmitter {
     await this.command({ type: 'switch_session', sessionPath }, timeoutMs);
   }
 
-  async availableModels(): Promise<{ provider: string; model_id: string }[]> {
+  async availableModels(): Promise<PiModelChoice[]> {
     const data = await this.command({ type: 'get_available_models' }, 15000) as { models?: unknown };
     if (!Array.isArray(data?.models) || !data.models.every(isModel)) {
       throw new HostError('execution_failed', 'Invalid Pi model directory');
     }
-    // Native model descriptors may carry headers and provider URLs.
-    return data.models.map(({ provider, id }) => ({ provider, model_id: id }));
+    // Native model descriptors may carry headers and provider URLs; publish
+    // only the display and effort metadata the session model UI needs.
+    return data.models.map((model) => ({
+      provider: model.provider,
+      model_id: model.id,
+      label: piModelLabel(model.id, model.name),
+      efforts: piModelEfforts(model)
+    }));
   }
 
   async selectThinking(level:string){await this.command({type:'set_thinking_level',level},15000)}
@@ -411,7 +418,13 @@ export class PiRpcProcess extends EventEmitter {
   }
 }
 
-function isModel(value: unknown): value is { provider: string; id: string } {
+function isModel(value: unknown): value is {
+  provider: string;
+  id: string;
+  name?: unknown;
+  reasoning?: unknown;
+  thinkingLevelMap?: unknown;
+} {
   return Boolean(value) && typeof value === 'object' &&
     typeof (value as Record<string, unknown>).provider === 'string' &&
     typeof (value as Record<string, unknown>).id === 'string';

@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { asHostError, HostError } from '../errors.js';
 import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
 import { managedTools, PiRpcProcess, type PiProcessOptions } from './rpc.js';
+import type { PiModelChoice } from './models.js';
 
 export interface PiRuntime {
   answer?(input: Record<string, unknown>): Promise<void>;
@@ -10,7 +11,7 @@ export interface PiRuntime {
   queue?(mode: 'steer' | 'follow_up', message: string): Promise<unknown>;
   compact?(instructions?: string): Promise<unknown>;
   rename?(name: string): Promise<void>;
-  models?(): Promise<{ provider: string; model_id: string }[]>;
+  models?(): Promise<PiModelChoice[]>;
   selectThinking?(level:string):Promise<void>;
   selectModel?(provider: string, id: string): Promise<void>;
   commands?(): Promise<PiCommand[]>;

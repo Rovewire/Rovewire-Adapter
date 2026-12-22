@@ -3,15 +3,16 @@ import cp from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readdirSync,readFileSync,statSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {discoverRoots,ensureProject} from '../src/projects.js';
 import {join} from 'node:path';
 import {createServer} from 'node:http';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {Host,qualify,discover} from '../src/index.js';
 import {validReply} from '@rovewire-labs/common/manifest';
+import {alias} from '@rovewire-labs/common/session-exchange';
 import {Rpc,type Native} from '../src/rpc.js';
 const root=process.env.ROVEWIRE_CODEX_TEST_ROOT;
 test('isolated native stdio, two writer generations on a loopback Responses fixture',{skip:!root,timeout:120000},async t=>{
@@ -49,6 +50,9 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
   route={session:opened.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'};
   for(let i=0;i<2;i++){
     const before=await call('state.read');
+    // The session.create writer is cooling at first; after release the probed lock is free.
+    assert.equal(before.occupancy,i===0?'managed_cooling':'detached_idle');
+    assert.equal(before.controls.can_submit,true);
     const result=await call('message.submit',{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:i===0?'adapter-first':'adapter-last'}]},{head:before.head});
     assert.ok(result.receipt.turn_id);
     const writer=host.domain.pool.members.get(opened.session_id)!;
@@ -68,6 +72,7 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
       for (const marker of ['adapter-first','native-middle','adapter-last']) {
         assert.equal(history.split(marker).length,2,marker);
       }
+      assert.ok(!history.includes('blocked'));
       continue;
     }
 
@@ -94,16 +99,23 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
       assert.equal(event.turn.status,'completed');
       const current=await call('state.read');
       assert.notEqual(current.head,stale);
-      assert.equal(current.occupancy,'external_unknown');
+      assert.equal(current.occupancy,'external_locked');
+      assert.equal(current.controls.can_submit,false);
       assert.equal(host.domain.pool.size,0);
       const blocked=await submit(current.head);
       assert.equal(blocked.error?.code,'external_locked');
       assert.equal(blocked.error?.effect,'none');
+      // A lock-aware refusal rejects before spawning any competing writer.
+      assert.equal(host.domain.pool.size,0);
       await host.domain.pool.members.get(threadId)?.rpc.exited;
     } finally {
       other.drain();
       await other.exited;
     }
+    const released=await call('state.read');
+    assert.equal(released.occupancy,'detached_idle');
+    assert.equal(released.controls.can_submit,true);
+    assert.equal(host.domain.pool.size,0);
     assert.equal((await submit(stale)).error?.code,'stale_revision');
     assert.equal(host.domain.pool.size,0);
   }
@@ -120,6 +132,205 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
     assert.equal(result.thread.turns.length,3);
   }finally{reader.drain();await reader.exited}
 });
+
+test('fork latest copies through the last completed turn while the source writer is held',{skip:!root,timeout:180000},async t=>{
+  const dir=mkdtempSync(join(root!,'fork-'));
+  const home=join(dir,'empty'),workspace=join(dir,'workspace');
+  mkdirSync(home);mkdirSync(workspace);
+  let releaseTurn!:()=>void;
+  const keepRunning=new Promise<void>(resolve=>{releaseTurn=resolve});
+  let turnAtProvider!:()=>void;
+  const providerSeen=new Promise<void>(resolve=>{turnAtProvider=resolve});
+  const address=await responses(t,async payload=>{
+    if(payload.includes('fork-in-progress')){
+      turnAtProvider();
+      await keepRunning;
+    }
+  });
+  const install=await qualify(discover(process.env.ROVEWIRE_CODEX_TEST_EXE),home,dir);
+  const peer='2'.repeat(64);
+  const spawn=cp.spawn;
+  const mockSpawn=t.mock.method(cp,'spawn',(cmd:string,args:string[],options:Native)=>{
+    if(cmd!==install.exe)return spawn(cmd,args,options);assert.equal(options.env.CODEX_HOME,home);
+    return spawn(cmd,[...args,'-c','model_providers.loop.name="Loop"','-c',
+      'model_providers.loop.base_url="http://127.0.0.1:'+address.port+'/v1"','-c',
+      'model_providers.loop.wire_api="responses"','-c','model_provider="loop"'],options);
+  });
+  syncBuiltinESMExports();
+  t.after(()=>{mockSpawn.mock.restore();syncBuiltinESMExports()});
+  const host=new Host(install,{host:'codex:local',state:dir,workspaces:{ws:{root:workspace,read:[peer],write:[peer],create:[peer]}}});
+  t.after(async()=>{for(const w of host.domain.pool.members.values())w.rpc.drain();await host.domain.reader.close()});
+  let target:Native={host_ref:'codex:local',workspace_id:'ws'};
+  let route:Native|undefined;
+  const raw=(op:string,body:Native={},match?:Native)=>host.exchange(peer,{method:'host_exchange',revision:3,request_id:randomUUID(),op,target,body,
+    ...(match?{if_match:{profile_epoch:host.capabilities.profile_epoch,...match}}:{}),...(route?{route}:{})}) as Promise<Native>;
+  const call=async(op:string,body:Native={},match?:Native)=>{
+    const data=await raw(op,body,match);
+    assert.ok(!data.error,op+' '+data.error?.code);
+    if(!route?.import)assert.ok(validReply(data),op);
+    return data.result;
+  };
+  // A second app-server owns the source writer, standing in for a running desktop.
+  let finishNative:((event:Native)=>void)|undefined;
+  const other=new Rpc(install,(method,p)=>{if(method==='turn/completed')finishNative?.(p)});
+  t.after(async()=>{other.drain();await other.exited});
+  await other.initialize();
+  const created=await other.call('thread/start',{cwd:workspace,threadSource:'user',model:'gpt-5-codex',ephemeral:false});
+  const sourceId=created.thread.id as string;
+  const nativeTurn=async(text:string)=>{
+    const done=new Promise<Native>(resolve=>{finishNative=resolve});
+    const started=await other.call('turn/start',{threadId:sourceId,input:[{type:'text',text}]});
+    const event=await done;
+    assert.equal(event.turn.id,started.turn.id);
+    assert.equal(event.turn.status,'completed');
+  };
+  await nativeTurn('source-first-message');
+  await nativeTurn('source-second-message');
+  const nativeHandle=(id:string)=>alias('codex:local','ws',id);
+  target={host_ref:'codex:local'};
+  const catalog=(await call('catalog.list')).sessions as Native[];
+  target={host_ref:'codex:local',workspace_id:'ws'};
+  assert.ok(catalog.some(v=>v.native_handle===nativeHandle(sourceId)),'catalog lists source');
+  assert.equal(catalog.find(v=>v.native_handle===nativeHandle(sourceId))!.occupancy,'external_locked');
+  const sourceBind=await call('session.bind',{native_handle:nativeHandle(sourceId),mode:'continue'},{});
+  assert.equal(sourceBind.session_id,sourceId);
+  assert.equal(sourceBind.session.occupancy,'external_locked');
+  assert.equal(sourceBind.session.forked_from,undefined);
+  const sourceRoute={session:sourceBind.binding_id,workspace_id:'ws',mode:'continue',view_id:'source-view'};
+  // A thread with no completed turn is refused without creating anything.
+  route=undefined;
+  const emptyOpened=await call('session.create',{profile:{},model_id:'gpt-5-codex'},{});
+  target={session_id:'s',binding_id:'b'};
+  route={session:emptyOpened.binding_id,workspace_id:'ws',mode:'continue',view_id:'empty-view'};
+  const emptyBefore=await call('state.read');
+  assert.equal(emptyBefore.occupancy,'managed_cooling');
+  const nativeCount=async()=>((await other.call('thread/list',{archived:false,currentAccountOnly:true,modelProviders:[]})).data as Native[]).length;
+  const beforeForkCount=await nativeCount();
+  const refused=await raw('session.fork_latest',{},{ });
+  assert.equal(refused.error?.code,'unsupported_semantics');
+  assert.equal(refused.error?.effect,'none');
+  assert.equal(await nativeCount(),beforeForkCount,'no thread created for an empty source');
+  const emptyWriter=host.domain.pool.members.get(emptyOpened.session_id);
+  if(emptyWriter){emptyWriter.rpc.drain();await emptyWriter.rpc.exited}
+  route=sourceRoute;
+  const beforeTurn=await call('state.read');
+  assert.equal(beforeTurn.occupancy,'external_locked');
+  assert.equal(beforeTurn.controls.can_submit,false);
+  // Start a real turn in the external app-server and hold it at the provider.
+  const doneInProgress=new Promise<Native>(resolve=>{finishNative=resolve});
+  const live=await other.call('turn/start',{threadId:sourceId,input:[{type:'text',text:'fork-in-progress'}]});
+  await providerSeen;
+  // The owning app-server reports its live turn as inProgress; a separate Reader may
+  // read the same unfinished rollout as interrupted, which the fork must also skip.
+  const sourceTurns=await other.call('thread/turns/list',{threadId:sourceId,sortDirection:'desc',itemsView:'summary',limit:10});
+  assert.equal(sourceTurns.data[0].id,live.turn.id);
+  assert.equal(sourceTurns.data[0].status,'inProgress');
+  const sourceThread=(await host.domain.reader.call('thread/read',{threadId:sourceId,includeTurns:false})).thread;
+  const sourcePreview=typeof sourceThread.name==='string'&&sourceThread.name.trim()?sourceThread.name:
+    typeof sourceThread.preview==='string'&&sourceThread.preview.trim()?sourceThread.preview:'未命名会话';
+  assert.ok(sourcePreview.length>0);
+  const sourceFiles=()=>sha256Tree(home,rel=>rel.includes(sourceId)&&!rel.startsWith('thread-writer-locks/'));
+  const sourceBefore=sourceFiles();
+  assert.ok(Object.keys(sourceBefore).length>0,'source rollout bytes located');
+  const lockBefore=statSync(join(home,'thread-writer-locks',sourceId+'.lock'));
+  const running=await call('state.read');
+  assert.equal(running.occupancy,'external_locked');
+  // Fork while the source writer is held and a turn is still in progress.
+  const forked=await call('session.fork_latest',{},{});
+  assert.equal(forked.parent_session_id,sourceId);
+  assert.notEqual(forked.session_id,sourceId);
+  assert.equal(forked.mode,'continue');
+  assert.equal(forked.persisted,true);
+  assert.ok(typeof forked.head==='string');
+  assert.deepEqual(forked.session.forked_from,{title:sourcePreview,native_id:sourceId});
+  assert.equal(forked.session.occupancy,'managed_cooling');
+  const forkThread=(await host.domain.reader.call('thread/read',{threadId:forked.session_id,includeTurns:false})).thread;
+  assert.equal(forkThread.forkedFromId,sourceId);
+  assert.equal(forkThread.ephemeral,false);
+  assert.ok(forkThread.parentThreadId==null,'fork is an ordinary thread, not an attached or subagent thread');
+  const forkTurns=await host.domain.reader.call('thread/turns/list',{threadId:forked.session_id,sortDirection:'asc',itemsView:'full'});
+  assert.equal(forkTurns.data.length,2,'fork contains only completed source turns');
+  for(const turn of forkTurns.data)assert.equal(turn.status,'completed');
+  const forkNative=JSON.stringify(forkTurns.data);
+  assert.equal(forkNative.split('source-first-message').length,2);
+  assert.equal(forkNative.split('source-second-message').length,2);
+  assert.ok(!forkNative.includes('fork-in-progress'));
+  assert.deepEqual(sourceFiles(),sourceBefore,'fork leaves source rollout bytes untouched');
+  const lockDuring=statSync(join(home,'thread-writer-locks',sourceId+'.lock'));
+  assert.equal(lockDuring.size,lockBefore.size);
+  assert.equal(lockDuring.mtimeMs,lockBefore.mtimeMs);
+  // Read the new session back through Rovewire and continue it.
+  target={session_id:forked.session_id,binding_id:forked.binding_id};
+  route={session:forked.binding_id,workspace_id:'ws',mode:'continue',view_id:'fork-view'};
+  const forkState=await call('state.read');
+  assert.deepEqual(forkState.forked_from,{title:sourcePreview,native_id:sourceId});
+  assert.equal(forkState.occupancy,'managed_cooling');
+  assert.equal(forkState.controls.can_submit,true);
+  assert.equal(forkState.head,forked.head);
+  route.import=true;
+  const forkPage=await call('history.page');
+  delete route.import;
+  const forkHistory=JSON.stringify(forkPage.records);
+  assert.equal(forkHistory.split('source-first-message').length,2);
+  assert.equal(forkHistory.split('source-second-message').length,2);
+  assert.ok(!forkHistory.includes('fork-in-progress'));
+  assert.equal(forkPage.records.filter((r:Native)=>r.payload.role==='assistant').length,2);
+  const sent=await call('message.submit',{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:'fork-follow-up'}]},{head:forkState.head});
+  assert.ok(sent.receipt.turn_id);
+  const forkWriter=host.domain.pool.members.get(forked.session_id)!;
+  const forkFeed=host.domain.feeds.get(forkWriter)!;
+  while(forkWriter.active&&!forkWriter.closed)await forkFeed.wait(20000);
+  const forkDone=await call('state.read');
+  assert.equal(forkDone.occupancy,'managed_cooling');
+  assert.notEqual(forkDone.head,forkState.head);
+  assert.deepEqual(forkDone.forked_from,{title:sourcePreview,native_id:sourceId});
+  route.import=true;
+  const forkAfter=await call('history.page');
+  delete route.import;
+  assert.ok(JSON.stringify(forkAfter.records).includes('fork-follow-up'));
+  assert.deepEqual(sourceFiles(),sourceBefore,'source rollout bytes also survive writing the fork');
+  // Catalog reports the same lineage and occupancy for every session.
+  target={host_ref:'codex:local'};
+  route=undefined;
+  const afterCatalog=(await call('catalog.list')).sessions as Native[];
+  const forkEntry=afterCatalog.find(v=>v.native_handle===nativeHandle(forked.session_id));
+  assert.ok(forkEntry,'fork is listed in the catalog');
+  assert.deepEqual(forkEntry!.forked_from,{title:sourcePreview,native_id:sourceId});
+  assert.equal(forkEntry!.occupancy,'managed_cooling');
+  const sourceEntry=afterCatalog.find(v=>v.native_handle===nativeHandle(sourceId));
+  assert.equal(sourceEntry!.occupancy,'external_locked');
+  assert.equal(sourceEntry!.forked_from,undefined);
+  // Let the external turn finish, release its writer, and re-check the source.
+  releaseTurn();
+  const inProgressDone=await doneInProgress;
+  assert.equal(inProgressDone.turn.status,'completed');
+  other.drain();
+  await other.exited;
+  target={session_id:sourceBind.session_id,binding_id:sourceBind.binding_id};
+  route=sourceRoute;
+  const sourceAfter=await call('state.read');
+  assert.equal(sourceAfter.occupancy,'detached_idle');
+  assert.equal(sourceAfter.controls.can_submit,true);
+  assert.equal(sourceAfter.forked_from,undefined);
+  const sourceNow=await host.domain.reader.call('thread/read',{threadId:sourceId,includeTurns:true});
+  assert.equal(sourceNow.thread.turns.length,3);
+  assert.ok(JSON.stringify(sourceNow.thread.turns).includes('fork-in-progress'));
+  assert.ok(!JSON.stringify(sourceNow.thread.turns).includes('fork-follow-up'));
+});
+
+function sha256Tree(rootDir:string,match:(relative:string)=>boolean){
+  const out:Record<string,string>={};
+  const walk=(directory:string,prefix:string)=>{
+    for(const entry of readdirSync(directory,{withFileTypes:true})){
+      const relative=prefix?prefix+'/'+entry.name:entry.name;
+      const full=join(directory,entry.name);
+      if(entry.isDirectory())walk(full,relative);
+      else if(entry.isFile()&&match(relative))out[relative]=createHash('sha256').update(readFileSync(full)).digest('hex');
+    }
+  };
+  walk(rootDir,'');
+  return out;
+}
 
 async function gateway(host:Host,base:string,shared=false){
   const {createInterface}=await import('node:readline');

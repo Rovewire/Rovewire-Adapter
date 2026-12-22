@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { OpenRuntimeOptions, PiRuntime, RuntimeFactory } from '../../src/pi/runtime.js';
+import type { PiModelChoice } from '../../src/pi/models.js';
 import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../../src/types.js';
 
 export const PRIVATE_MARKER = 'ROVEWIRE_PRIVATE_SYNTHETIC_MARKER';
@@ -21,6 +22,7 @@ export interface FakeRuntimeOptions {
   settleOnPrompt?: PiRpcRecord;
   onPrompt?: (message: string, runtime: FakeRuntime) => void | Promise<void>;
   entriesThrowsAfter?: number;
+  models?: PiModelChoice[];
 }
 
 export class FakeRuntime implements PiRuntime {
@@ -39,6 +41,8 @@ export class FakeRuntime implements PiRuntime {
   private entriesCalls = 0;
   abortCalls = 0;
   closeCalls = 0;
+  readonly modelChoices: PiModelChoice[];
+  readonly selectModelCalls: Array<{ provider: string; model_id: string }> = [];
   private exited = false;
   private settledCount = 0;
   lastSettledRecord: PiRpcRecord | undefined;
@@ -56,6 +60,10 @@ export class FakeRuntime implements PiRuntime {
     this.settleOnPrompt = options.settleOnPrompt;
     this.onPrompt = options.onPrompt;
     this.entriesThrowsAfter = options.entriesThrowsAfter;
+    this.modelChoices = (options.models ?? []).map((model) => ({
+      ...model,
+      efforts: [...model.efforts]
+    }));
     this.stateValue = {
       session_id: options.sessionId,
       session_file: options.sessionFile,
@@ -91,6 +99,19 @@ export class FakeRuntime implements PiRuntime {
     if (this.onPrompt) await this.onPrompt(message, this);
     if (this.settleOnPrompt) this.settle(this.settleOnPrompt);
     return { disposition: this.promptDisposition };
+  }
+
+  async models(): Promise<PiModelChoice[]> {
+    return this.modelChoices.map((model) => ({ ...model, efforts: [...model.efforts] }));
+  }
+
+  async selectModel(provider: string, modelId: string): Promise<void> {
+    this.selectModelCalls.push({ provider, model_id: modelId });
+    if (!this.modelChoices.some((model) => model.provider === provider && model.model_id === modelId)) {
+      throw new Error('Model not found: ' + provider + '/' + modelId);
+    }
+    this.stateValue.provider = provider;
+    this.stateValue.model = modelId;
   }
 
   async abort(): Promise<void> {
@@ -194,6 +215,7 @@ export interface FakeRuntimeFactoryOptions {
   settleOnPrompt?: PiRpcRecord;
   onPrompt?: (message: string, runtime: FakeRuntime) => void | Promise<void>;
   entriesThrowsAfter?: number;
+  models?: PiModelChoice[];
 }
 
 export class FakeRuntimeFactory {
@@ -232,7 +254,8 @@ export class FakeRuntimeFactory {
       ...(this.options.abortBehavior ? { abortBehavior: this.options.abortBehavior } : {}),
       ...(this.options.settleOnPrompt ? { settleOnPrompt: this.options.settleOnPrompt } : {}),
       ...(this.options.onPrompt ? { onPrompt: this.options.onPrompt } : {}),
-      ...(this.options.entriesThrowsAfter !== undefined ? { entriesThrowsAfter: this.options.entriesThrowsAfter } : {})
+      ...(this.options.entriesThrowsAfter !== undefined ? { entriesThrowsAfter: this.options.entriesThrowsAfter } : {}),
+      ...(this.options.models ? { models: this.options.models } : {})
     });
     this.runtimes.push(runtime);
     return runtime;
