@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { inject } from '../src/dsh-host.js';
 import { DshInteractions } from '../src/dsh-interactions.js';
 import { control, controlState, type Services } from '../src/dsh-controls.js';
-import type { LocalExchange } from '../src/session-exchange.js';
+import type { LocalExchange } from '@rovewire-labs/common/session-exchange';
 
 function installedPackage(name: string) {
   const controller = createRequire(join(process.env.ROVEWIRE_TEST_DSH_CONTROLLER!, 'index.js'));

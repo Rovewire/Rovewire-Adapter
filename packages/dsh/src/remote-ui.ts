@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { isAbsolute, basename } from 'node:path';
 import { FULL_ACCESS_WARNING, READ_ONLY_PRESET, validateProfile,
   type AgentPermissionPreset, type WorkspaceMode } from './workspace-policy.js';
-import { isNonEmptyString, isRecord } from './json.js';
+import { isNonEmptyString, isRecord } from '@rovewire-labs/common/json';
 import type { RemoteUiSettings, RemoteUiSettingsStore } from './remote-ui-settings.js';
 import type { ResolvedConfig } from './index.js';
 import { presentConversation, type ConversationView } from './conversation-view.js';

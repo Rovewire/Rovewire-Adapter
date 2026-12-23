@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {createServer} from 'node:net';
 import {createInterface} from 'node:readline';
 import assert from 'node:assert/strict';
-import {GatewayTransport} from '../../dsh/dist/gateway-transport.js';
+import {GatewayTransport} from '@rovewire-labs/common/gateway-transport';
 const base=process.argv[2];
 const state=mkdtempSync(join(base,'paired-'));
 const bridge=join(base,'owned/debug/rovewire-gateway-bridge');
@@ -98,7 +98,7 @@ try{
     assert.equal(snapshot.records.filter(v=>v.payload.role==='assistant').length,3);
     assert.match(JSON.stringify(snapshot.records),/native-middle/);
     const info=await call('state.read',b);
-    assert.equal(info.occupancy,'external_unknown');
+    assert.equal(info.occupancy,'detached_idle');
     assert.equal((await call('live.baseline',b)).active,false);
     const result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'gateway-fourth'}]},
       {profile_epoch:info.profile_epoch,head:info.head});

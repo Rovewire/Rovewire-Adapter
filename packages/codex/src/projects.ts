@@ -3,7 +3,7 @@ import {basename} from 'node:path';
 import {all,samePath} from './catalog.js';
 import type {Installation} from './process.js';
 import {Rpc,type Native} from './rpc.js';
-import {Rejection} from './session-exchange.js';
+import {Rejection} from '@rovewire-labs/common/session-exchange';
 
 export async function discoverRoots(install:Installation){
   const rpc=new Rpc(install,()=>{});

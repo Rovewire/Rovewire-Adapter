@@ -1,7 +1,9 @@
+import {localPath} from '@rovewire-labs/common/workspace';
+import { homedir } from 'node:os';
 import childProcess from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
-import { Rejection, row } from './session-exchange.js';
+import { Rejection, row } from '@rovewire-labs/common/session-exchange';
 
 type Workspace = { root: string; read: string[]; write: string[]; create: string[] };
 export interface Installation {
@@ -25,6 +27,7 @@ function nativePath(value: unknown): string {
   if (typeof value !== 'string' || !isAbsolute(value) ||
       (windows ? !/^[a-z]:[\\/]/i.test(value) : /^\/mnt\/[a-z]\//i.test(value))) throw invalid();
   const path = realpathSync(value);
+  if (windows && !/^[a-z]:[\\/]/i.test(path)) throw invalid();
   if (!windows && /^\/mnt\/[a-z]\//i.test(path)) throw invalid();
   return path;
 }
@@ -66,16 +69,14 @@ export function readToken(path: string) {
 
 function environment(home: string, driver?: string) {
   const env: NodeJS.ProcessEnv = {
-    HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
-    XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'),
-    TEMP: home, TMP: home, TMPDIR: home,
     DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
-  const keys = ['SystemRoot', 'SystemDrive', 'WINDIR', 'LANG', 'LC_ALL'];
+  const keys = ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','TMPDIR','XDG_CONFIG_HOME','XDG_CACHE_HOME','SystemRoot', 'SystemDrive', 'WINDIR', 'LANG', 'LC_ALL'];
   if (driver) keys.push('PATH', 'PATHEXT', 'COMSPEC', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY');
   if (driver === 'claude-code') {
-    env.CLAUDE_CONFIG_DIR = join(home, '.claude');
-    keys.push('CLAUDE_CODE_GIT_BASH_PATH', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL');
+    env.CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    keys.push('CLAUDE_CODE_GIT_BASH_PATH');
+    if(process.env.ROVEWIRE_CLAUDE_API_KEY_MODE==='1') keys.push('ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','ANTHROPIC_MODEL');
   }
   if (driver === 'antigravity') keys.push('GEMINI_API_KEY');
   for (const key of keys) if (process.env[key]) env[key] = process.env[key];
@@ -87,7 +88,7 @@ function binary(value: unknown, name: string, state: string) {
     const file = name === 'claude-code' ? 'claude' : 'agy';
     const exe = nativePath(value);
     const info = statSync(exe);
-    if (typeof value !== 'string' || basename(value) !== file + (windows ? '.exe' : '') ||
+    if (typeof value !== 'string' || (windows ? [value,exe].some(v=>basename(v).toLowerCase()!==file+'.exe') : basename(value)!==file) ||
         !info.isFile() || (!windows && (info.mode & 0o002))) throw binaryError();
 
     // Reject script launchers even when renamed to the expected binary.
@@ -109,6 +110,21 @@ function binary(value: unknown, name: string, state: string) {
       catch { /* A removed binary needs fresh qualification too. */ }
       throw binaryError();
     };
+    if (windows && name==='antigravity') {
+      const ps=join(process.env.SystemRoot!,'System32/WindowsPowerShell/v1.0/powershell.exe');
+      const expected=process.arch==='x64'?0x8664:process.arch==='arm64'?0xaa64:0;
+      const check = [
+        "$ErrorActionPreference='Stop'",
+        "$s=Get-AuthenticodeSignature -LiteralPath $env:RW_BINARY",
+        "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Google LLC') { exit 1 }",
+        "$r=[IO.BinaryReader]::new([IO.File]::OpenRead($env:RW_BINARY))",
+        "$r.BaseStream.Position=60", "$r.BaseStream.Position=$r.ReadInt32()",
+        "if ($r.ReadUInt32() -ne 17744 -or $r.ReadUInt16() -ne "+expected+") { exit 1 }"
+      ].join(';');
+      childProcess.execFileSync(ps,['-NoProfile','-NonInteractive','-Command',check],
+        { windowsHide:true,timeout:45000,stdio:'ignore',env:{...environment(state),RW_BINARY:exe} });
+      verify();
+    }
     const scratch = mkdtempSync(join(state, 'qualification-'));
     let output: string;
     try {
@@ -139,17 +155,23 @@ export function qualify(config: unknown, name: string): Installation {
   try {
     if (!['claude-code', 'antigravity'].includes(name) || !row(config) || Object.keys(config).length !== 7 ||
         !identifier(config.host) || typeof config.port !== 'number' || !Number.isInteger(config.port) ||
-        config.port < 1 || config.port > 65535 || !row(config.workspaces) || !Object.keys(config.workspaces).length) throw invalid();
+        config.port < 0 || config.port > 65535 || !row(config.workspaces)) throw invalid();
     const home = directory(config.home);
     const state = directory(config.state);
     const token_file = nativePath(config.token_file);
-    separate(home, state);
-    separate(home, token_file);
+    const credential = name==='claude-code' ? process.env.CLAUDE_CONFIG_DIR || join(home,'.claude') : join(home,'.gemini');
+    const protectedRoot = (()=>{try{return directory(credential)}catch{return credential}})();
+    if(contains(state,home)||contains(token_file,home)) throw invalid();
+    separate(protectedRoot,state);
+    separate(protectedRoot,token_file);
     const workspaces: Record<string, Workspace> = Object.create(null);
     for (const [key, value] of Object.entries(config.workspaces)) {
       if (!identifier(key) || !row(value) || Object.keys(value).length !== 4) throw invalid();
-      const root = directory(value.root);
-      separate(root, home);
+      if(typeof value.root!=='string'||!localPath(value.root))throw invalid();
+      const root = realpathSync.native(localPath(value.root)!);
+      if(!localPath(root)||!statSync(root).isDirectory())throw invalid();
+      if(contains(root,home))throw invalid();
+      separate(root,protectedRoot);
       separate(root, state);
       separate(root, token_file);
       workspaces[key] = { root, read: grants(value.read), write: grants(value.write), create: grants(value.create) };
@@ -163,4 +185,28 @@ export function qualify(config: unknown, name: string): Installation {
     if (error instanceof Rejection) throw error;
     throw invalid();
   }
+}
+
+// Called only after explicit selection and binary qualification.
+export function checkLogin(install: Installation) {
+  const claude=install.name==='claude-code';
+  if(claude && install.env.ANTHROPIC_API_KEY)return;
+  const probe=childProcess.spawnSync(install.exe,claude?['auth','status']:['login','--status'],{
+    env:install.env,cwd:install.state,encoding:'utf8',timeout:15000,maxBuffer:65536,windowsHide:true,
+    killSignal:'SIGKILL',stdio:['ignore','pipe','pipe']
+  });
+  if((probe.error as NodeJS.ErrnoException)?.code==='ETIMEDOUT')throw new Rejection('auth_timeout');
+  const text=(probe.stdout??'')+'\n'+(probe.stderr??'');
+  if(/\b401\b/.test(text))throw new Rejection('unauthorized');
+  if(/\b403\b/.test(text))throw new Rejection('provider_denied');
+  if(claude){
+    let status;
+    try{status=JSON.parse(probe.stdout)}catch{throw new Rejection('auth_unavailable')}
+    if(probe.status===0&&status?.loggedIn===true)return;
+    if([0,1].includes(probe.status??-1)&&status?.loggedIn===false&&status.authMethod==='none')throw new Rejection('authentication_required');
+  }else{
+    if(probe.status===0&&/^(?:signed|logged) in as\s+\S/im.test(text))return;
+    if(probe.status===1&&/^Error: not signed in; run 'agy login' to sign in$/.test(text.trim()))throw new Rejection('authentication_required');
+  }
+  throw new Rejection('auth_unavailable');
 }

@@ -1,13 +1,21 @@
-import {manifest,lanes,reads,resources,summary} from './manifest.js';
-import {idle} from './live-window.js';
+import {sameWorkspace,workspaceIdentity} from '@rovewire-labs/common/workspace';
+import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
+import {idle} from '@rovewire-labs/common/live-window';
 function effective(s?:PiSessionState){
   const v={provider_id:s?.provider??null,model_id:s?.model??null,reasoning_effort:null,
     thinking_level:s?.thinking_level??null,source:s?'effective':'unknown'};
   return {...v,revision:alias(v)};
 }
+function allowedModels(profile: PiAgentProfile, models: readonly PiModelChoice[]): PiModelChoice[] {
+  // An explicit profile model pins the session. config.provider/model only
+  // seeds a newly created session; it must not hide switchable models.
+  return models.filter(m => !profile.model ||
+    (profile.model.provider === m.provider && profile.model.id === m.model_id));
+}
+import { providerFailure } from './pi-exchange.js';
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
-import { alias, exchange, isWrite, page, respond, row, receipt, entry, status, Rejection } from './session-exchange.js';
+import { alias, exchange, isWrite, page, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
 import { projectPi } from './pi-exchange.js';
 import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
@@ -35,6 +43,7 @@ import {
   canonicalWorkspace,
   findSessionPath,
   listSessions,
+  loadSessionManager,
   readSessionFile,
   samePath,
   sanitizeTitle,
@@ -42,6 +51,7 @@ import {
 } from './pi/discovery.js';
 import { PiDialogs } from './pi/dialogs.js';
 import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
+import { readPiModelDirectory, type PiModelChoice } from './pi/models.js';
 import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
 import { fileCandidates } from './pi/references.js';
 import { atomicWrite, ensureDir, readJson } from './store.js';
@@ -220,6 +230,8 @@ export class PiHostService {
   private readonly outbox: Outbox;
   private readonly factory: RuntimeFactory;
   private readonly queues = new WeakMap<PiRuntime, PiQueue>();
+  private readonly providerErrors = new Map<string,string>();
+  get providerError() { return [...this.providerErrors.values()].at(-1); }
   private readonly dialogs = new WeakMap<PiRuntime, PiDialogs>();
   private readonly managing = new Set<string>();
   private readonly activeAttempts = new Map<string, string>();
@@ -282,9 +294,20 @@ export class PiHostService {
     this.factory = config.runtimeFactory ?? RpcPiRuntime.open;
   }
 
+  get busy(){return this.activeAttempts.size>0 || this.runtimeOpens.size>0 || this.managing.size>0}
+
+  private sessions(path:string){
+    if(!this.instanceId.startsWith('managed-'))return this.config.sessionDir;
+    return join(this.config.sessionDir,'--'+path.replace(/^[/\\]/,'').replace(/[/\\:]/g,'-')+'--');
+  }
+
   async catalog(peer: string): Promise<Catalog> {
     const workspaces = [];
     const sessions = [];
+    const managed=this.instanceId.startsWith('managed-');
+    const inventory=managed&&this.config.workspaces.some(w=>this.canRead(peer,w))?
+      await (await loadSessionManager(this.config.piPackageEntry)).listAll():[];
+    const keys=new Map(inventory.map(info=>[info.cwd,workspaceIdentity(info.cwd)]));
     for (const workspace of this.config.workspaces) {
       if (!this.canRead(peer, workspace)) continue;
       workspaces.push({
@@ -294,7 +317,9 @@ export class PiHostService {
         can_continue: this.canContinue(peer, workspace),
         can_create: this.canCreate(peer, workspace)
       });
-      const list = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
+      const key=workspaceIdentity(workspace.path);
+      const list = managed ? inventory.filter(info=>key&&keys.get(info.cwd)===key)
+        : await listSessions(workspace.path,this.config.sessionDir,this.config.piPackageEntry);
       for (const info of list) {
         const sessionId = this.localSessionId(workspace.id, info.id);
         using use = this.drains.has(sessionId) ? undefined : this.hold(sessionId, false);
@@ -330,7 +355,7 @@ export class PiHostService {
     const search = query.toLowerCase();
     if (kind === 'file') return fileCandidates(workspace.path, search);
     if (kind === 'session') {
-      const sessions = await listSessions(workspace.path, this.config.sessionDir, this.config.piPackageEntry);
+      const sessions = await listSessions(workspace.path, this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path), this.config.piPackageEntry);
       return sessions.filter((session) => session.id !== binding.native_session_id)
         .map((session) => ({ id: session.id, label: sanitizeTitle(session.name || session.firstMessage || session.id) || session.id }))
         .filter((candidate) => candidate.label.toLowerCase().includes(search) || candidate.id.toLowerCase().includes(search))
@@ -406,14 +431,14 @@ export class PiHostService {
     const sessionPath = await findSessionPath(
       request.native_session_id,
       workspace.path,
-      this.config.sessionDir,
+      this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path),
       this.config.piPackageEntry
     );
     const file = await readSessionFile(sessionPath);
     if (file.header.id !== request.native_session_id) {
       throw new HostError('conflict', 'session file identity does not match the requested ID');
     }
-    if (!samePath(file.header.cwd, workspace.path)) {
+    if (!sameWorkspace(file.header.cwd, workspace.path)) {
       throw new HostError('grant_denied', 'session belongs to a different workspace');
     }
     const sessionId = this.localSessionId(workspace.id, request.native_session_id);
@@ -487,7 +512,7 @@ export class PiHostService {
           'a requester cannot assert adapter-created ownership'
         );
       }
-      const attestation: LeaseAttestation = requested ?? 'adapter_created';
+      const attestation: LeaseAttestation = requested ?? (binding.create_fingerprint?'adapter_created':'native_resume');
       await this.lease.acquire(sessionId, this.owner, attestation, this.config.leaseTtlMs);
       binding.attestation = attestation;
       binding.write_peer = peer;
@@ -587,7 +612,7 @@ export class PiHostService {
     const existingPath = await findSessionPath(
       nativeId,
       workspace.path,
-      this.config.sessionDir,
+      this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path),
       this.config.piPackageEntry
     ).catch((error: unknown) => {
       if (error instanceof HostError && error.code === 'not_found') return undefined;
@@ -629,7 +654,8 @@ export class PiHostService {
       const opened = await this.openRuntime({
         workspace: workspace.path,
         nativeSessionId: nativeId,
-        profile: profile.profile
+        profile: profile.profile,
+        configDefault: true
       });
       const runtime = opened.runtime;
       try {
@@ -698,7 +724,7 @@ export class PiHostService {
     if (file.header.id !== binding.native_session_id) {
       throw new HostError('conflict', 'session file identity no longer matches the binding');
     }
-    if (!samePath(file.header.cwd, binding.workspace_path)) {
+    if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
       throw new HostError('grant_denied', 'session file moved outside its workspace');
     }
     const runtime = this.runtimes.get(sessionId);
@@ -774,24 +800,42 @@ export class PiHostService {
     };
   }
 
-  capabilities(){
+  capabilities(composed = false){
     const settings={scopes:['session']};
-    return manifest({host:this.hostRef,version:'1.8.0',adapter:'0.0.1',content:['text','image','file'],
-      enabled:[...reads,...resources,'state.wait','session.create','session.resume','session.rename','message.submit',
+    return manifest({host:this.hostRef,version:'1.8.0',adapter:'0.0.1',content:composed?['text','image','file']:['text'],
+      enabled:[...(composed ? [...reads,...resources,'session.create'] :
+        ['host.describe','catalog.list','catalog.search','state.read','live.baseline','live.pull']),'session.resume','session.rename','message.submit',
       'attempt.cancel','interaction.read','interaction.respond','model.list','model.select','reasoning.select','context.compact',
       'input.candidates','command.invoke','extension.invoke'],
-      features:{'message.submit':lanes('steer','follow_up'),'input.candidates':{kinds:['command','file','session']},
+      features:{'message.submit':composed?lanes('steer','follow_up'):{...lanes('steer','follow_up'),modes:['steer','follow_up']},'input.candidates':{kinds:['command','file','session']},
         'model.select':settings,'reasoning.select':settings,'extension.invoke':{modes:['read']}},
       extensions:[{namespace:'rovewire.pi.stats',version:1,action:'read'}]});
   }
 
-  async exchange(peer: string, input: unknown): Promise<object> {
+  async exchange(peer: string, input: unknown, composed = false): Promise<object> {
     const x = exchange(input);
     return respond(x, async () => {
-      const caps=this.capabilities();
+      const caps=this.capabilities(composed);
       if(x.op==='host.describe')return {hosts:[caps],failures:[]};
       if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
+      if(x.op==='catalog.list'||x.op==='catalog.search'){
+        if(!('host_ref' in x.target)||x.target.host_ref!==this.hostRef)throw new Rejection('grant_denied');
+        const c=await this.catalog(peer);
+        const selected=(id:string)=>!Array.isArray(x.body.workspace_ids)||x.body.workspace_ids.includes(id);
+        const query=String(x.body.query??'').toLowerCase();
+        const sessions=c.sessions.filter(v=>selected(v.workspace_id)&&v.title.toLowerCase().includes(query));
+        const start=Number(x.body.page??0),end=start+Number(x.body.limit??50);
+        if(!Number.isSafeInteger(start)||start<0||start>sessions.length)throw new Rejection('stale_cursor');
+        return {workspaces:c.workspaces.filter(v=>selected(v.workspace_id)).map(v=>({workspace_id:v.workspace_id,label:v.title})),
+          sessions:sessions.slice(start,end).map(v=>entry(alias(peer,this.hostRef,v.workspace_id,v.native_session_id),
+            v.workspace_id,v.title,!this.canContinue(peer,this.workspaceById(v.workspace_id)),v.busy?'managed_active':'detached_idle')),
+          has_more:end<sessions.length,...(end<sessions.length?{next:String(end)}:{})};
+      }
+      // The Gateway owns bind/create, receipts, synchronization and resource transfer.
+      if(!x.target.session_id)throw new Rejection('unsupported_capability');
       const session = x.target.session_id;
+      // History imports read the durable file and can follow a confirmed idle exit.
+      if (!isWrite(x.op) && this.drains.has(session)) await this.drains.get(session);
       if (this.drains.has(session)) throw new Rejection('release_pending');
       using use = this.hold(session, isWrite(x.op));
       const binding = await this.requireBinding(peer, session);
@@ -821,7 +865,7 @@ export class PiHostService {
         return {receipt:receipt(x,'completed',{attempt_id:attempt,turn_id:attempt,evidence:{kind:'aborted_by_user',entity_id:attempt,
           attempt_id:attempt,turn_id:attempt,revision:x.request_id}})};
       }
-      if(x.op==='state.read'||x.op==='state.wait'||x.op==='interaction.read'){
+      if(x.op==='state.read'||x.op==='interaction.read'){
         const runtime=this.runtimes.get(session);
         const info=await runtime?.state();
         if(info&&(info.session_id!==binding.native_session_id||runtime!==this.runtimes.get(session)))throw new Rejection('stale_binding');
@@ -941,33 +985,55 @@ export class PiHostService {
         const profile = this.parseProfile(binding.profile ? canonicalJson(binding.profile) : undefined, workspace.id);
         let runtime = this.runtimes.get(session);
         if (x.op === 'model.list') {
-          // Pi exposes the effective model directory through an open RPC only.
-          if (!runtime) throw new Rejection('unsupported_capability');
-        } else {
-          await this.ensureWriteLease(binding);
-          runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
+          // A pure read: borrow the live runtime's directory when there is one,
+          // otherwise read Pi's model directory without acquiring a write lease
+          // or starting a runtime for the cold session.
+          const choices = allowedModels(profile.profile, await this.modelDirectory(runtime));
+          const start = Number(offset);
+          if (start > choices.length) throw new Rejection('stale_cursor');
+          const more = choices.length > start + 64;
+          return {
+            models: choices.slice(start, start + 64).map(m => ({
+              provider_id: m.provider,
+              model_id: m.model_id,
+              label: m.label,
+              available: true,
+              efforts: m.efforts
+            })),
+            providers: [...new Set(choices.map(m => m.provider))].map(id => ({
+              provider_id: id,
+              label: id,
+              configured: true,
+              is_default: false
+            })),
+            failures: [],
+            has_more: more,
+            ...(more ? { next: String(start + 64) } : {})
+          };
         }
+        const wasCold = !runtime;
+        await this.ensureWriteLease(binding);
+        runtime = await this.ensureRuntime(binding, profile.profile, profile.digest);
         let current = await runtime.state();
         if (current.session_id !== binding.native_session_id) throw new Rejection('grant_denied');
-        if(model&&effective(current).revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
-        if (x.op === 'model.list' || x.op === 'model.select'||x.op==='reasoning.select') {
-          if (!runtime.models) throw new Rejection('unsupported_capability');
-          const choices = (await runtime.models()).filter(m =>
-            (!this.config.provider || this.config.provider === m.provider) &&
-            (!this.config.model || this.config.model === m.model_id) &&
-            (!profile.profile.model || (profile.profile.model.provider === m.provider && profile.profile.model.id === m.model_id)));
-          if (x.op === 'model.list') {
-            const start = Number(offset);
-            if (start > choices.length) throw new Rejection('stale_cursor');
-            const more = choices.length > start + 64;
-            return { models: choices.slice(start, start + 64).map(m=>({provider_id:m.provider,model_id:m.model_id,
-              label:m.model_id,available:true,efforts:['off','minimal','low','medium','high']})),
-              providers:[...new Set(choices.map(m=>m.provider))].map(id=>({provider_id:id,label:id,configured:true,is_default:false})),
-              failures: [], has_more: more,
-              ...(more ? { next: String(start + 64) } : {}) };
+        if(model&&effective(current).revision!==x.if_match?.entity_revision){
+          // state.read reports the model as unknown while no runtime is open.
+          // The first selection on such a cold session warms the runtime and
+          // reveals the restored model (same provider/model as the file), so
+          // the placeholder revision from that cold state is still accepted.
+          if (!wasCold || x.if_match?.entity_revision !== effective(undefined).revision) {
+            throw new Rejection('stale_revision');
           }
+        }
+        if (x.op === 'model.select'||x.op==='reasoning.select') {
+          const choices = allowedModels(profile.profile, await this.modelDirectory(runtime));
           if (!row(model) || !choices.some(m => m.provider === model.provider && m.model_id === model.model_id)) {
             throw new Rejection('grant_denied');
+          }
+          if (x.op === 'reasoning.select' && !(choices.find(m =>
+              m.provider === model.provider && m.model_id === model.model_id)?.efforts ?? [])
+              .includes(String(x.body.thinking_level))) {
+            throw new Rejection('unsupported_semantics');
           }
         }
         if (x.op !== 'session.resume') {
@@ -1001,8 +1067,7 @@ export class PiHostService {
             if (x.op === 'session.rename' && typeof title === 'string' && runtime.rename) await runtime.rename(title);
             else if (x.op === 'model.select' && row(model) && runtime.selectModel) {
               await runtime.selectModel(String(model.provider), String(model.model_id));
-            } else if(x.op==='reasoning.select'&&runtime.selectThinking&&model?.model_id===current.model&&model?.provider===current.provider&&
-              ['off','minimal','low','medium','high'].includes(String(x.body.thinking_level))){
+            } else if(x.op==='reasoning.select'&&runtime.selectThinking&&model?.model_id===current.model&&model?.provider===current.provider){
               await runtime.selectThinking(String(x.body.thinking_level));
             } else throw new Rejection('unsupported_capability');
             current = await runtime.state();
@@ -1052,7 +1117,7 @@ export class PiHostService {
       for (let scan = 0; cached?.stamp !== current.key; scan++) {
         if (scan === 4) throw new Rejection('backpressure');
         const file = await readSessionFile(binding.session_file);
-        if (file.header.id !== binding.native_session_id || !samePath(file.header.cwd, binding.workspace_path)) {
+        if (file.header.id !== binding.native_session_id || !sameWorkspace(file.header.cwd, binding.workspace_path)) {
           throw new Rejection('grant_denied');
         }
         const end = await stamp();
@@ -1205,7 +1270,7 @@ export class PiHostService {
       throw new HostError('invalid_request', 'Gateway attachment is unavailable');
     });
     const tools = profile.profile.tools ?? this.config.tools;
-    if (documents.some(document => 'path' in document) && !tools?.includes('read')) {
+    if (documents.some(document => 'path' in document) && tools && !tools.includes('read')) {
       throw new HostError('unsupported_capability', 'Binary or large text attachments require the Pi read tool');
     }
     const effectivePrompt = withAttachmentContext(prompt, documents);
@@ -1298,7 +1363,7 @@ export class PiHostService {
           }
         });
       }
-      const settledPromise = runtime.waitForSettled(60_000, settleBaseline);
+      const settledPromise = runtime.waitForSettled(80_000, settleBaseline);
       settledPromise.catch(() => undefined);
       this.windows.beginTurn(sessionId,attemptId);
       promptAttempted = true;
@@ -1670,7 +1735,7 @@ export class PiHostService {
     ) {
       return { receipt: 'unavailable', note: 'native session identity does not match the binding' };
     }
-    if (!samePath(file.header.cwd, binding.workspace_path)) {
+    if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
       return { receipt: 'unavailable', note: 'native session moved outside its workspace' };
     }
     const inspection = inspectReceipt(
@@ -1743,7 +1808,7 @@ export class PiHostService {
     if (!eligible()) return false;
     const file = await readSessionFile(binding.session_file);
     if (!leafId || file.entries.at(-1)?.id !== leafId ||
-        !samePath(file.header.cwd, binding.workspace_path) ||
+        !sameWorkspace(file.header.cwd, binding.workspace_path) ||
         file.header.id !== state.session_id || !eligible() || this.uncertain.has(runtime) ||
         this.dialogs.get(runtime)?.pending ||
         this.queues.get(runtime)?.view(0).queue_status !== 'current') return false;
@@ -1798,6 +1863,19 @@ export class PiHostService {
     }
   }
 
+  private async modelDirectory(runtime?: PiRuntime): Promise<PiModelChoice[]> {
+    try {
+      if (runtime?.models) return await runtime.models();
+      return await readPiModelDirectory({
+        agentDir: this.config.agentDir,
+        ...(this.config.piPackageEntry ? { piPackageEntry: this.config.piPackageEntry } : {}),
+        env: process.env
+      });
+    } catch {
+      throw new Rejection('gateway_unavailable');
+    }
+  }
+
   private async ensureWriteLease(binding: Binding): Promise<void> {
     const sessionId = binding.session_id;
     await this.lease.assertOwned(sessionId, this.owner).catch(async () => {
@@ -1842,7 +1920,7 @@ export class PiHostService {
       if (file.header.id !== binding.native_session_id) {
         throw new HostError('conflict', 'session file identity no longer matches the binding');
       }
-      if (!samePath(file.header.cwd, binding.workspace_path)) {
+      if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
         throw new HostError('grant_denied', 'session file moved outside its workspace');
       }
       const opened = await this.openRuntime({
@@ -1869,6 +1947,8 @@ export class PiHostService {
     nativeSessionId?: string;
     sessionFile?: string;
     profile: PiAgentProfile;
+    /** Apply the adapter's configured provider/model as a new session's default only. */
+    configDefault?: boolean;
   }): Promise<{ runtime: PiRuntime; sessionId: string }> {
     const configuredTools = this.config.tools;
     let tools: string[] | undefined;
@@ -1895,12 +1975,12 @@ export class PiHostService {
       ...(this.config.extensionPaths ? { extensionPaths: this.config.extensionPaths } : {}),
       workspace: options.workspace,
       agentDir: this.config.agentDir,
-      sessionDir: this.config.sessionDir,
+      sessionDir: this.sessions(options.workspace),
       ...(options.nativeSessionId ? { nativeSessionId: options.nativeSessionId } : {}),
       ...(options.sessionFile ? { sessionFile: options.sessionFile } : {}),
       ...(options.profile.model?.provider && options.profile.model.id
         ? { provider: options.profile.model.provider, model: options.profile.model.id }
-        : this.config.provider && this.config.model
+        : options.configDefault && this.config.provider && this.config.model
           ? { provider: this.config.provider, model: this.config.model }
           : {}),
       ...(options.profile.thinking
@@ -1938,6 +2018,10 @@ export class PiHostService {
     this.dialogs.set(runtime, dialogs);
     const unsubscribe = runtime.onEvent((record) => {
       if (this.runtimes.get(sessionId) !== runtime) return;
+      if (record.type === 'message_end' && row(record.message) && record.message.role === 'assistant') {
+        if (record.message.stopReason === 'error') this.providerErrors.set(sessionId, providerFailure(record.message.errorMessage));
+        else if (record.message.stopReason !== 'aborted') this.providerErrors.delete(sessionId);
+      }
       queue.capture(record);
       dialogs.capture(record, this.activeAttempts.get(sessionId));
       this.windows.current(sessionId)?.push(record, this.config.publishReasoning !== false);
@@ -1986,7 +2070,7 @@ export class PiHostService {
   }
 
   private workspaceIdForPath(path: string): string {
-    const workspace = this.config.workspaces.find((item) => samePath(item.path, path));
+    const workspace = this.config.workspaces.find((item) => sameWorkspace(item.path, path));
     if (!workspace) throw new HostError('grant_denied', 'workspace is not registered');
     return workspace.id;
   }
@@ -2046,7 +2130,7 @@ export class PiHostService {
         const sessionPath = await findSessionPath(
           request.native_session_id,
           workspace.path,
-          this.config.sessionDir,
+          this.instanceId.startsWith('managed-') ? undefined : this.sessions(workspace.path),
           this.config.piPackageEntry
         );
         await readSessionFile(sessionPath);
@@ -2135,7 +2219,7 @@ export class PiHostService {
     const binding = await this.loadBinding(sessionId);
     if (!binding) throw new HostError('not_found', 'session binding not found');
     const workspace = this.requireWorkspace(peer, binding.workspace_id);
-    if (!this.canRead(peer, workspace)) throw new HostError('grant_denied', 'workspace is not readable');
+    if (!samePath(binding.workspace_path,workspace.path)||!this.canRead(peer, workspace)) throw new HostError('grant_denied', 'workspace is not readable');
     return binding;
   }
 

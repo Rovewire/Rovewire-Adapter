@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {},
+    "rootDir": "tests",
+    "outDir": ".test-dist/tests",
+    "noEmit": false
+  },
+  "include": ["tests/**/*.ts"]
+}

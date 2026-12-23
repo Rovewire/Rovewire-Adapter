@@ -4,9 +4,9 @@ on:
   pull_request:
     paths:
       - packages/codex/**
-      - packages/*.ts
+      - packages/common/**
+      - scripts/build-common.mjs
       - packages/*.json
-      - packages/prepare.mjs
       - .github/workflows/codex.yml
 permissions:
   contents: read
@@ -21,6 +21,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - name: Build and verify common
+        run: node ../../scripts/build-common.mjs
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run build

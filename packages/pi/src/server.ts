@@ -22,6 +22,7 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 
 export interface ServerOptions {
   host: PiHostService;
+  verify?:()=>void;
   token: string;
   port?: number;
   address?: string;
@@ -142,6 +143,7 @@ export class LocalHostServer {
       if (frame.command.op !== 'status' && !this.links.admit(frame.peer)) {
         throw new HostError('gateway_unavailable', 'the Gateway link is offline');
       }
+      this.options.verify?.();
       const data = await this.dispatch(frame.peer, frame.command);
       this.write(socket, { ok: true, data } satisfies HostSessionResponse);
     } catch (error) {
@@ -199,7 +201,7 @@ export class LocalHostServer {
   private async dispatch(peer: string, request: HostSessionRequest): Promise<unknown> {
     switch (request.op) {
       case 'host_exchange':
-        return this.options.host.exchange(peer, request.exchange);
+        return this.options.host.exchange(peer, request.exchange, request.gateway_composed === true);
       case 'describe':
         return this.options.host.describe();
       case 'input_candidates':

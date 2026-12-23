@@ -1,6 +1,6 @@
 # Codex local connector
 
-Build with Node 24 from this package. Run `npm ci --offline` with the locked compiler packages available, followed by `npm run typecheck`, `npm run build` and `npm test`. Shared R3 sources are generated into src by the package hooks. Runtime dependencies are Node built-ins.
+Run `node ../../scripts/build-common.mjs` from this directory before installing the adapter. Use Node.js 24 and run `npm ci`, `npm run typecheck`, `npm run build` and `npm test`.
 
 Run `node dist/cli.js /absolute/path/to/installation.json` on the same operating system as the native executable. Keep this private file and its random 64-hex token file outside the repository and outside CODEX_HOME. The installation object needs host, port, token_file, state (private directory), home (explicit existing directory), and workspaces. Each workspace key maps to root, read, write and create. The three grants are arrays of authenticated Gateway peer identities. The Gateway must use the identical host reference and workspace keys. The optional exe override must identify the native executable. A broken override stops discovery.
 

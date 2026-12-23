@@ -9,7 +9,7 @@
  * It is gated so the ordinary `npm test` never needs the Rust binaries, the
  * adapter, or a Pi install. Run it inside WSL with:
  *
- *   ROVEWIRE_RUN_PI_HOST_E2E=1 node --test .test-dist/tests/pi-host-e2e.test.js
+ *   ROVEWIRE_R3_E2E=1 ROVEWIRE_PI_HOST_STRICT_ARTIFACT=1 node --test .test-dist/dsh/tests/pi-host-e2e.test.js
  *
  * Use a native Linux checkout. Each case runs a fresh, unmodified copy of
  * the built adapter and Gateway with the installed Pi and a local model.
@@ -29,7 +29,7 @@ import test from 'node:test';
 
 import { ExchangePanel } from '../src/exchange-client.js';
 import { detailId } from '../src/conversation-view.js';
-import { GatewayTransport } from '../src/gateway-transport.js';
+import { GatewayTransport } from '@rovewire-labs/common/gateway-transport';
 import { resolveConfig } from '../src/index.js';
 import { RemoteUiSettingsController } from '../src/remote-ui.js';
 import { MemoryRemoteUiSettingsStore } from '../src/remote-ui-settings.js';
@@ -76,7 +76,9 @@ function stageArtifacts(from: string, t: { diagnostic(message: string): void; af
       digest.update(createHash('sha256').update(readFileSync(path)).digest());
     }
   }
-  for (const artifact of [bridge, fixture, join(repositoryRoot(), '.test-dist', 'src'), join(from, 'dist'),
+  const common = join(from, 'node_modules', '@rovewire-labs', 'common');
+  for (const artifact of [join(common, 'dist'), join(common, 'package.json'), bridge, fixture,
+    join(repositoryRoot(), '.test-dist', 'dsh', 'src'), join(from, 'dist'),
     join(from, 'package.json'), join(from, 'package-lock.json'), join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')]) {
     hash(artifact);
   }
@@ -90,6 +92,10 @@ function stageArtifacts(from: string, t: { diagnostic(message: string): void; af
   mkdirSync(adapter);
   cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
   cpSync(join(from, 'package.json'), join(adapter, 'package.json'));
+  const shared = join(adapter, 'node_modules', '@rovewire-labs', 'common');
+  mkdirSync(shared, { recursive: true });
+  cpSync(join(common, 'dist'), join(shared, 'dist'), { recursive: true });
+  cpSync(join(common, 'package.json'), join(shared, 'package.json'));
   mkdirSync(join(directory, 'pirun'));
   symlinkSync(join(from, 'node_modules'), join(directory, 'pirun', 'node_modules'), 'dir');
   return {
@@ -454,7 +460,7 @@ test('R3 paired requester to Pi through real Gateway', {
   assert.ok(source);
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const agent = process.env.ROVEWIRE_R3_PI_DIST ?? join(source, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
-  const cache = { directory: source, bridge: bridge + suffix, fixture: fixture + suffix,
+  const cache = STRICT ? stageArtifacts(source, t) : { directory: source, bridge: bridge + suffix, fixture: fixture + suffix,
     adapterCli: join(source, 'dist/cli.js'), piCli: join(agent, 'bundle/cli.js'), piPackage: join(agent, 'index.js') };
   const mock = await startMock();
   t.after(() => mock.close());

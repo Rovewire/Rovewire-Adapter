@@ -1,4 +1,4 @@
-import { alias, row, Rejection, type LocalExchange, type Row } from './session-exchange.js';
+import { alias, row, Rejection, type LocalExchange, type Row } from '@rovewire-labs/common/session-exchange';
 
 type Event = { seq: number; type: string; data: unknown };
 type Agent = { status: string; session: { id: string; seq: number; snapshotEvents(offset: number): Event[]; append(type: string, data: object): Event } };

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { setImmediate as nextEvent } from 'node:timers/promises';
-import type { Row } from '../src/session-exchange.js';
+import type { Row } from '@rovewire-labs/common/session-exchange';
 import { client, installedHost, openHost, temporaryRoot } from './support/installed-dsh.js';
 
 test('plan updates reject stale revisions and survive a fresh DSH session store', installedHost, async t => {

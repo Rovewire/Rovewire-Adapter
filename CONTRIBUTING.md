@@ -7,13 +7,11 @@ Thank you for contributing to `Rovewire-Adapter`. This repository hosts first-pa
 ```text
 Rovewire-Adapter/
 ├── packages/
-│   ├── session-exchange.ts                  # Shared R3 envelope, validation, pagination, and bounded projection helpers
-│   ├── live-window.ts                       # Shared turn-scoped in-flight live window with hard byte/frame budgets
-│   ├── manifest.ts                          # Shared Capability Manifest validation and narrowing
+│   ├── common/                              # Gateway transport, R3 contracts, live windows and shared tests
 │   ├── operations.json                      # Synchronized R3 operation registry
 │   ├── host-session-r3-{request,response}.schema.json
 │   ├── contract-fixtures.json               # Shared cross-repo contract fixtures
-│   ├── prepare.mjs                          # Pre-build/typecheck sync script into each package
+│   ├── prepare.mjs                          # Copies CLI host sources for Claude Code and Antigravity
 │   ├── pi/                                  # Pi coding agent adapter (@rovewire-labs/pi-rovewire)
 │   ├── dsh/                                 # DeepSeek Harness adapter (@rovewire-labs/dsh-rovewire)
 │   ├── cli-host/                            # Shared R3 server and journal for text CLI connectors
@@ -29,8 +27,8 @@ Rovewire-Adapter/
 
 ## Key engineering rules
 
-1. **Single source of truth for shared R3 code:** Always edit shared files under `packages/*.ts` and `packages/*.json`. Never hand-edit generated copies inside `packages/<name>/src/`.
-2. **No workspace hoisting:** Each package under `packages/<name>/` keeps its own `package.json`, `package-lock.json`, and `tsconfig*.json`. Do not add a root `package.json` or cross-package runtime dependency.
+1. **Single source of truth for shared R3 code:** Always edit shared files under `packages/common/src/` and `packages/*.json`. The build generates `contract-data.ts` from the registry and schemas.
+2. **No workspace hoisting:** Each package under `packages/<name>/` keeps its own `package.json`, `package-lock.json`, and `tsconfig*.json`. Do not add a root `package.json` or a runtime dependency on another adapter. Use `file:../common` for the shared runtime.
 3. **Pure R3, capability-driven:** Do not add legacy R1/R2 fallback paths, compatibility switches, or host-name conditionals. Declare real capabilities honestly in your adapter's `Manifest` and fail closed on unsupported operations or incompatible host binaries.
 4. **Official host interfaces only:** Never directly mutate another host's private SQLite databases, UI state stores, lock files, or user configuration files. Interact strictly through official host protocols, RPCs, or SDKs.
 5. **Deterministic tests (no fixed `sleep`):** Synchronize asynchronous test steps with protocol events, barriers, or condition gates rather than fixed timers so results remain deterministic across operating systems and hardware.
@@ -42,6 +40,8 @@ Rovewire-Adapter/
 Run checks inside each affected package (or all five when changing shared `packages/*` files):
 
 ```sh
+node scripts/build-common.mjs
+
 # Pi
 npm --prefix packages/pi ci
 npm --prefix packages/pi run typecheck
@@ -62,6 +62,8 @@ npm --prefix packages/codex run build
 npm --prefix packages/codex test
 
 # Text CLI connectors (test runs the build)
+npm --prefix packages/cli-host ci --ignore-scripts
+npm --prefix packages/cli-host run typecheck
 for package in claude-code antigravity; do
   npm --prefix "packages/$package" ci --ignore-scripts
   npm --prefix "packages/$package" run typecheck
@@ -73,8 +75,8 @@ For real-host and paired Gateway qualification (using isolated temporary homes a
 
 ## Pull request checklist
 
-- [ ] Shared `packages/*.ts` or schema edits have been verified across **all five** packages (`pi`, `dsh`, `codex`, `claude-code`, `antigravity`).
+- [ ] Shared `packages/common/src/` or schema edits have been verified across **all five** packages (`pi`, `dsh`, `codex`, `claude-code`, `antigravity`).
 - [ ] Any new capability is reflected in the adapter `Manifest`, schema/fixtures, negative authorization/rejection tests, and package `README.md`.
 - [ ] No credentials, private paths, or fixed `sleep` synchronization were introduced.
-- [ ] `git diff --check` passes cleanly and CI workflows (`.github/workflows/{pi,dsh,codex,cli-hosts,dependency-policy}.yml`) pass.
+- [ ] `git diff --check` passes cleanly and CI workflows (`.github/workflows/{common,pi,dsh,codex,cli-hosts,dependency-policy}.yml`) pass.
 - [ ] For new adapters, read and satisfy all requirements in [docs/adapter-authoring-guide.md](docs/adapter-authoring-guide.md).

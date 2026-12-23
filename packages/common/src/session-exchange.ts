@@ -199,6 +199,8 @@ export function fits(value:unknown,bytes:number):boolean{
 function durable(r:Row):Row{
   const p=r.payload as Row;
   const revision=String(p.revision??'1');
+  if(r.kind==='gap.recorded' && p.path==='/provider')
+    return {...r,payload:{code:p.code,path:p.path,disposition:'not_recorded',required:false,recoverable:true}};
   if(r.kind==='message.committed'&&Array.isArray(p.content)){
     const blocks=p.content.filter(row).map((v,i)=>{
       const kind=['text','reasoning','tool_call'].includes(String(v.type))?v.type:'text';

@@ -1,14 +1,15 @@
+import {sameWorkspace} from '@rovewire-labs/common/workspace';
 import {claudeHistory,antigravityHistory,type NativeThread} from './native-history.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { Installation } from './installation.js';
 import { Journal, type Decision, type Session } from './journal.js';
-import { idle, TurnWindow } from './live-window.js';
-import { lanes, manifest, reads } from './manifest.js';
+import { idle, TurnWindow } from '@rovewire-labs/common/live-window';
+import { lanes, manifest, reads } from '@rovewire-labs/common/manifest';
 import {
   alias, entry, exchange, isWrite, receipt, Rejection, respond, row, status,
   type LocalExchange, type Row,
-} from './session-exchange.js';
+} from '@rovewire-labs/common/session-exchange';
 
 export type RunTurn = (options: {
   executable: string; cwd: string; env: NodeJS.ProcessEnv; prompt: string;
@@ -42,19 +43,23 @@ export class Host {
   }
 
   private readonly discovered = new Map<string,NativeThread>();
+  get busy(){return this.writers.size>0}
   async discoverHistory() {
     const roots=new Set(Object.values(this.install.workspaces).map(w=>w.root));
-    const items=this.install.name==='antigravity'?await antigravityHistory(this.install,roots):claudeHistory(this.install.home,roots);
+    if(!roots.size)return;
+    const items=this.install.name==='antigravity'?await antigravityHistory(this.install,roots):claudeHistory(this.install.home,roots,this.install.env.CLAUDE_CONFIG_DIR);
     for(const [workspace,ws] of Object.entries(this.install.workspaces)){
-      const known=new Map(Array.from(this.journal.sessions(ws.root),s=>[s.native,s]));
+      const known=new Map(Array.from(this.journal.sessions(ws.root))
+        .filter(s=>s.workspace===workspace).map(s=>[s.native,s]));
       for(const item of items){
-        if(item.cwd!==ws.root)continue;
-        const id=alias(this.install.host,workspace,item.id);
-        if(known.has(item.id)){
-          const previous=known.get(item.id)!;
-          if(previous.id===id&&!previous.sequence)this.discovered.set(id,item);
+        if(!sameWorkspace(item.cwd,ws.root))continue;
+        const previous=known.get(item.id);
+        if(previous){
+          // The installation's journal survives changes to the host generation.
+          if(!previous.sequence)this.discovered.set(previous.id,item);
           continue;
         }
+        const id=alias(this.install.host,workspace,item.id);
         this.discovered.set(id,item);
         const session={id,native:item.id,workspace,root:ws.root,title:item.title,sequence:0};
         this.journal.save(session);
@@ -67,7 +72,7 @@ export class Host {
     const session=this.journal.session(id,root);
     if(!session.native||session.sequence)return;
     const item=this.discovered.get(id);
-    if(!item||item.cwd!==root||item.id!==session.native)throw new Rejection('history_unavailable');
+    if(!item||!sameWorkspace(item.cwd,root)||item.id!==session.native)throw new Rejection('history_unavailable');
     const messages=await item.read();
     this.journal.atomic(()=>{
       const fresh=this.journal.session(id,root);

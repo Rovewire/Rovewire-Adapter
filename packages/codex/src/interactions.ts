@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {questions} from './compatibility.js';
-import {alias,Rejection,fits,type LocalExchange} from './session-exchange.js';
+import {alias,Rejection,fits,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import type {Channel,Native} from './rpc.js';
 
 const decisions:Record<string,string>={allow_once:'accept',allow_session:'acceptForSession',decline:'decline',cancel:'cancel'};

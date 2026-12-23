@@ -8,6 +8,7 @@ import type {
   PiSessionState,
   ThinkingLevel
 } from '../types.js';
+import { piModelEfforts, piModelLabel, type PiModelChoice } from './models.js';
 
 export interface PiProcessOptions {
   cli: string;
@@ -65,17 +66,13 @@ export class PiRpcProcess extends EventEmitter {
       );
     }
     const childEnv: NodeJS.ProcessEnv = {};
-    const isReserved = (key: string) =>
-      (process.platform === 'win32' ? key.toUpperCase() : key).startsWith('PI_ROVEWIRE_');
-    for (const [key, value] of Object.entries(process.env)) {
-      // The adapter token must not be readable by tools running in the child.
-      if (isReserved(key)) continue;
+    // Native credential resolvers may refer to arbitrary environment names,
+    // including commands backed by the user's keychain or an agent socket.
+    for (const [key, value] of Object.entries({ ...process.env, ...options.env })) {
+      if (/^(PI_ROVEWIRE_|ROVEWIRE_(?!PI_(API_KEY|MODEL|BASE_URL)$)|RW_|NODE_OPTIONS$|NODE_PATH$)/i.test(key)) continue;
       childEnv[key] = value;
     }
-    for (const [key, value] of Object.entries(options.env ?? {})) {
-      if (isReserved(key)) continue;
-      childEnv[key] = value;
-    }
+    if (managedTools(options)) childEnv.PI_ROVEWIRE_TOOLS = options.tools?.join(',') ?? '';
     if (options.offline !== false) childEnv.PI_OFFLINE = '1';
     try {
       this.child = spawn(command, finalArgs, {
@@ -245,13 +242,19 @@ export class PiRpcProcess extends EventEmitter {
     await this.command({ type: 'switch_session', sessionPath }, timeoutMs);
   }
 
-  async availableModels(): Promise<{ provider: string; model_id: string }[]> {
+  async availableModels(): Promise<PiModelChoice[]> {
     const data = await this.command({ type: 'get_available_models' }, 15000) as { models?: unknown };
     if (!Array.isArray(data?.models) || !data.models.every(isModel)) {
       throw new HostError('execution_failed', 'Invalid Pi model directory');
     }
-    // Native model descriptors may carry headers and provider URLs.
-    return data.models.map(({ provider, id }) => ({ provider, model_id: id }));
+    // Native model descriptors may carry headers and provider URLs; publish
+    // only the display and effort metadata the session model UI needs.
+    return data.models.map((model) => ({
+      provider: model.provider,
+      model_id: model.id,
+      label: piModelLabel(model.id, model.name),
+      efforts: piModelEfforts(model)
+    }));
   }
 
   async selectThinking(level:string){await this.command({type:'set_thinking_level',level},15000)}
@@ -415,7 +418,13 @@ export class PiRpcProcess extends EventEmitter {
   }
 }
 
-function isModel(value: unknown): value is { provider: string; id: string } {
+function isModel(value: unknown): value is {
+  provider: string;
+  id: string;
+  name?: unknown;
+  reasoning?: unknown;
+  thinkingLevelMap?: unknown;
+} {
   return Boolean(value) && typeof value === 'object' &&
     typeof (value as Record<string, unknown>).provider === 'string' &&
     typeof (value as Record<string, unknown>).id === 'string';
@@ -452,4 +461,8 @@ export function buildArgs(options: PiProcessOptions): string[] {
   else args.push('--no-tools');
   if (options.extraArgs) args.push(...options.extraArgs);
   return args;
+}
+
+export function managedTools(options: PiProcessOptions) {
+  return options.extraArgs?.some(path => /[\\/]pi[\\/]approval\.js$/.test(path));
 }

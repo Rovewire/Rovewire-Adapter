@@ -26,8 +26,8 @@ import {
   type EventBatch,
   type SessionLogEntry,
   type SnapshotTask,
-} from '../../src/gateway-wire.js';
-import type { GatewayAttach } from '../../src/gateway-transport.js';
+} from '@rovewire-labs/common/gateway-wire';
+import type { GatewayAttach } from '@rovewire-labs/common/gateway-transport';
 
 export const FAKE_IDENTITY = 'ab'.repeat(32);
 export const FAKE_SESSION_ID = '00000000-0000-4000-8000-000000000010';
@@ -58,8 +58,6 @@ export interface FakeCoreOptions {
   readonly detailContent?: string;
   /** Reply with this error once per queued entry. */
   readonly failures?: readonly FakeFailure[];
-  /** Delay in milliseconds applied to every matching method. */
-  readonly delayMs?: Partial<Record<string, number>>;
   /** Make the next ack_cursor reply fail with disconnected. */
   readonly dropNextAck?: boolean;
   /** Hold every lookup until the returned release function runs. */
@@ -88,7 +86,6 @@ export class FakeCore {
   readonly sessions = new Map<string, SessionState>();
   readonly records = new Map<string, { kind: string; record: Record<string, unknown> }>();
   readonly #failures: FakeFailure[];
-  readonly #delays: Partial<Record<string, number>>;
   readonly #silent: Set<string>;
   readonly #dropped: Set<string> = new Set<string>();
   /** True when the request just handled should fail its stream. */
@@ -109,7 +106,6 @@ export class FakeCore {
     this.identity = options.identity ?? FAKE_IDENTITY;
     this.sessionId = options.sessionId ?? FAKE_SESSION_ID;
     this.#failures = [...(options.failures ?? [])];
-    this.#delays = options.delayMs ?? {};
     this.#silent = new Set(options.silentStreams ?? []);
     this.#dropAck = options.dropNextAck ?? false;
     this.detailContent = options.detailContent ?? FAKE_DETAIL_CONTENT;
@@ -192,8 +188,6 @@ export class FakeCore {
           ? 'hello'
           : '';
     this.calls.push({ method, body: request });
-    const delay = this.#delays[method];
-    if (delay !== undefined) await new Promise((resolve) => setTimeout(resolve, delay));
     if (method === 'lookup' && this.#lookupGate !== undefined) {
       this.#signalLookup();
       await this.#lookupGate;

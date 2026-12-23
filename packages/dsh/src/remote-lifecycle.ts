@@ -1,4 +1,4 @@
-import { isSessionId } from './gateway-wire.js';
+import { isSessionId } from '@rovewire-labs/common/gateway-wire';
 import { SELECTION_ID } from './config-schema.js';
 
 export interface RemoteRequestBinding {

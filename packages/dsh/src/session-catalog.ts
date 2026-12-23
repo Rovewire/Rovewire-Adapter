@@ -16,7 +16,7 @@
  */
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isInteger, isNonEmptyString, isRecord } from './json.js';
+import { isInteger, isNonEmptyString, isRecord } from '@rovewire-labs/common/json';
 
 /** Schema version of the local UI catalog file. */
 export const SESSION_CATALOG_VERSION = 1;

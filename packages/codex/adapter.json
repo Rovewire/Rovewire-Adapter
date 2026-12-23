@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "agent_id": "codex",
+  "adapter_id": "codex",
+  "version": "0.0.1",
+  "platform": "windows",
+  "arch": "x64",
+  "runtime": "node",
+  "entry": "launch.mjs",
+  "protocol_revision": 3,
+  "launch_contract": 1,
+  "min_node_version": "22.19.0"
+}

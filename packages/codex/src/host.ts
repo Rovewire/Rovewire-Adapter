@@ -1,10 +1,11 @@
+import {workspaceIdentity} from '@rovewire-labs/common/workspace';
 import {ensureProject} from './projects.js';
 import {Changes} from './changes.js';
 import {join,relative,isAbsolute} from 'node:path';
 import {realpathSync} from 'node:fs';
-import {manifest,lanes,reads,resources,summary} from './manifest.js';
-import {TurnWindow,Windows,idle} from './live-window.js';
-import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,type LocalExchange} from './session-exchange.js';
+import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
+import {TurnWindow,Windows,idle} from '@rovewire-labs/common/live-window';
+import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import {head,history,importPage} from './history.js';
 import {model,models} from './models.js';
 import {select,policy,presets} from './permissions.js';
@@ -14,6 +15,7 @@ import {all,handle,samePath,slice} from './catalog.js';
 import {Reader} from './reader.js';
 import {Pool,type Writer} from './writer-pool.js';
 import {occupancy} from './occupancy.js';
+import {externalOccupancy,probeLock} from './lock-observer.js';
 import {Rpc,type Native} from './rpc.js';
 import {Journal} from './journal.js';
 import {Feed} from './live.js';
@@ -22,6 +24,22 @@ type Workspace={root:string;read:string[];write:string[];create:string[]};
 export interface Config{host:string;state:string;workspaces:Record<string,Workspace>;known?:string[];register_projects?:boolean}
 const domains=new Map<string,{reader:Reader;pool:Pool;feeds:Map<Writer,Feed>}>();
 const windows=new Windows();
+const DEFAULT_FORK_TITLE='未命名会话';
+const DRAIN_WAIT=6000;
+// Writer.release allows 3s for a graceful exit and then up to 2s after a
+// forced drain. Wait slightly longer than that before giving up on its exit.
+function exitWithin(exited:Promise<void>,ms:number){
+  return new Promise<boolean>(resolve=>{
+    const timer=setTimeout(()=>resolve(false),ms);
+    void exited.then(()=>{clearTimeout(timer);resolve(true)});
+  });
+}
+function sourceTitle(thread:Native|undefined){
+  const name=typeof thread?.name==='string'?thread.name:'';
+  if(name.trim())return name;
+  const preview=typeof thread?.preview==='string'?thread.preview:'';
+  return preview.trim()?preview:'';
+}
 export class Host{
   readonly capabilities;
   readonly journal;
@@ -43,7 +61,7 @@ export class Host{
       lane.requires_turn=true;
     }
     this.capabilities=manifest({host:config.host,version:install.version,adapter:'0.0.1',release:true,
-      enabled:[...reads,...resources,'state.wait','session.create','session.release','message.submit','queue.update','attempt.cancel',
+      enabled:[...reads,...resources,'state.wait','session.create','session.fork_latest','session.release','message.submit','queue.update','attempt.cancel',
         'interaction.read','interaction.respond','model.list','model.select','reasoning.select','permission.list',
         'permission.select','changes.summary','changes.diff'],content:['text','image'],
       features:{'message.submit':submit,'queue.update':{modes:['edit','remove']},'model.select':settings,'reasoning.select':settings,'permission.select':settings}});
@@ -68,31 +86,91 @@ export class Host{
       return write?this.journal.execute(peer,x,run):run();
     });
   }
-  private presence(thread:Native,w?:Writer){
+  private async presence(thread:Native,w?:Writer){
     // A relay in cooldown holds no exclusive lease on the shared server.
     // Only report idle when the server confirms it and the relay is quiet.
     if(this.install.sharedEndpoint&&(!w||w.idle&&!w.draining)){
       if(thread.status?.type==='idle')return 'detached_idle';
       if(thread.status?.type==='active')return 'managed_active';
     }
-    return occupancy(w);
+    return occupancy(this.install.home,String(thread.id),w);
+  }
+  // The native lineage field is authoritative. A journal entry written when
+  // this adapter creates a fork supplies the source title without another RPC,
+  // and the catalog snapshot resolves parent titles when it already contains them.
+  private async forkedFrom(thread:Native,known?:Map<string,Native>):Promise<Native|undefined>{
+    const id=String(thread.id??'');
+    const saved=this.journal.get('fork-origin',id);
+    const nativeParent=typeof thread.forkedFromId==='string'?thread.forkedFromId:'';
+    const parentId=nativeParent||(typeof saved?.native_id==='string'?saved.native_id:'');
+    if(!nativeParent&&!saved)return undefined;
+    let title='';
+    if(nativeParent&&!saved?.title){
+      const parent=known?.get(nativeParent);
+      if(parent)title=sourceTitle(parent);
+      else try{title=sourceTitle((await this.domain.reader.call('thread/read',{threadId:nativeParent,includeTurns:false})).thread)}catch{}
+    }
+    if(!title&&typeof saved?.title==='string')title=saved.title;
+    title=title.trim()||DEFAULT_FORK_TITLE;
+    return {title,...(parentId?{native_id:parentId}:{})};
+  }
+  private async releasedOccupancy(id:string):Promise<string>{
+    if(this.install.sharedEndpoint){
+      try{
+        const {thread}=await this.domain.reader.call('thread/read',{threadId:id,includeTurns:false});
+        if(thread.status?.type==='idle')return 'detached_idle';
+        if(thread.status?.type==='active')return 'managed_active';
+      }catch{}
+    }
+    return externalOccupancy(await probeLock(this.install.home,id));
+  }
+  async inventory(){
+    const reader=this.domain.reader;
+    const threads=await all(reader,'thread/list',{archived:false,currentAccountOnly:true,modelProviders:[]});
+    const projects=await all(reader,'project/list',{});
+    return [...threads.map(t=>({path:t.cwd,count:1})),
+      ...projects.flatMap(p=>p.roots.map((r:Native)=>({path:r.path,count:0})))];
   }
   private async catalog(peer:string){
     const cwd=Object.values(this.config.workspaces).filter(w=>w.read.includes(peer)).map(w=>w.root);
     if(!cwd.length)return [];
     const threads=await all(this.domain.reader,'thread/list',{
-      archived:false,currentAccountOnly:true,modelProviders:[],cwd
+      archived:false,currentAccountOnly:true,modelProviders:[]
     });
     this.inconsistent=this.config.known?.some(id=>!threads.some(t=>t.id===id))??false;
     if(this.inconsistent)throw new Rejection('catalog_inconsistent');
+    const identities=new Map<string,string|undefined>();
+    const keyFor=(path:string)=>{
+      if(!identities.has(path))identities.set(path,workspaceIdentity(path));
+      return identities.get(path);
+    };
+    const byId=new Map<string,Native>(threads.map(t=>[String(t.id),t]));
+    const visible=new Set<string>();
+    for(const [,w] of Object.entries(this.config.workspaces)){
+      if(!w.read.includes(peer))continue;
+      const identity=keyFor(w.root);
+      if(!identity)continue;
+      for(const thread of threads)if(keyFor(thread.cwd)===identity)visible.add(String(thread.id));
+    }
+    // Probe each visible thread once and in parallel before assembling entries.
+    const presence=new Map<string,string>();
+    const origins=new Map<string,Native|undefined>();
+    await Promise.all([...visible].map(async id=>{
+      const thread=byId.get(id)!;
+      const [where,from]=await Promise.all([this.presence(thread,this.domain.pool.members.get(id)),this.forkedFrom(thread,byId)]);
+      presence.set(id,where);origins.set(id,from);
+    }));
     const sessions=[];
     for(const [workspace,w] of Object.entries(this.config.workspaces)){
       if(!w.read.includes(peer))continue;
+      const identity=keyFor(w.root);
+      if(!identity)continue;
       for(const thread of threads){
-        if(!samePath(thread.cwd,w.root))continue;
+        if(keyFor(thread.cwd)!==identity)continue;
         const key=handle(this.config.host,workspace,thread.id);
-        sessions.push({thread,session:entry(key,workspace,thread.name??thread.preview??'',!w.write.includes(peer),
-          this.presence(thread,this.domain.pool.members.get(thread.id)))});
+        const from=origins.get(String(thread.id));
+        sessions.push({thread,session:{...entry(key,workspace,thread.name??thread.preview??'',!w.write.includes(peer),
+          presence.get(String(thread.id))??'external_unknown'),...(from?{forked_from:from}:{})}});
       }
     }
     return sessions;
@@ -100,12 +178,13 @@ export class Host{
   private async open(peer:string,key:string,root:string,x:LocalExchange,prior?:Native){
     const {pool,feeds}=this.domain;
     let feed:Feed;
-    const w=await pool.acquire(key,()=>new Rpc(this.install,(method,p,id)=>{
+    const create=()=>new Rpc(this.install,(method,p,id)=>{
       // The desktop can be subscribed to the same thread. Never answer its approvals.
       if(this.install.sharedEndpoint&&id!==undefined&&(!feed.writer.active||
           p.threadId!==feed.writer.key||!p.turnId||p.turnId!==feed.writer.turn))return;
       feed.push(method,p,id);
-    }),async w=>{
+    });
+    const start=async(w:Writer)=>{
       feed=new Feed(w,windows,!!this.install.sharedEndpoint);feeds.set(w,feed);w.owner=peer;
       const register=!prior&&this.config.register_projects===true;
       await (w.rpc as Rpc).initialize(true);
@@ -116,7 +195,23 @@ export class Host{
       if(!samePath(info.thread.cwd,root)||prior&&(info.thread.id!==key||info.modelProvider!==prior.modelProvider)||
         !prior&&x.body.provider_id&&info.modelProvider!==x.body.provider_id)throw new Rejection('stale_binding');
       return info.thread.id;
-    },w=>{feeds.get(w)?.close();feeds.delete(w)});
+    };
+    const cleanup=(w:Writer)=>{feeds.get(w)?.close();feeds.delete(w)};
+    let w:Writer|undefined;
+    for(let attempt=0;!w;attempt++){
+      try{w=await pool.acquire(key,create,start,cleanup)}
+      catch(error){
+        if(attempt>0||!(error instanceof Rejection)||error.message!=='release_pending')throw error;
+        const pending=pool.members.get(key);
+        // A normal idle-cooldown release is already on its way out. Wait for
+        // that child to close, then acquire its replacement; writing into the
+        // gap must not surface release_pending (an unknown-effect error).
+        // Unknown writers and a drain that misses its deadline keep the
+        // original error because a second writer could not safely start yet.
+        if(pending?.unknown)throw error;
+        if(pending?.draining&&!await exitWithin(pending.rpc.exited,DRAIN_WAIT))throw error;
+      }
+    }
     if(w.owner!==peer)throw new Rejection('session_busy');
     return w;
   }
@@ -142,14 +237,77 @@ export class Host{
       const id=thread.id, native=handle(this.config.host,ws,id);
       const binding_id=alias(peer,native,mode);
       this.journal.put({id,ws,mode,provider:thread.modelProvider},'binding',peer,binding_id);
-      return {receipt:receipt(x),session_id:id,binding_id,mode,session:entry(native,ws,thread.name??thread.preview??'',
-        mode==='read',this.presence(thread,pool.members.get(id))),manifest:this.capabilities,view_id:alias(native,peer),persisted:!create,
+      const [where,from]=await Promise.all([this.presence(thread,pool.members.get(id)),this.forkedFrom(thread)]);
+      return {receipt:receipt(x),session_id:id,binding_id,mode,session:{...entry(native,ws,thread.name??thread.preview??'',
+        mode==='read',where),...(from?{forked_from:from}:{})},manifest:this.capabilities,view_id:alias(native,peer),persisted:!create,
         head:head(create?[]:await history(reader,id))};
     }
     const binding=this.journal.get('binding',peer,target.session_id);
     const writable=space.write.includes(peer)&&binding?.mode==='continue'&&x.route?.mode==='continue';
     if(!binding||ws!==binding.ws||write&&!writable)throw new Rejection('grant_denied');
     const id=binding.id;
+    // A start against an externally locked thread fails before any native
+    // process is spawned. Free or unknown probes still attempt a normal
+    // resume, whose refusal maps to external_locked as well.
+    if(op==='message.submit'&&body.mode==='start'&&!pool.members.get(id)&&!this.install.sharedEndpoint&&
+      await probeLock(this.install.home,id)==='locked')throw new Rejection('external_locked');
+    if(op==='session.fork_latest'){
+      if(!space.create.includes(peer))throw new Rejection('grant_denied');
+      const sourceId=id;
+      // Only read the source through the Reader: never acquire its writer,
+      // resume it or interrupt any turn it may be running elsewhere.
+      let turns:Native[];
+      try{turns=await all(reader,'thread/turns/list',{threadId:sourceId,sortDirection:'asc',itemsView:'summary'})}
+      catch(error){
+        // A thread created moments ago has no persisted history the Reader can
+        // enumerate; it cannot have a completed turn either. Reject before
+        // opening a writer. Other read failures keep their original code.
+        const owned=pool.members.get(sourceId);
+        const cached=owned?.info.thread?.turns;
+        if(owned&&(!Array.isArray(cached)||!cached.some((t:Native)=>t?.status==='completed')))
+          throw new Rejection('unsupported_semantics');
+        throw error;
+      }
+      let anchor:Native|undefined;
+      for(let i=turns.length-1;i>=0;i--){
+        const turn=turns[i];
+        if(turn?.status==='completed'&&typeof turn.id==='string'&&turn.id){anchor=turn;break}
+      }
+      if(!anchor)throw new Rejection('unsupported_semantics');
+      let source:Native|undefined;
+      try{source=(await reader.call('thread/read',{threadId:sourceId,includeTurns:false})).thread}catch{}
+      const inherited=sourceTitle(source);
+      let forkFeed:Feed;
+      const writer=await pool.acquire(alias('fork',peer,x.request_id),()=>new Rpc(this.install,(method,p,id)=>{
+        if(this.install.sharedEndpoint&&id!==undefined&&(!forkFeed.writer.active||
+            p.threadId!==forkFeed.writer.key||!p.turnId||p.turnId!==forkFeed.writer.turn))return;
+        forkFeed.push(method,p,id);
+      }),async w=>{
+        forkFeed=new Feed(w,windows,!!this.install.sharedEndpoint);feeds.set(w,forkFeed);w.owner=peer;
+        await (w.rpc as Rpc).initialize(true);
+        const info=w.info=await (w.rpc as Rpc).call('thread/fork',{threadId:sourceId,lastTurnId:anchor.id,ephemeral:false,excludeTurns:true});
+        if(typeof info?.thread?.id!=='string'||!info.thread.id||info.thread.id===sourceId||!samePath(info.thread.cwd,space.root))
+          throw new Rejection('outcome_unknown');
+        return info.thread.id;
+      },w=>{feeds.get(w)?.close();feeds.delete(w)});
+      const newId=writer.key;
+      const info=writer.info;
+      const fresh=info.thread as Native;
+      const native=handle(this.config.host,ws,newId);
+      const newBinding=alias(peer,native,'continue');
+      const provider=info.modelProvider??fresh.modelProvider??binding.provider;
+      this.journal.put({id:newId,ws,mode:'continue',provider},'binding',peer,newBinding);
+      this.journal.put({title:inherited||DEFAULT_FORK_TITLE,native_id:sourceId},'fork-origin',newId);
+      // A fork already owns durable history; never treat it as a fresh empty thread.
+      this.journal.put({saved:true},'persisted',newId);
+      const from=await this.forkedFrom(fresh);
+      const where=await this.presence(fresh,writer);
+      const items=await history(reader,newId);
+      return {receipt:receipt(x),session_id:newId,binding_id:newBinding,mode:'continue',
+        session:{...entry(native,ws,sourceTitle(fresh)||inherited||DEFAULT_FORK_TITLE,false,where),
+          ...(from?{forked_from:from}:{})},
+        manifest:this.capabilities,view_id:alias(native,peer),persisted:true,head:head(items),parent_session_id:sourceId};
+    }
     // A relay may retire during a wait. Reacquire the current observation
     // after wakeup rather than using the old channel for another RPC.
     if(op==='state.wait'){
@@ -165,9 +323,11 @@ export class Host{
       if(!w)throw new Rejection('release_pending');
       if(!owner)throw new Rejection('grant_denied');
       const done=await w.release();
+      if(!done)await w.rpc.exited;
       this.journal.put({},...key);
-      return {occupancy:'external_unknown',receipt:done?receipt(x,'completed',{evidence:{kind:'process_exit',entity_id:target.session_id,
-        revision:x.request_id}}):receipt(x,'accepted')};
+      const where=await this.releasedOccupancy(id);
+      return {occupancy:where,receipt:receipt(x,'completed',{evidence:{kind:'process_exit',entity_id:target.session_id,
+        revision:x.request_id}})};
     }
     if(op==='interaction.read'){
       if(!writable||w&&!owner)throw new Rejection('grant_denied');
@@ -210,13 +370,16 @@ export class Host{
     if(op==='state.read'||op==='state.wait'){
       const queue=writable&&(w||this.install.sharedEndpoint&&t.status?.type!=='notLoaded')&&!fresh?
         await readQueue(this.install.sharedEndpoint?reader:w?.rpc??reader,id):undefined;
-      // Finish the native read before taking a synchronous control snapshot:
+      const from=await this.forkedFrom(t);
+      const where=shared?'managed_active':await this.presence(t,w);
+      const lineage=from?{forked_from:from}:{};
+      // Finish every native read before taking a synchronous control snapshot:
       // turn/completed can clear the current turn at any await.
       const control=!!owner&&writable&&!!w?.active&&!!w.turn;
       if(shared)return status(this.capabilities,current,'managed_active',false,
-        {model:observed,permissions,...(queue?{queue}:{})},{...shared,can_steer:writable&&(!w||owner)});
-      return status(this.capabilities,current,this.presence(t,w),writable&&(!w||owner),
-        {model:observed,permissions,...(queue?{queue}:{}),pending_interactions_summary:summary(pending)},
+        {model:observed,permissions,...(queue?{queue}:{}),...lineage},{...shared,can_steer:writable&&(!w||owner)});
+      return status(this.capabilities,current,where,writable&&(!w||owner),
+        {model:observed,permissions,...(queue?{queue}:{}),pending_interactions_summary:summary(pending),...lineage},
         {can_steer:control,can_cancel:control,can_release:!this.install.sharedEndpoint&&!!w?.idle&&owner&&writable,can_respond:control&&!!pending.length,
           ...(control?{active_attempt_id:w.attempt,turn_id:w.turn}:{})});
     }

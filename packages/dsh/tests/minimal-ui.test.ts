@@ -12,7 +12,7 @@ import {
 } from '../src/index.js';
 import {
   createAttachedGateway, FAKE_ATTEMPT_ID, FAKE_DETAIL_REF, FAKE_DETAIL_SHA256, FAKE_SESSION_ID, FakeCore,
-} from './fixtures/fake-gateway.js';
+} from '../../common/tests/fixtures/fake-gateway.js';
 
 const DEVICE = {
   id: 'device',
@@ -63,7 +63,7 @@ test('bundle schema preserves defaults and rejects invalid device, profile, and 
 
 test('Cordis disable/remove reaps owned Gateway and only detaches shared Gateway', async () => {
   const ctx = new Context();
-  const fixture = fileURLToPath(new URL('./fixtures/fake-gateway.js', import.meta.url));
+  const fixture = fileURLToPath(new URL('../../common/tests/fixtures/fake-gateway.js', import.meta.url));
   const config: PluginConfig = { transport: 'gateway', gatewayCommand: process.execPath,
     gatewayArgs: [fixture], storage: 'memory' };
   const owned = ctx.plugin(RovewirePlugin, config);

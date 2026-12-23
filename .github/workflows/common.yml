@@ -1,0 +1,65 @@
+name: Common and integration archive
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - packages/**
+      - schemas/**
+      - catalog.json
+      - scripts/*.mjs
+      - LICENSE
+      - .github/workflows/common.yml
+  push:
+    branches: [main]
+    paths:
+      - packages/**
+      - schemas/**
+      - catalog.json
+      - scripts/*.mjs
+      - LICENSE
+      - .github/workflows/common.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.14.0', '24']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: packages/common/package-lock.json
+      - name: Check discovery, package, catalog and ZIP contracts
+        run: |
+          node scripts/validate-contracts.mjs
+          node --test scripts/validate-contracts.test.mjs
+      - name: Rebuild independent adapters and compare frozen artifact metadata
+        if: matrix.node == '24'
+        run: |
+          for id in codex claude-code antigravity dsh pi; do
+            node scripts/build-adapter.mjs --adapter "$id" --platform windows --arch x64 --out dist
+          done
+          node scripts/build-catalog.mjs
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { ids, json } from './scripts/validate-contracts.mjs';
+          const frozen = json('catalog.json');
+          const built = json('dist/catalog.json');
+          for (const id of ids) assert.deepEqual(built.adapters[id].artifacts, frozen.adapters[id].artifacts);
+          JS
+      - name: Test common and verify extracted integration archive
+        run: node scripts/build-integration.mjs
+      - name: Check ZIP digest
+        working-directory: dist
+        run: sha256sum -c *.zip.sha256

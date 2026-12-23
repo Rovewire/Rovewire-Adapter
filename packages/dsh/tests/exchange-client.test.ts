@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ExchangePanel } from '../src/exchange-client.js';
-import { manifest, lanes, resources, type Manifest } from '../src/manifest.js';
-import type { GatewayTransport } from '../src/gateway-transport.js';
+import { manifest, lanes, resources, type Manifest } from '@rovewire-labs/common/manifest';
+import type { GatewayTransport } from '@rovewire-labs/common/gateway-transport';
 import type { RemoteUiSettingsController } from '../src/remote-ui.js';
 
 test('reject an old host before discovery', async () => {

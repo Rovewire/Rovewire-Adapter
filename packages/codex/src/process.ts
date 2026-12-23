@@ -2,8 +2,8 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 export type Installation={sharedEndpoint?:string;exe:string;home:string;version:string;verify:()=>void};
 export function environment(home:string){
-  const env:NodeJS.ProcessEnv={CODEX_HOME:home,HOME:home,USERPROFILE:home};
-  for(const k of ['PATH','SystemRoot','WINDIR','COMSPEC','PATHEXT','LANG','LC_ALL','SystemDrive'])
+  const env:NodeJS.ProcessEnv={CODEX_HOME:home};
+  for(const k of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','PATH','SystemRoot','WINDIR','COMSPEC','PATHEXT','LANG','LC_ALL','SystemDrive'])
     if(process.env[k])env[k]=process.env[k];
   return env;
 }

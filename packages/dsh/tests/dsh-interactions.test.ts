@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { LocalExchange, Row } from '../src/session-exchange.js';
+import type { LocalExchange, Row } from '@rovewire-labs/common/session-exchange';
 import { DshInteractions } from '../src/dsh-interactions.js';
 
 const request = (body: Row): LocalExchange => ({

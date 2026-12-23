@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import * as adapter from '../../dist/dsh-host.js';
 
-export const inject = [...adapter.inject, 'webServer', 'llm'];
+export const inject = [...adapter.inject, 'webServer'];
 
 export async function apply(ctx) {
   const root = process.env.ROVEWIRE_LOCAL_ROOT;
@@ -12,24 +12,16 @@ export async function apply(ctx) {
   const entries = await mountWorkspaces(ctx.workspaceRegistry, paths, process.env.ROVEWIRE_DSH_IMPORT === '1');
   const workspace = entries.values().next().value;
   await writeFile(root + '/dsh-mounts.json', JSON.stringify([...entries.values()]));
-  await writeFile(root + '/workspace-id', workspace.id);
-  const provider = 'rw-local';
+  if(workspace)await writeFile(root + '/workspace-id', workspace.id);
   await adapter.apply(ctx, {
-    port: 17862, tokenFile: root + '/dsh-auth',
+    port: Number(process.env.ROVEWIRE_DSH_PORT??0),
+    ready(port){process.send?.({action:'ready',port});}, tokenFile: root + '/dsh-auth',
     registerDisable(disable) {
       process.on('message', msg => {
         if (msg?.action !== 'disable') return;
         disable();
         process.send?.({ action: 'disabled' });
       });
-    },
-    async localCatalog() {
-      const models = await ctx.llm.listModels(provider);
-      return {
-        groups: [{ id: provider, models: models.map(({ id, name }) => ({ id, name: name ?? id })) }],
-        failures: [],
-        routableProviders: [provider],
-      };
     },
   });
 }

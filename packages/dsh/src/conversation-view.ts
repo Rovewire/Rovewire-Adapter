@@ -1,5 +1,5 @@
-import { isDetailRef, type SessionLogEntry, type SnapshotTask } from './gateway-wire.js';
-import { isRecord, type JsonValue } from './json.js';
+import { isDetailRef, type SessionLogEntry, type SnapshotTask } from '@rovewire-labs/common/gateway-wire';
+import { isRecord, type JsonValue } from '@rovewire-labs/common/json';
 import type { ReplicaState } from './session-replica.js';
 
 type Location = {

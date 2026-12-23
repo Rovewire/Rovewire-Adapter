@@ -32,7 +32,7 @@
  * @module
  */
 
-import { isRecord } from './json.js';
+import { isRecord } from '@rovewire-labs/common/json';
 
 /** Lowest exit code a process can report (POSIX shells reserve 128+n for signals). */
 export const INT32_MIN = -2147483648;

@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { GATEWAY_PROTOCOL, type SessionLogEntry } from '../src/gateway-wire.js';
 import {
   GatewayTransport,
   createGatewayTransport,
   dshSubmissionScope,
   isGatewayError,
   type GatewayTransportOptions,
-} from '../src/gateway-transport.js';
+} from '@rovewire-labs/common/gateway-transport';
 import {
-  FAKE_DETAIL_REF,
   FAKE_IDENTITY,
-  FAKE_SESSION_ID,
-  FAKE_TASK_ID,
   FakeCore,
   createAttachedGateway,
 } from './fixtures/fake-gateway.js';
@@ -40,30 +36,6 @@ function ownedTransport(extra: Partial<GatewayTransportOptions> = {}): GatewayTr
     shutdownTimeoutMs: 2_000,
     ...extra,
   });
-}
-
-function seededEntry(cursor: number): SessionLogEntry {
-  return {
-    schema: 'roverire.session-event.v1',
-    session_id: FAKE_SESSION_ID,
-    session_cursor: cursor,
-    event_kind: 'user_input',
-    occurred_at: 1_700_000_000 + cursor,
-    payload: { text: 'event ' + String(cursor) },
-  };
-}
-
-async function waitUntilDead(pid: number, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error('process ' + String(pid) + ' was not reaped');
 }
 
 test('negotiates the Hello and reports the accepted capabilities', async () => {
@@ -121,7 +93,7 @@ test('an owned Gateway announces readiness and is reaped on dispose', async () =
   await transport.close();
   assert.equal(transport.running, false);
   assert.equal(transport.state, 'closed');
-  await waitUntilDead(pid);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
 
 test('an attached dispose detaches and leaves the external Gateway running', async () => {

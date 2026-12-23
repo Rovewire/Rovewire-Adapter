@@ -1,4 +1,4 @@
-import {alias,Rejection} from './session-exchange.js';
+import {alias,Rejection} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
 export const presets=['read-only','workspace-write'].map(id=>({id,label:id,description:'on-request',selectable:true}));
 export function policy(t:Native){

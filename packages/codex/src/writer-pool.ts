@@ -1,5 +1,5 @@
 import type {Channel,Native} from './rpc.js';
-import {Rejection} from './session-exchange.js';
+import {Rejection} from '@rovewire-labs/common/session-exchange';
 
 let reserved=0;
 function deadline(exited:Promise<void>,ms:number){

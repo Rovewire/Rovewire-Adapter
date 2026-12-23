@@ -1,8 +1,9 @@
+import {localPath,sameWorkspace} from '@rovewire-labs/common/workspace';
 import {spawn} from 'node:child_process';
 import {existsSync,readdirSync,realpathSync,statSync,readFileSync} from 'node:fs';
 import {isAbsolute,join} from 'node:path';
 import type {Installation} from './installation.js';
-import {Rejection,type Row} from './session-exchange.js';
+import {Rejection,type Row} from '@rovewire-labs/common/session-exchange';
 
 export type Transcript = {role:'assistant'|'user';text:string}[];
 export type NativeThread = {id:string;cwd:string;title:string;read:()=>Promise<Transcript>};
@@ -19,8 +20,12 @@ function transcript(path:string,id:string,allowed?:Set<string>){
     const item=JSON.parse(line);
     if(item.isSidechain||item.isMeta||!['user','assistant'].includes(item.type))continue;
     if(item.sessionId!==id||!isAbsolute(item.cwd))throw unavailable();
-    if(!cwd)cwd=realpathSync(item.cwd);
-    if(allowed&&!allowed.has(cwd)||cwd!==realpathSync(item.cwd))throw unavailable();
+    const path=localPath(item.cwd);
+    if(!path)throw unavailable();
+    if(!cwd){
+      cwd=realpathSync.native(path);
+      if(allowed&&![...allowed].some(a=>sameWorkspace(a,cwd)))throw unavailable();
+    }else if(cwd!==path&&!sameWorkspace(cwd,path))throw unavailable();
     const body=item.message?.content;
     const text=typeof body==='string'?body:Array.isArray(body)?body.filter(b=>b?.type==='text').map(b=>b.text).join(''):'';
     if(text)messages.push({role:item.type,text});
@@ -28,8 +33,8 @@ function transcript(path:string,id:string,allowed?:Set<string>){
   return {cwd,messages};
 }
 
-export function claudeHistory(home:string,allowed?:Set<string>){
-  const base=join(home,'.claude','projects');
+export function claudeHistory(home:string,allowed?:Set<string>,config?:string){
+  const base=join(config??join(home,'.claude'),'projects');
   const found:NativeThread[]=[];
   if(!existsSync(base))return found;
   for(const dir of readdirSync(base,{withFileTypes:true})){
@@ -94,8 +99,9 @@ export async function antigravityHistory(install:Pick<Installation,'exe'|'home'|
                 for(const s of r.result.sessions){
                   if(!uuid.test(s.sessionId)||!s.cwd||!isAbsolute(s.cwd))continue;
                   let cwd;
-                  try{cwd=realpathSync(s.cwd)}catch{continue}
-                  if(allowed&&!allowed.has(cwd))continue;
+                  if(!localPath(s.cwd))continue;
+                  try{cwd=realpathSync.native(localPath(s.cwd)!)}catch{continue}
+                  if(allowed&&![...allowed].some(a=>sameWorkspace(a,cwd)))continue;
                   const id=s.sessionId;
                   sessions.push({id,cwd,title:String(s.title||'Conversation').slice(0,128),
                     read:async()=>(await query({id,cwd})).messages});

@@ -1,4 +1,4 @@
-import {alias,Rejection,type LocalExchange} from './session-exchange.js';
+import {alias,Rejection,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import {all,slice,type ReadApi} from './catalog.js';
 import type {Native} from './rpc.js';
 export function model(t:Native){

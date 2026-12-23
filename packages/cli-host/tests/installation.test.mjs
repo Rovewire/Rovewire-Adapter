@@ -38,7 +38,7 @@ function installation(t) {
   return { exe, home, state, token_file, host: driverName + ':local', port: 9200, workspaces: { ws } };
 }
 
-test('qualification runs the exact executable in a disposable home without provider credentials', t => {
+test('qualification uses a private probe cwd and the real user environment without provider credentials', t => {
   const config = installation(t);
   const prior = process.env.ANTHROPIC_MODEL;
   process.env.ANTHROPIC_MODEL = 'local-test-model';
@@ -54,7 +54,7 @@ test('qualification runs the exact executable in a disposable home without provi
     assert.equal(options.windowsHide, true);
     assert.ok(options.maxBuffer && options.timeout);
     probe = options.cwd;
-    assert.equal(options.env.HOME, probe);
+    assert.equal(options.env.HOME, process.env.HOME);
     assert.notEqual(probe, config.home);
     assert.ok(existsSync(probe));
     for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'GEMINI_API_KEY', 'NODE_OPTIONS', 'PATH']) assert.equal(options.env[key], undefined);
@@ -64,12 +64,13 @@ test('qualification runs the exact executable in a disposable home without provi
   assert.equal(result.name, driverName);
   assert.equal(result.version, version);
   assert.equal(result.exe, config.exe);
-  assert.equal(result.env.HOME, config.home);
+  assert.equal(result.env.HOME, process.env.HOME);
   assert.equal(result.env.NODE_OPTIONS, undefined);
-  assert.equal(result.env.ANTHROPIC_MODEL, claude ? 'local-test-model' : undefined);
+  assert.equal(result.env.ANTHROPIC_MODEL, undefined);
   assert.deepEqual(result.workspaces.ws, config.workspaces.ws);
   assert.equal(readToken(result.token_file), token);
   assert.equal(existsSync(probe), false);
+  assert.equal(qualify({...config,port:0,workspaces:{}},driverName).port,0);
   writeFileSync(config.exe, 'replaced after qualification');
   assert.throws(() => result.exe, /invalid_host_binary/);
 });
@@ -97,8 +98,8 @@ test('invalid grants, nested data directories and untrusted config keys fail bef
   const { ws } = config.workspaces;
   const workspace = patch => ({ workspaces: { ws: { ...ws, ...patch } } });
   for (const patch of [
-    { state: config.home }, { home: config.state }, { port: 0 }, { port: 65536 },
-    { workspaces: {} }, { env: {} }, { token_file: config.home }, { host: '' },
+    { state: config.home }, { home: config.state }, { port: -1 }, { port: 65536 },
+    { workspaces: null }, { env: {} }, { token_file: config.home }, { host: '' },
     workspace({ read: ['*'] }), workspace({ write: [123] }), workspace({ create: undefined }),
     workspace({ root: config.state }), workspace({ root: config.home }), workspace({ root: join(config.home, '..') }),
   ]) assert.throws(() => qualify({ ...config, ...patch }, driverName), /invalid_request/);
@@ -231,4 +232,24 @@ test('shutdown aborts outstanding exchanges and closes the host once', async t =
   assert.equal(signal.aborted, true);
   assert.equal(await response, undefined);
   assert.equal(host.close.mock.callCount(), 1);
+});
+
+test('login requires a positive result and distinguishes malformed, denied and expired access', async t => {
+  const { checkLogin }=await load('installation.js');
+  const install={exe:'unused',state:process.cwd(),name:driverName,env:{}};
+  const probe=t.mock.method(childProcess,'spawnSync',()=>({status:0,
+    stdout:claude?'{"loggedIn":true}':'Signed in as local',stderr:''}));
+  checkLogin(install);
+  assert.deepEqual(probe.mock.calls[0].arguments[1],claude?['auth','status']:['login','--status']);
+  for(const [result,code] of [
+    [{status:2,stderr:'unexpected argument'},'auth_unavailable'],
+    [{status:0,stdout:'garbage'},'auth_unavailable'],
+    [{status:1,stdout:claude?'{"loggedIn":false,"authMethod":"none"}':'',stderr:claude?'':"Error: not signed in; run 'agy login' to sign in"},'authentication_required'],
+    [{status:1,stderr:'HTTP 401'},'unauthorized'],
+    [{status:1,stderr:'HTTP 403'},'provider_denied'],
+    [{error:{code:'ETIMEDOUT'}},'auth_timeout']
+  ]){
+    probe.mock.mockImplementation(()=>result);
+    assert.throws(()=>checkLogin(install),{message:code});
+  }
 });

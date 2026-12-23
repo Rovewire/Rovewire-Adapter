@@ -1,7 +1,7 @@
 import {all,type ReadApi} from './catalog.js';
-import {alias,Rejection} from './session-exchange.js';
+import {alias,Rejection} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
-import {budgets} from './live-window.js';
+import {budgets} from '@rovewire-labs/common/live-window';
 
 export const messageModes=['steer','queue'];
 

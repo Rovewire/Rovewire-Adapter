@@ -30,7 +30,7 @@ import {
   parseLookup,
   parseSnapshotPage,
   parseTurnOutcome,
-} from '../src/gateway-wire.js';
+} from '@rovewire-labs/common/gateway-wire';
 
 const SESSION = '00000000-0000-4000-8000-000000000010';
 const TASK = '00000000-0000-4000-8000-000000000011';

@@ -8,7 +8,7 @@ import {
   AGENT_PROFILE_SCHEMA, FULL_ACCESS_WARNING, READ_ONLY_PRESET,
   createRovewirePlugin, type AgentPermissionPreset, type RovewireConnectionService,
 } from '../src/index.js';
-import { createAttachedGateway, FAKE_ATTEMPT_ID, FAKE_DETAIL_REF, FAKE_SESSION_ID, FakeCore } from './fixtures/fake-gateway.js';
+import { createAttachedGateway, FAKE_ATTEMPT_ID, FAKE_DETAIL_REF, FAKE_SESSION_ID, FakeCore } from '../../common/tests/fixtures/fake-gateway.js';
 
 const DEVICE = {
   id: 'device',

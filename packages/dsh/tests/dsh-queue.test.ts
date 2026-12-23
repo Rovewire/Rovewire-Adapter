@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readQueue, updateQueue, type QueueController } from '../src/dsh-queue.js';
-import type { LocalExchange, Row } from '../src/session-exchange.js';
+import type { LocalExchange, Row } from '@rovewire-labs/common/session-exchange';
 
 const signal = new AbortController().signal;
 const pending = { id: 'local-id', rpcId: 'private-request', placement: 'queued', content: [{ type: 'text', text: 'before' }] };

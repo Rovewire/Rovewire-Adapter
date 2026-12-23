@@ -1,6 +1,6 @@
-import {alias,record,gap,toolArguments} from './session-exchange.js';
+import {alias,record,gap,toolArguments} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
-import {tail} from './live-window.js';
+import {tail} from '@rovewire-labs/common/live-window';
 export function tool(item:Native,end:boolean){
   const name=item.tool??item.name??item.type;
   const args=toolArguments(item.command??item.arguments??item.input,true);

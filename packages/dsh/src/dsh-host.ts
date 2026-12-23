@@ -1,9 +1,11 @@
-import {manifest,lanes,reads,resources,summary} from './manifest.js';
-import {idle} from './live-window.js';
+import {sameWorkspace,workspaceIdentity} from '@rovewire-labs/common/workspace';
+import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
+import {idle} from '@rovewire-labs/common/live-window';
 import { directory } from './dsh-directory.js';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { readQueue, updateQueue, type QueueController } from './dsh-queue.js';
@@ -11,8 +13,8 @@ import { DshInteractions } from './dsh-interactions.js';
 import { control, controlState, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
-import { exchange, page, respond as replyR3, receipt,entry,status,alias,Rejection,type Row,type LocalExchange } from './session-exchange.js';
-import { isRecord } from './json.js';
+import { isWrite, exchange, page, respond as replyR3, receipt,entry,status,alias,Rejection,type Row,type LocalExchange } from '@rovewire-labs/common/session-exchange';
+import { isRecord } from '@rovewire-labs/common/json';
 import { DshSubmissionStateError, DshSubmitJournal } from './dsh-submit-journal.js';
 import { DshFrames, RequestError, promptContent, type PromptPart } from './dsh-image-frame.js';
 
@@ -24,6 +26,11 @@ const REQUEST_ID = /^[a-f0-9]{32}$/;
 type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
 type Config = {
   port: number;
+  hostRef?: string;
+  version?: string;
+  ready?: (port:number)=>void;
+  track?: (id:string)=>void;
+  grants?: {valid?:()=>boolean;workspace_id:string;path:string;read:string[];write:string[];create:string[]}[];
   registerDisable?: (disable: () => void) => void;
   tokenFile: string;
   /** Isolated profiles can expose a single provider on hosts without a controller catalog. */
@@ -37,7 +44,7 @@ type SessionSummary = {
 type Event = { seq: number; time?: number; type: string; data: unknown };
 type Observation = { header: { cwd?: string; origin?: string }; events: Event[]; [Symbol.dispose](): void };
 type Host = Context & {
-  workspaceRegistry: { list(): Workspace[]; get(id: string): Workspace | undefined };
+  workspaceRegistry: { create(path:string):Promise<Workspace>; list(): Workspace[]; get(id: string): Workspace | undefined };
   sessionQuery: { observeSession(id: string): Promise<Observation> };
   sessionController: QueueController & {
     list(input: object, signal: AbortSignal): Promise<{ items: SessionSummary[] }>;
@@ -111,21 +118,21 @@ export class TurnOrigins {
   }
 }
 
-type Controls = { origins: TurnOrigins; localCatalog?: Config['localCatalog']; dialogs: DshInteractions; stop: AbortController };
+type Controls = { config:Config; origins: TurnOrigins; localCatalog?: Config['localCatalog']; dialogs: DshInteractions; stop: AbortController };
 
 /** Install into the executor's DSH profile. The local socket accepts only the Gateway's token. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const host = ctx as Host;
   const token = Buffer.from((await readFile(config.tokenFile, 'utf8')).trim());
   if (token.length !== 64 || !/^[a-f0-9]{64}$/i.test(token.toString())) throw new Error('Invalid DSH adapter token');
-  if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('Invalid DSH adapter port');
+  if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65535) throw new Error('Invalid DSH adapter port');
   const journal = new DshSubmitJournal(resolve(config.tokenFile + '.submissions'));
   await journal.init();
   const windows = new Map<string, DshWindow>();
   const sockets = new Set<Socket>();
   const frames = new DshFrames(token);
   const dialogs = new DshInteractions(id => services(host).agents?.get(id));
-  const controls = { origins: new TurnOrigins(), dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
+  const controls = { config,origins: new TurnOrigins(), dialogs, stop: new AbortController(), localCatalog: config.localCatalog };
   const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>, prepend?: boolean): () => void };
   const approval = events.on?.('approval/request', dialogs.listen('approval'), true);
   const question = events.on?.('user-questions/request', dialogs.listen('question'), true);
@@ -151,6 +158,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     server.once('error', reject);
     server.listen(config.port, '127.0.0.1', () => {
       server.removeListener('error', reject);
+      const bound=server.address();
+      if(bound && typeof bound!=='string')config.ready?.(bound.port);
       resolve();
     });
   });
@@ -197,8 +206,8 @@ function scopedId(peer: string, request: unknown): string {
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
-export function capabilities(){
-  return manifest({host:'dsh:local',version:'controller',adapter:'0.0.1',explicit:true,content:['text','image'],
+export function capabilities(config?:Config){
+  return manifest({host:config?.hostRef??'dsh:local',version:config?.version??'controller',adapter:'0.0.1',explicit:true,content:['text','image'],
     enabled:[...reads,...resources,'session.create','session.rename','session.archive','state.wait','message.submit',
       'attempt.retry','attempt.cancel','queue.update','interaction.claim','interaction.read','interaction.respond',
       'input.candidates','command.invoke','model.list','model.select','permission.list','permission.select','changes.summary','changes.diff',
@@ -231,13 +240,15 @@ function metadata(dir:ReturnType<typeof directory>){
     approvals_reviewer:null,live:!!v.permissions?.live,source:v.permissions?.live?'effective':'cached'};
   return {model:{...m,revision:alias(m)},permissions:{...p,revision:alias(p)}};
 }
-function opened(x:LocalExchange,id:string,title:string,mode:string,head:string){
+function opened(config:Config,x:LocalExchange,id:string,title:string,mode:string,head:string){
   const session=entry(alias(x.target.workspace_id,id),x.target.workspace_id,title,mode==='read');
-  return {receipt:receipt(x),session_id:id,binding_id:id,mode,session,manifest:capabilities(),view_id:alias(id),head,persisted:true,
+  return {receipt:receipt(x),session_id:id,binding_id:id,mode,session,manifest:capabilities(config),view_id:alias(id),head,persisted:true,
     ...(x.body.anchor?{anchor:x.body.anchor,parent_session_id:x.target.session_id}:{})};
 }
 
 async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<object> {
+  const {config}=controls;
+  if(config.grants&&request.op!=='host_exchange'&&request.op!=='hello')throw new RequestError('grant_denied','R3 required');
   switch (request.op) {
     case 'host_exchange': {
       let x: LocalExchange;
@@ -245,11 +256,42 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
       catch { throw new RequestError('invalid_request', 'Invalid DSH session exchange'); }
       return replyR3(x, async () => {
         if (x.op !== 'message.submit' && x.resources && Object.keys(x.resources).length) throw new Rejection('invalid_request');
-        const caps=capabilities();
+        const caps=capabilities(config);
         if(x.op==='host.describe')return {hosts:[caps],failures:[]};
+        if(config.hostRef&&'host_ref' in x.target&&x.target.host_ref!==config.hostRef)throw new Rejection('grant_denied');
+        const access=config.grants?.filter(g=>g.read.includes(peer));
+        const visible=new Map<string,string>();
+        if(access?.length){
+          // Polling a bound session should not resolve every other directory.
+          const grants=x.op.startsWith('catalog.')?access:access.filter(g=>g.workspace_id===x.target.workspace_id);
+          const exact=new Map<string,string>();
+          const byIdentity=new Map<string,string>();
+          for(const g of grants){
+            if(g.valid?!g.valid():realpathSync.native(g.path)!==g.path)throw new Rejection('grant_denied');
+            exact.set(g.path,g.workspace_id);
+          }
+          const native=host.workspaceRegistry.list();
+          const unmatched=native.filter(w=>!exact.has(w.path));
+          if(unmatched.length){
+            for(const g of grants){
+              const key=workspaceIdentity(g.path);
+              if(key)byIdentity.set(key,g.workspace_id);
+            }
+          }
+          for(const w of native){
+            const id=exact.get(w.path)??byIdentity.get(workspaceIdentity(w.path)??'');
+            if(id)visible.set(w.id,id);
+          }
+        }
+        const mapped=(id:string)=>access?visible.get(id):id;
+        const grant=access?.find(g=>g.workspace_id===x.target.workspace_id);
+        if(access&&!x.op.startsWith('catalog.')){
+          const write=x.op==='session.bind'?x.body.mode==='continue':isWrite(x.op);
+          if(!grant||write&&!grant.write.includes(peer)||x.op==='session.create'&&!grant.create.includes(peer))throw new Rejection('grant_denied');
+        }
         if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
         if(x.op.startsWith('catalog.')||x.op==='session.bind'){
-          const c=await catalog(host,signal);
+          const c=await catalog(host,signal,mapped);
           if(x.op==='session.bind'){
             const v=c.sessions.find(v=>v.workspace_id===x.target.workspace_id&&alias(v.workspace_id,v.id)===x.body.native_handle);
             if(!v)throw new Rejection('grant_denied');
@@ -259,17 +301,25 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               &&(v.title??'').toLowerCase().includes(String(x.body.query??'').toLowerCase()));
             const start=Number(x.body.page??0),end=start+Math.min(64,Number(x.body.limit??50));
             if(!Number.isSafeInteger(start)||start<0||start>sessions.length)throw new Rejection('stale_cursor');
-            return {workspaces:c.workspaces.map(v=>({workspace_id:v.id,label:v.title??v.id})),
+            // A readable grant is a valid launch target even before native registration.
+            return {workspaces:access?access.map(g=>({workspace_id:g.workspace_id,label:g.workspace_id})):c.workspaces.map(v=>({workspace_id:v.id,label:v.title??v.id})),
               sessions:sessions.slice(start,end).map(v=>entry(alias(v.workspace_id,v.id),v.workspace_id!,v.title??'',false,
                 v.running?'managed_active':'detached_idle')),has_more:end<sessions.length,...(end<sessions.length?{next:String(end)}:{})};
           }
         }
         if(x.op==='session.create'){
-          const workspaceId=x.target.workspace_id;
+          let workspaceId=access?Array.from(visible).find(([,w])=>w===x.target.workspace_id)?.[0]:x.target.workspace_id;
+          if(!workspaceId&&grant){
+            const registered=await host.workspaceRegistry.create(grant.path);
+            if(!sameWorkspace(registered.path,grant.path)||grant.valid&&!grant.valid()||
+              !config.grants?.includes(grant))throw new Rejection('grant_denied');
+            workspaceId=registered.id;
+          }
+          if(!workspaceId)throw new Rejection('grant_denied');
           if(!host.workspaceRegistry.get(workspaceId))throw new Rejection('grant_denied');
           const sessionId='session-'+scopedId(peer,x.request_id.replaceAll('-',''));
           const created=await host.sessionController.create({workspaceId,sessionId});
-          return opened(x,created.sessionId,'','continue','0');
+          return opened(controls.config,x,created.sessionId,'','continue','0');
         }
         if(x.op==='request.lookup'){
           const original=String(x.body.original_request_id);
@@ -284,15 +334,16 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           if (observation.header.origin === 'subagent') throw new Rejection('grant_denied');
           const registered = host.workspaceRegistry.list();
           const workspace = registered.findLast(w => w.sessionIds.includes(sessionId)) ??
-            registered.findLast(w => w.path === observation.header.cwd);
-          if ((workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
+            registered.findLast(w => observation.header.cwd && sameWorkspace(w.path,observation.header.cwd));
+          if (mapped(workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
           if (controls.stop.signal.aborted) throw new Rejection('grant_denied');
           const head=String(observation.events.length);
-          if(x.op==='session.bind')return opened(x,sessionId,'',String(x.body.mode),head);
+          if(x.op==='session.bind')return opened(controls.config,x,sessionId,'',String(x.body.mode),head);
           if(x.if_match?.head!==undefined&&x.if_match.head!==head)throw new Rejection('stale_revision');
           if(x.op==='interaction.claim')return {receipt:receipt(x),...controls.dialogs.claim(peer,x)};
           if(x.op==='interaction.read')return {pending:controls.dialogs.read(peer,x)};
           if(['attempt.retry','command.invoke'].includes(x.op))await follow(host,sessionId,windows);
+          if (['attempt.retry','command.invoke'].includes(x.op))config.track?.(sessionId);
           if (x.op === 'attempt.retry') controls.origins.register(sessionId, scopedId(peer, x.request_id.replaceAll('-', '')));
           if(x.op==='changes.summary'||x.op==='changes.diff')return directory(host,sessionId,observation.events).changes(x);
           if (x.op === 'interaction.respond') return controls.dialogs.respond(peer, x);
@@ -300,7 +351,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             'attempt.cancel','attempt.retry','session.archive','session.clone','plan.update'].includes(x.op)) {
             const r=await control(services(host), x, observation.events, signal, controls.stop.signal,
               scopedId(peer, x.request_id.replaceAll('-', '')));
-            if(r.native_session_id)return opened(x,String(r.native_session_id),'','continue','0');
+            if(r.native_session_id)return opened(controls.config,x,String(r.native_session_id),'','continue','0');
             if(x.op==='session.archive')return {receipt:receipt(x),archived:x.body.archived};
             if(x.op==='attempt.cancel'){
               const evidence=r.state==='cancelled'?{evidence:{kind:'aborted_by_user',attempt_id:r.attempt_id,
@@ -338,7 +389,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             if (anchors.length !== 1) throw new Rejection('stale_revision');
             const child = await host.sessionController.fork({ sessionId, atSeq: anchors[0]!.seq, allowMigration: false });
             if (child.sessionId === sessionId || !SESSION_ID.test(child.sessionId)) throw new Rejection('outcome_unknown');
-            return opened(x,child.sessionId,'','continue','0');
+            return opened(controls.config,x,child.sessionId,'','continue','0');
           }
           if(['model.select','permission.list','permission.select','input.candidates','command.invoke'].includes(x.op)){
             const current=await host.sessionController.state({sessionId},signal);
@@ -411,6 +462,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               if(!result.accepted)live?.close();
               return result;
             });
+            if(accepted.accepted)config.track?.(sessionId);
             if (!accepted.accepted) throw new Rejection('unsupported_capability');
             return {receipt:receipt(x,'queued',{client_message_id:x.body.client_message_id}),
               ...(x.body.mode==='start'?{}:{placement:mode==='steer'?'next_step':'next_turn',persistence:'ephemeral'})};
@@ -460,11 +512,24 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
   }
 }
 
-async function catalog(host: Host, signal: AbortSignal) {
-  const workspaces = host.workspaceRegistry.list();
+async function catalog(host: Host, signal: AbortSignal, mapped:(id:string)=>string|undefined=id=>id) {
+  const workspaces = host.workspaceRegistry.list().flatMap(w=>{
+    const id=mapped(w.id);
+    return id?[{id,path:w.path,sessionIds:w.sessionIds,title:w.title}]:[];
+  });
+  if(!workspaces.length)return {workspaces:[],sessions:[]};
   const sessions = await host.sessionController.list({}, signal);
   const membership = new Map<string, string>();
   const byPath = new Map<string, string>();
+  const identities=new Map<string,string>();
+  const lookup=(path:string)=>{
+    if(byPath.has(path))return byPath.get(path);
+    if(!identities.size)for(const w of workspaces){
+      const id=workspaceIdentity(w.path);
+      if(id)identities.set(id,w.id);
+    }
+    return identities.get(workspaceIdentity(path)??'');
+  };
   for (const workspace of workspaces) {
     byPath.set(workspace.path, workspace.id);
     for (const id of workspace.sessionIds) membership.set(id, workspace.id);
@@ -472,7 +537,7 @@ async function catalog(host: Host, signal: AbortSignal) {
   return {
     workspaces: workspaces.map((workspace) => ({ id: workspace.id, path: workspace.path, title: workspace.title })),
     sessions: sessions.items.map((session) => {
-      const workspace = membership.get(session.sessionId) ?? (session.cwd ? byPath.get(session.cwd) : undefined);
+      const workspace = membership.get(session.sessionId) ?? (session.cwd ? lookup(session.cwd) : undefined);
       const projection = session.projections?.values?.title;
       const title = isRecord(projection) ? projection.title : projection;
       return {

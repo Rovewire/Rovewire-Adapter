@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
-import { budgets } from './live-window.js';
-import { alias, record, Rejection, row, type Row } from './session-exchange.js';
+import { budgets } from '@rovewire-labs/common/live-window';
+import { alias, record, Rejection, row, type Row } from '@rovewire-labs/common/session-exchange';
 
 export type Session = {
   id: string;

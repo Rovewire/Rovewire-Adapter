@@ -52,7 +52,7 @@ test('the native version check never prints unexpected probe output', t => {
   assert.equal(checkVersion(settings), '1.6.1');
   assert.deepEqual(probe.mock.calls[0].arguments[1], ['--version']);
   probe.mock.mockImplementation(() => ({ status: 0, stdout: 'private path' }));
-  assert.throws(() => checkVersion(settings), { message: 'Expected a native agy 1.x version.', actual: false });
+  assert.throws(() => checkVersion(settings), { message: 'Expected agy 1.x >= 1.6.1.', actual: false });
 });
 
 function writer(t, mode) {

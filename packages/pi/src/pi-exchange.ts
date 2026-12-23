@@ -1,7 +1,7 @@
 import { sanitizeTitle } from './pi/discovery.js';
 import { projectedUserPrompt } from './attachments.js';
 import { randomUUID } from 'node:crypto';
-import { toolArguments, toolOutput, alias, gap, record, row, usage, Rejection, type Row } from './session-exchange.js';
+import { toolArguments, toolOutput, alias, gap, record, row, usage, Rejection, type Row } from '@rovewire-labs/common/session-exchange';
 import type { PiSessionEntry, PiRpcRecord } from './types.js';
 
 function accounting(key: string, native: Row, time: number, scope: string): Row {
@@ -13,6 +13,15 @@ function accounting(key: string, native: Row, time: number, scope: string): Row 
   }
   const id = String(sample.usage_id);
   return record(id, 'usage.reported', id, sample, time);
+}
+
+export function providerFailure(error: unknown) {
+  const text = typeof error === 'string' ? error : '';
+  if (/\b401\b|unauthorized|invalid (?:api[ _-]?key|credential)|no api key/i.test(text)) return 'authentication_required';
+  if (/\b403\b|forbidden/i.test(text)) return 'provider_denied';
+  if (/\b429\b|rate.limit|too many requests/i.test(text)) return 'rate_limited';
+  if (/\b(408|504)\b|timed?\s*out|deadline/i.test(text)) return 'provider_timeout';
+  return 'provider_unavailable';
 }
 
 export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boolean, details = false): Row[] {
@@ -62,6 +71,13 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
       case 'custom_message': return [gap(key, '', 'restricted')];
       default: return [gap(key, '', 'unresolved')];
     }
+  }
+  if (m.role === 'assistant' && m.stopReason === 'error') {
+    const code = providerFailure((m as unknown as Row).errorMessage);
+    return [
+      record(alias(key,'provider'),'gap.recorded',key,{code,path:'/provider',disposition:'not_recorded',required:false,recoverable:true},time),
+      record(key,'turn.changed',key,{turn_id:key,status:'failed'},time)
+    ];
   }
   if (m.role === 'system') return []; // private instructions, not conversation content
   if (!['user', 'assistant', 'toolResult'].includes(m.role)) return [gap(key, '/message')];
@@ -121,7 +137,7 @@ function assistantUpdate(record: PiRpcRecord): Row | undefined {
   return { type: reason === 'aborted' || reason === 'error' ? 'error' : 'done' };
 }
 
-import {TurnWindow} from './live-window.js';
+import {TurnWindow} from '@rovewire-labs/common/live-window';
 export class LiveWindow extends TurnWindow{
   private stream:string=randomUUID();
   constructor(attempt:string=randomUUID()){super(attempt,attempt)}

@@ -76,3 +76,15 @@ test('Pi system, redaction, edit and tool execution do not leak native envelopes
   assert.match(wire, /start.*update.*end.*duration_ms/);
   assert.doesNotMatch(wire, /private/);
 });
+
+test('provider errors are failed turns with a bounded diagnostic, never raw error text',()=>{
+  for(const [error,code] of [['401','authentication_required'],['403','provider_denied'],['429','rate_limited'],
+    ['request timed out','provider_timeout'],['503','provider_unavailable']]){
+    const message={role:'assistant' as const,stopReason:'error',errorMessage:error+' private',content:'private'};
+    const rows=projectPi('s',{type:'message',id:'failed',message},false);
+    assert.deepEqual(rows.map(r=>r.kind),['gap.recorded','turn.changed']);
+    assert.match(JSON.stringify(rows),new RegExp(String(code)));
+    assert.match(JSON.stringify(rows),/"status":"failed"/);
+    assert.doesNotMatch(JSON.stringify(rows),/private/);
+  }
+});

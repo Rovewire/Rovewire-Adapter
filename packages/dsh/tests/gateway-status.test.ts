@@ -22,14 +22,14 @@ import {
   type GatewayStatusSnapshot,
 } from '../src/gateway-status.js';
 import { ThreeColumnModel, type ThreeColumnPorts, type GatewayStatusView } from '../src/three-column.js';
-import { createGatewayTransport } from '../src/gateway-transport.js';
+import { createGatewayTransport } from '@rovewire-labs/common/gateway-transport';
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from '../src/web-host.js';
 import type { ExchangePanel, RemoteUiSettingsController } from '../src/index.js';
 import { READ_ONLY_PRESET, type RemoteSessionSummary } from '../src/index.js';
 
-import { FAKE_IDENTITY } from './fixtures/fake-gateway.js';
+import { FAKE_IDENTITY } from '../../common/tests/fixtures/fake-gateway.js';
 
-const BRIDGE = fileURLToPath(new URL('./fixtures/fake-gateway.js', import.meta.url));
+const BRIDGE = fileURLToPath(new URL('../../common/tests/fixtures/fake-gateway.js', import.meta.url));
 
 const STOPPED: GatewayStatusView = { gateway: 'stopped', pi: 'unavailable', command: 'gateway-bridge --config gateway.json', canStart: true };
 

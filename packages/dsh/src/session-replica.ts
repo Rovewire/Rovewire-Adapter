@@ -25,7 +25,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isInteger, isNonEmptyString, isRecord, type JsonValue } from './json.js';
+import { isInteger, isNonEmptyString, isRecord, type JsonValue } from '@rovewire-labs/common/json';
 import {
   MAX_BATCH_ENTRIES,
   SESSION_SCHEMA,
@@ -40,7 +40,7 @@ import {
   type SessionLogEntry,
   type SnapshotPage,
   type SnapshotTask,
-} from './gateway-wire.js';
+} from '@rovewire-labs/common/gateway-wire';
 
 /** Schema marker of one persisted replica document. */
 export const REPLICA_DOCUMENT_VERSION = 1;

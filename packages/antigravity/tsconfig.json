@@ -1,5 +1,5 @@
 {
   "extends": "../cli-host/tsconfig.json",
-  "compilerOptions": { "outDir": "dist", "rootDir": "src" },
+  "compilerOptions": { "outDir": "dist", "rootDir": "src", "noEmitOnError": true },
   "include": ["src/**/*.ts"]
 }

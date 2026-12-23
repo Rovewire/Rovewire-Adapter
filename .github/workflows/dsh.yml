@@ -11,20 +11,16 @@ on:
     paths:
       - 'packages/dsh/**'
       - '.github/workflows/dsh.yml'
-      - 'packages/session-exchange.ts'
-      - 'packages/live-window.ts'
-      - 'packages/manifest.ts'
-      - 'packages/prepare.mjs'
+      - 'packages/common/**'
+      - 'scripts/build-common.mjs'
       - 'packages/*.json'
   push:
     branches: [main]
     paths:
       - 'packages/dsh/**'
       - '.github/workflows/dsh.yml'
-      - 'packages/session-exchange.ts'
-      - 'packages/live-window.ts'
-      - 'packages/manifest.ts'
-      - 'packages/prepare.mjs'
+      - 'packages/common/**'
+      - 'scripts/build-common.mjs'
       - 'packages/*.json'
 
 defaults:
@@ -59,8 +55,12 @@ jobs:
           cache: npm
           cache-dependency-path: packages/dsh/package-lock.json
 
+      - name: Build and verify common
+        run: node ../../scripts/build-common.mjs
       - name: Install dependencies
         run: npm ci
+
+      - run: npm run license:check
 
       - name: Typecheck
         run: npm run typecheck
@@ -84,6 +84,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
+      - name: Build and verify common
+        run: node ../../scripts/build-common.mjs
       - name: Build reviewed Gateway and bridge
         run: |
           [[ "$ROVEWIRE_OWNED_REVISION" =~ ^[0-9a-f]{40}$ ]] || exit 1
@@ -95,9 +97,9 @@ jobs:
           npm run build
       - name: Run owned Gateway and paired Pi tests
         env:
-          ROVEWIRE_RUN_PI_HOST_E2E: '1'
+          ROVEWIRE_PI_HOST_STRICT_ARTIFACT: '1'
           ROVEWIRE_R3_E2E: '1'
         run: |
           npm ci
           npm run compile:tests
-          node --test .test-dist/tests/pi-host-e2e.test.js
+          node --test .test-dist/dsh/tests/pi-host-e2e.test.js

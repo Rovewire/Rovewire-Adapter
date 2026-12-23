@@ -2,7 +2,8 @@ import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { asHostError, HostError } from '../errors.js';
 import type { PiRpcRecord, PiSessionEntry, PiSessionState } from '../types.js';
-import { PiRpcProcess, type PiProcessOptions } from './rpc.js';
+import { managedTools, PiRpcProcess, type PiProcessOptions } from './rpc.js';
+import type { PiModelChoice } from './models.js';
 
 export interface PiRuntime {
   answer?(input: Record<string, unknown>): Promise<void>;
@@ -10,7 +11,7 @@ export interface PiRuntime {
   queue?(mode: 'steer' | 'follow_up', message: string): Promise<unknown>;
   compact?(instructions?: string): Promise<unknown>;
   rename?(name: string): Promise<void>;
-  models?(): Promise<{ provider: string; model_id: string }[]>;
+  models?(): Promise<PiModelChoice[]>;
   selectThinking?(level:string):Promise<void>;
   selectModel?(provider: string, id: string): Promise<void>;
   commands?(): Promise<PiCommand[]>;
@@ -80,6 +81,9 @@ export class RpcPiRuntime implements PiRuntime {
     const runtime = new RpcPiRuntime(process);
     try {
       await runtime.state();
+      if (managedTools(processOptions) && !(await process.getCommands()).some(c=>c.name==='rovewire-approval-ready')) {
+        throw new HostError('execution_failed', 'Pi approval guard unavailable');
+      }
       return runtime;
     } catch (error) {
       await process.close(1000);
@@ -100,7 +104,7 @@ export class RpcPiRuntime implements PiRuntime {
   selectModel(provider: string, id: string) { return this.process.selectModel(provider, id); }
 
   commands(): Promise<PiCommand[]> {
-    return this.process.getCommands();
+    return this.process.getCommands().then(commands=>commands.filter(c=>c.name!=='rovewire-approval-ready'));
   }
 
   state(): Promise<PiSessionState> {

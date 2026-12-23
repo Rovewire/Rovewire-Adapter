@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { control, controlState } from '../../src/dsh-controls.js';
-import type { LocalExchange, Row } from '../../src/session-exchange.js';
+import type { LocalExchange, Row } from '@rovewire-labs/common/session-exchange';
 
 const controller = process.env.ROVEWIRE_TEST_DSH_CONTROLLER;
 export const installedHost = { skip: !controller, timeout: 180_000 };

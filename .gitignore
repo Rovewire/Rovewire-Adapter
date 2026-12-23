@@ -11,11 +11,8 @@ coverage/
 .DS_Store
 Thumbs.db
 
-# Generated from the shared R3 implementation before TypeScript compilation.
-/packages/*/src/session-exchange.ts
-/packages/*/src/contract-data.ts
-/packages/*/src/manifest.ts
-/packages/*/src/live-window.ts
+# Generated from the registry and schemas.
+/packages/common/src/contract-data.ts
 
 # Generated from packages/cli-host by prepare.mjs --cli.
 /packages/claude-code/src/cli.ts

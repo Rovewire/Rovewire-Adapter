@@ -8,7 +8,7 @@
  */
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isNonEmptyString, isRecord } from './json.js';
+import { isNonEmptyString, isRecord } from '@rovewire-labs/common/json';
 import type { WorkspaceMode } from './workspace-policy.js';
 
 /** One locally exposed directory in the settings card. */

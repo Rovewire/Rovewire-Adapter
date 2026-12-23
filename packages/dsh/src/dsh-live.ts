@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { alias, row, usage, Rejection, type Row } from './session-exchange.js';
+import { alias, row, usage, Rejection, type Row } from '@rovewire-labs/common/session-exchange';
 
 function stale(): never { throw new Rejection('stale_cursor'); }
 function index(n: unknown): number {
@@ -39,7 +39,7 @@ function unpack(stream: unknown): Row[] {
   return [...blocks.entries()].map(([position, value]) => ({ ...value, position }));
 }
 
-import {TurnWindow,idle} from './live-window.js';
+import {TurnWindow,idle} from '@rovewire-labs/common/live-window';
 export class DshWindow extends TurnWindow{
   readonly controller=new AbortController();
   private nativeRevision=0;

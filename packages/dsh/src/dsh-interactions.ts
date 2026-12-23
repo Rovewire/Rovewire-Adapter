@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { alias, Rejection, row, type LocalExchange, type Row } from './session-exchange.js';
+import { alias, Rejection, row, type LocalExchange, type Row } from '@rovewire-labs/common/session-exchange';
 
 interface Owner {
   key: string;
