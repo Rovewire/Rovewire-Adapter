@@ -54,7 +54,11 @@ The manifest offers catalog listing and search, create and bind, read-only
 state, history and sync, live text, start, cancellation and request lookup.
 A start accepts one nonempty text part up to 64 KiB. There is one writer per
 conversation and at most four per installation. Attachments, queueing,
-steering, model selection and remote approval of tools are unavailable.
+steering and remote approval of tools are unavailable. When the native CLI
+returns model choices at startup, a writable idle session can select one for
+subsequent turns. Claude Code reports aliases during stream initialization.
+Antigravity exposes its model directory through the models command. An empty
+directory disables selection. Neither connector edits the native default.
 Native permissions still apply. Use only trusted workspaces and profiles.
 
 Creation allocates a local session. The first admitted turn starts the CLI.

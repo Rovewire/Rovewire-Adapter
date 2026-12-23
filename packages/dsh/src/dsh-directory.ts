@@ -15,7 +15,8 @@ type Services = {
   permissionPresets: {
     current(session: Agent['session']): string;
     catalog(): { options: Option[] };
-    setPreset(request: { sessionId: string; preset: string }): { currentValue: string };
+    set?(session: Agent['session'], name: string): void;
+    setPreset?(request: { sessionId: string; preset: string }): { currentValue: string };
   };
   workspaceChanges: {
     summary(id: string, seq: number): Row | undefined;
@@ -42,7 +43,7 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     if (!presets?.catalog) return null;
     const current = agent ? presets.current(agent.session) : last('permission/preset').preset;
     const items = presets.catalog().options.map(o => ({ id: o.value, label: o.name,
-      description: o.description ?? '', selectable: !!agent }));
+      description: o.description ?? '', selectable: !!agent && !!(presets.set || presets.setPreset) }));
     if (typeof current === 'string' && !items.some(i => i.id === current)) {
       items.push({ id: current, label: current === 'custom' ? 'Custom' : current,
         description: current === 'custom' ? 'Current sandbox and approval settings do not match a preset.' : '',
@@ -124,5 +125,13 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     if(typeof diff!=='string'||Buffer.byteLength(diff)>Number(x.body.max_bytes??262144))return {...base,availability:'unavailable',truncated:false};
     return {...base,diff,truncated:false,availability:'available'};
   }
-  return {changes:changesFor,status,invoke,selectPreset:async(id:string,busy:boolean)=>{if(!presets||!agent||busy||!permissions()?.items.some(i=>i.id===id&&i.selectable))throw new Rejection('unsupported_semantics');presets.setPreset({sessionId,preset:id});if(presets.current(agent.session)!==id)throw new Rejection('outcome_unknown')}};
+  async function selectPreset(id:string, busy:boolean) {
+    if (busy) throw new Rejection('session_busy');
+    if (!presets || !agent || !permissions()?.items.some(i => i.id === id && i.selectable))
+      throw new Rejection('unsupported_semantics');
+    if (presets.set) presets.set(agent.session, id);
+    else if (presets.setPreset) await presets.setPreset({sessionId, preset:id});
+    if (presets.current(agent.session) !== id) throw new Rejection('outcome_unknown');
+  }
+  return {changes:changesFor, status, invoke, selectPreset};
 }

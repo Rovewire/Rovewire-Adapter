@@ -19,10 +19,10 @@ const host_ref = driverName + ':local';
 const workspace_id = 'local';
 const openTarget = { host_ref, workspace_id };
 
-function rig(t, driver) {
+function rig(t, driver, models) {
   const folder = mkdtempSync(join(tmpdir(), 'rw-turns-'));
   const install = {
-    host: host_ref, name: driverName, version: '1.0', exe: 'unused', home: join(folder, 'user'),
+    models, host: host_ref, name: driverName, version: '1.0', exe: 'unused', home: join(folder, 'user'),
     state: folder, env: {}, workspaces: { local: {
       read: [peer, stranger], write: [peer], create: [peer], root: join(folder, 'workspace'),
     } },
@@ -398,4 +398,22 @@ if(driverName==='claude-code')test('import native project transcripts once and r
   assert.equal(calls.length,0);
   await entry.submit('continue');
   assert.equal(calls[0].conversationId,sessionId);
+});
+
+test('model selection survives restart and is bound to the next native turn', async t => {
+  const { open, restart, calls } = rig(t, finish, ['one','two']);
+  const session = await open();
+  const { models } = await session.call('model.list');
+  assert.deepEqual(models.map(m => m.model_id), ['one','two']);
+  const { model } = await session.call('state.read');
+  const match = { entity_revision: model.revision };
+  const body = { scope:'session', provider_id:driverName, model_id:'two' };
+  const read = await open(session, 'read');
+  await read.call('model.select', body, { match, error:'grant_denied' });
+  await session.call('model.select', body, { match });
+  await session.call('model.select', body, { match, error:'stale_revision' });
+  await restart();
+  await session.submit('use selected model');
+  await setImmediate();
+  assert.equal(calls[0].model, 'two');
 });

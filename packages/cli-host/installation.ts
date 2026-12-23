@@ -7,6 +7,7 @@ import { Rejection, row } from '@rovewire-labs/common/session-exchange';
 
 type Workspace = { root: string; read: string[]; write: string[]; create: string[] };
 export interface Installation {
+  models?: string[];
   name: string;
   version: string;
   exe: string;
@@ -76,7 +77,8 @@ function environment(home: string, driver?: string) {
   if (driver === 'claude-code') {
     env.CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     keys.push('CLAUDE_CODE_GIT_BASH_PATH');
-    if(process.env.ROVEWIRE_CLAUDE_API_KEY_MODE==='1') keys.push('ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','ANTHROPIC_MODEL');
+    if(process.env.ROVEWIRE_CLAUDE_API_KEY_MODE==='1') keys.push('ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','ANTHROPIC_MODEL',
+      'ANTHROPIC_DEFAULT_SONNET_MODEL','ANTHROPIC_DEFAULT_OPUS_MODEL','ANTHROPIC_DEFAULT_HAIKU_MODEL');
   }
   if (driver === 'antigravity') keys.push('GEMINI_API_KEY');
   for (const key of keys) if (process.env[key]) env[key] = process.env[key];
@@ -209,4 +211,43 @@ export function checkLogin(install: Installation) {
     if(probe.status===1&&/^Error: not signed in; run 'agy login' to sign in$/.test(text.trim()))throw new Rejection('authentication_required');
   }
   throw new Rejection('auth_unavailable');
+}
+
+// Request the CLI's own directory without creating a user turn. Never forward
+// the rest of the initialization frame (account, plugins or profile data).
+export function discoverModels(install: Installation) {
+  const claude = install.name === 'claude-code';
+  const args = claude ? [
+    ...(install.env.ANTHROPIC_API_KEY ? ['--bare'] : []),
+    '--print','--verbose','--input-format','stream-json','--output-format','stream-json',
+    '--tools','','--strict-mcp-config','--disable-slash-commands','--setting-sources','',
+  ] : ['models'];
+  const input = claude ? JSON.stringify({
+    type:'control_request', request_id:'models', request:{subtype:'initialize'},
+  }) + '\n' : '';
+  const probe = childProcess.spawnSync(install.exe, args, {
+    cwd: install.state, env: install.env, timeout: 6000, windowsHide: true,
+    maxBuffer: 512 * 1024, encoding: 'utf8', stdio: ['pipe','pipe','ignore'], input,
+  });
+  const ids = new Set<string>();
+  function add(value: unknown) {
+    if (typeof value === 'string' && /^[\w][\w.:-]{0,127}$/.test(value) && ids.size < 64) ids.add(value);
+  }
+  if (claude) add(install.env.ANTHROPIC_MODEL);
+  if (probe.status !== 0) return [...ids];
+  for (const line of probe.stdout.split('\n')) {
+    if (!claude) {
+      add(line.match(/^\s*(?:[-*•]\s+)?([a-z][\w.]*-[\w.-]+)(?:\s|$)/i)?.[1]);
+      continue;
+    }
+    try {
+      const frame = JSON.parse(line);
+      if (frame?.type !== 'control_response' || frame.response?.request_id !== 'models') continue;
+      const models = frame.response.response?.models;
+      if (Array.isArray(models)) for (const model of models) {
+        if (model?.value !== 'default') add(model?.value);
+      }
+    } catch { /* Ignore non-protocol output. */ }
+  }
+  return [...ids];
 }

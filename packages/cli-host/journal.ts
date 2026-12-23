@@ -8,6 +8,7 @@ export type Session = {
   workspace: string;
   title: string;
   native?: string;
+  model?: string;
   active?: string;
   uncertain?: boolean;
   sequence: number;

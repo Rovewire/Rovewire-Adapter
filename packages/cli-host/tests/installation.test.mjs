@@ -253,3 +253,15 @@ test('login requires a positive result and distinguishes malformed, denied and e
     assert.throws(()=>checkLogin(install),{message:code});
   }
 });
+
+test('model discovery keeps only native choices and drops account metadata and diagnostics',async t=>{
+  const {discoverModels}=await load('installation.js');
+  const install={name:driverName,state:process.cwd(),env:{},exe:'unused'};
+  const stdout=claude ? JSON.stringify({type:'control_response',response:{request_id:'models',
+    response:{account:{name:'private'},models:[{value:'default'},{value:'opus'},{value:'--invalid'}]}}})
+    : 'Fetching available models...\ngemini-4-carbon-high\tGemini 4 Carbon (High)\n';
+  const probe=t.mock.method(childProcess,'spawnSync',()=>({status:0,stdout}));
+  assert.deepEqual(discoverModels(install),[claude?'opus':'gemini-4-carbon-high']);
+  probe.mock.mockImplementation(()=>({status:1,stdout}));
+  assert.deepEqual(discoverModels(install),[]);
+});
