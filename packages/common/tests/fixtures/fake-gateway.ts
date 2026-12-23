@@ -496,8 +496,19 @@ function runBridge(): void {
     identity: process.env.FAKE_GATEWAY_REQUESTER,
   });
   process.stdout.write(Buffer.from(encodeGatewayFrame(readiness, REPLY_FRAME_LIMIT)));
+  let seq=0;
+  let held:Buffer|undefined;
   process.stdin.on('data', (chunk: Buffer) => {
     for (const text of decoder.push(chunk)) {
+      const frame=JSON.parse(text);
+      if(process.env.ROVEWIRE_BRIDGE_TAGGED==='1' && frame.method==='host_exchange'){
+        const id=++seq;
+        const response=ok(frame.method,{revision:3,op:frame.op,request_id:frame.request_id,result:{id}});
+        const bytes=Buffer.from(encodeGatewayFrame(id.toString(16).padStart(8,'0')+response,REPLY_FRAME_LIMIT));
+        if(id===1) held=bytes;
+        else if(held) process.stdout.write(Buffer.concat([bytes,held]));
+        continue;
+      }
       void core.handle(text).then((reply) => {
         if (reply !== null) process.stdout.write(Buffer.from(encodeGatewayFrame(reply, REPLY_FRAME_LIMIT)));
       });

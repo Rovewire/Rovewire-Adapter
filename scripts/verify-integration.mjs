@@ -8,7 +8,7 @@ const meta = JSON.parse(readFileSync('../integration.json', 'utf8'));
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 assert.equal(pkg.version, meta.version);
 const subpaths = ['.', './gateway-transport', './gateway-wire', './json', './manifest',
-  './session-exchange', './live-window', './contract-data', './launch-contract'];
+  './session-exchange', './live-window', './contract-data', './workspace', './launch-contract'];
 assert.deepEqual(Object.keys(pkg.exports).sort(), subpaths.sort());
 for (const subpath of subpaths) {
   const entry = await import(pkg.name + subpath.slice(1));

@@ -8,10 +8,18 @@ export interface Channel {
   exited:Promise<void>;
   drain(force?:boolean):void;
 }
+function isHistoryRead(method:string){
+  return ['thread/read','thread/turns/list','thread/items/list'].includes(method);
+}
+
 // Only a refusal to acquire the writer proves that no turn was sent.
 // A lock diagnostic after dispatch cannot establish that fact.
 export function rpcFailure(method: string, params: Native, error: Native) {
   const message = typeof error.message === 'string' ? error.message : '';
+  if (isHistoryRead(method)) {
+    if (error.timedOut) return 'timeout';
+    if (/permission denied|access denied|EACCES|EPERM/i.test(message)) return 'permission_denied';
+  }
   if(method==='turn/steer'&&error.code===-32600&&/no active turn|turn.*mismatch|expected active turn/i.test(message))
     return 'stale_revision';
   if (method === 'thread/resume' && typeof params.threadId === 'string' &&
@@ -84,7 +92,7 @@ export class Rpc implements Channel{
     if(this.pending.size>=(control?32:28)||outstanding>=(control?128:124))throw new Rejection('backpressure');
     const id=++this.id;
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>finish(false,{}),30000);
+      const timer=setTimeout(()=>finish(false,{timedOut:true}),isHistoryRead(method)?90000:30000);
       const finish=(ok:boolean,data:Native)=>{
         clearTimeout(timer);
         if(!this.pending.delete(id))return;

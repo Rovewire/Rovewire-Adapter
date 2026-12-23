@@ -232,3 +232,15 @@ function durable(r:Row):Row{
       disposition:'restricted',required:false,recoverable:false}};
   return r;
 }
+
+// Only bounded categories cross the host boundary. Native errors may contain credentials.
+export function providerFailure(error: unknown) {
+  const text = typeof error === 'string' ? error : '';
+  if (/\b401\b|unauthorized|invalid (?:api[ _-]?key|credential)|no api key/i.test(text)) return 'authentication_required';
+  if (/\b403\b|forbidden/i.test(text)) return 'provider_denied';
+  if (/\b429\b|rate.limit|too many requests/i.test(text)) return 'rate_limited';
+  if (/\b(408|504)\b|timed?\s*out|deadline/i.test(text)) return 'provider_timeout';
+  if (/\bmodel[_ -](?:not[_ -]found|unavailable|not[_ -]supported)|(?:unknown|unsupported|invalid) model|model .* (?:does not exist|not available)/i.test(text)) return 'model_unavailable';
+  if (/\bcontext_length_exceeded|context (?:window|length).*exceed|prompt is too long/i.test(text)) return 'context_length_exceeded';
+  return 'provider_unavailable';
+}
