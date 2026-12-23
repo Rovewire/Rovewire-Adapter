@@ -179,3 +179,15 @@ test('history deadlines are distinguishable from an unconfirmed mutation',async(
   assert.match(JSON.stringify(result),/model_unavailable.*turn.changed/);
   assert.doesNotMatch(JSON.stringify([items,result]),/private/);
 });
+
+test('Codex named permission profiles follow native constraints and are rechecked on selection',async()=>{
+  const {profiles,namedProfile,policy}=await import('../src/permissions.js');
+  const data=[{id:':workspace',description:'Workspace',allowed:true},{id:'custom',allowed:false}];
+  const reader={call:async(method:string)=>{assert.equal(method,'permissionProfile/list');return {data}}};
+  assert.deepEqual((await profiles(reader)).map(p=>p.selectable),[true,false]);
+  assert.equal(policy({activePermissionProfile:{id:':workspace'}}).preset_id,':workspace');
+  assert.deepEqual(await namedProfile(reader,{preset_id:':workspace'}),{permissions:':workspace'});
+  data[0]!.allowed=false;
+  await assert.rejects(namedProfile(reader,{preset_id:':workspace'}),/unsupported_semantics/);
+  await assert.rejects(namedProfile(reader,{preset_id:'unknown'}),/unsupported_semantics/);
+});

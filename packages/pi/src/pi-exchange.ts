@@ -134,11 +134,34 @@ function assistantUpdate(record: PiRpcRecord): Row | undefined {
 import {TurnWindow} from '@rovewire-labs/common/live-window';
 export class LiveWindow extends TurnWindow{
   private stream:string=randomUUID();
+  private readonly calls = new Map<string,{native:string,phase:string}>();
+
+  // TurnWindow clones both baseline blocks and pull frames. Scope only those
+  // copies to the requesting binding, exactly as projectPi does for history.
+  scoped(scope:string, result:Row) {
+    const apply = (block:unknown) => {
+      if (!row(block) || !row(block.tool)) return;
+      const call = this.calls.get(String(block.tool.call_id));
+      if (call) block.tool.call_id = alias(scope, 'tool', call.native);
+    };
+    if (Array.isArray(result.blocks)) result.blocks.forEach(apply);
+    if (Array.isArray(result.frames)) for (const frame of result.frames) apply(frame.payload);
+    return result;
+  }
+
+  private progress(native:string, name:string, phase:'start'|'update'|'end', status:string, fields:Row = {}) {
+    const id = alias(this.epoch,native);
+    const old = this.calls.get(id);
+    if (old?.phase === 'end' || (old && status === 'proposed')) return;
+    if (!old && this.calls.size >= 1280) this.calls.delete(this.calls.keys().next().value!);
+    this.calls.set(id,{native,phase});
+    this.tool(id,name,phase,status,fields);
+  }
   constructor(attempt:string=randomUUID()){super(attempt,attempt)}
   push(record:PiRpcRecord,allowThinking:boolean){
     if(['tool_execution_start','tool_execution_update','tool_execution_end'].includes(record.type)&&typeof record.toolCallId==='string'){
       const phase=record.type==='tool_execution_start'?'start':record.type==='tool_execution_end'?'end':'update';
-      this.tool(alias(this.epoch,record.toolCallId),String(record.toolName??'tool'),phase,
+      this.progress(record.toolCallId,String(record.toolName??'tool'),phase,
         phase==='end'?record.isError?'failed':'completed':'running',
         Number.isSafeInteger(record.durationMs)?{duration_ms:record.durationMs}:{});
       return;
@@ -150,7 +173,7 @@ export class LiveWindow extends TurnWindow{
     if(!match||!Number.isSafeInteger(u.contentIndex))return;
     const id=alias(this.stream,u.contentIndex);
     if(match[1]==='toolcall'){
-      if(row(u.toolCall))this.tool(id,String(u.toolCall.name??'tool'),'start','proposed');
+      if(row(u.toolCall) && typeof u.toolCall.id==='string')this.progress(u.toolCall.id,String(u.toolCall.name??'tool'),'start','proposed');
       return;
     }
     const append=match[2]==='delta',reasoning=match[1]==='thinking';

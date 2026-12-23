@@ -114,6 +114,7 @@ export async function runTurn(options = {}) {
   // CLI 1.6.1 ignores --mode default. The empty agentMode pins request-review for this process.
   const args = ['--no-server', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--disable-slash-commands', '--settings', '{"agentMode":""}', '--print-timeout', '15m'];
+  if (options.model) args.push('--model', options.model);
   if (conversationId) args.push('--conversation', conversationId);
   let child;
   try {

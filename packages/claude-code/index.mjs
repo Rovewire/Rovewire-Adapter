@@ -118,6 +118,7 @@ export async function runTurn(options) {
   const { executable, cwd, prompt, conversationId, signal, env } = options
   const flags = env?.ANTHROPIC_API_KEY ? instructions : [...instructions.slice(0,-1), 'user', '--settings', '{"disableAllHooks":true}']
   const args = conversationId ? [...flags, '--resume', conversationId] : [...flags]
+  if (options.model) args.push('--model', options.model);
   if (env?.ANTHROPIC_API_KEY) args.unshift('--bare')
   // Keep the user message as a content block for native history and explicit resume.
   const input = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: prompt }] } }

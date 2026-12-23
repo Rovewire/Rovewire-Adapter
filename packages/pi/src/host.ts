@@ -962,8 +962,11 @@ export class PiHostService {
         const live = this.windows.current(session);
         const runtime=this.runtimes.get(session);
         const pending=runtime?this.dialogs.get(runtime)?.list(scope,attempt)??[]:[];
-        return x.op==='live.baseline'?live?.baseline(summary(pending),writable?pending.map(v=>v.interaction_id):[])??idle():
-          live?.wait(x.body)??{rebaseline_required:true,reason:'turn_ended'};
+        if (!live) return x.op==='live.baseline' ? idle() : {rebaseline_required:true,reason:'turn_ended'};
+        const result = x.op==='live.baseline'
+          ? live.baseline(summary(pending),writable?pending.map(v=>v.interaction_id):[])
+          : await live.wait(x.body);
+        return live.scoped(x.target.binding_id, result);
       }
       if (['session.resume', 'session.rename', 'model.list', 'model.select','reasoning.select', 'context.compact'].includes(x.op)) {
         const workspace = this.workspaceById(binding.workspace_id);

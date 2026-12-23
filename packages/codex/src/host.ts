@@ -8,7 +8,7 @@ import {TurnWindow,Windows,idle} from '@rovewire-labs/common/live-window';
 import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import {head,history,importPage} from './history.js';
 import {model,models} from './models.js';
-import {select,policy,presets} from './permissions.js';
+import {namedProfile,policy,profiles} from './permissions.js';
 import {active} from './controls.js';
 import {messageModes,nativeTurn,readQueue} from './queue.js';
 import {all,handle,samePath,slice} from './catalog.js';
@@ -385,15 +385,14 @@ export class Host{
     }
     if(op==='model.list')return models(reader,x,t.modelProvider);
     if(op==='permission.list'){
-      await reader.call('permissionProfile/list',{});
-      return {has_more:false,items:presets,current:permissions};
+      return {has_more:false,items:await profiles(reader),current:permissions};
     }
     if(op.endsWith('.select')){
-      if(w&&!owner||w?.active)throw new Rejection('session_busy');
+      if(shared||w&&!owner||w?.active)throw new Rejection('session_busy');
       const value=op==='permission.select'?permissions:observed;
       if(value.revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
       if(body.scope!=='session'||op==='reasoning.select'&&body.model_id!==observed.model_id)throw new Rejection('unsupported_semantics');
-      const params=op==='permission.select'?select(body.selection as Native):await models(reader,x,t.modelProvider);
+      const params=op==='permission.select'?await namedProfile(reader,body.selection as Native):await models(reader,x,t.modelProvider);
       this.journal.put({peer,head:current,epoch:this.capabilities.profile_epoch,params:{...settings?.params,...params}},...key);
       return {receipt:receipt(x,'accepted'),scope_effect:'session',current:value,revision:value.revision};
     }
@@ -466,6 +465,8 @@ export class Host{
       writer.attempt=x.request_id;writer.active=true;
       try{
         const {turn}=await writer.rpc.call('turn/start',{threadId:id,input,clientUserMessageId:body.client_message_id,...settings?.params});
+        if (settings?.params?.model) writer.info.model = settings.params.model;
+        if (settings?.params?.permissions) writer.info.activePermissionProfile = {id:settings.params.permissions};
         if(writer.active)writer.turn=window.turn=turn.id;
         this.journal.put({},...key);
         return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:x.request_id,turn_id:turn.id})};

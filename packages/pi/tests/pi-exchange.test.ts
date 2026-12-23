@@ -89,3 +89,25 @@ test('provider errors are failed turns with a bounded diagnostic, never raw erro
     assert.doesNotMatch(JSON.stringify(rows),/private/);
   }
 });
+
+test('proposal, execution, late replay and history share one binding-specific Pi call', () => {
+  const { win, send } = source(true);
+  const toolCall = { type:'toolCall' as const, id:'native-call', name:'write', arguments:{} };
+  send('toolcall_end', 0, { toolCall });
+  for (const phase of ['start','start','end','update']) {
+    win.push({type:'tool_execution_'+phase, toolCallId:toolCall.id, toolName:toolCall.name}, true);
+    assert.equal(win.counts.blocks, 1);
+  }
+  send('toolcall_end', 0, { toolCall });
+  const records = projectPi('binding', {id:'message',type:'message',
+    message:{role:'assistant',content:[toolCall]}}, true);
+  const id = records.find(r => r.kind === 'tool.changed')!.entity_id;
+  const snapshot = win.scoped('binding', win.baseline());
+  const blocks = snapshot.blocks as {tool:{call_id:string,status:string}}[];
+  assert.equal(blocks[0]!.tool.call_id, id);
+  assert.equal(blocks[0]!.tool.status,'completed');
+  const pull = win.scoped('binding',win.pull({epoch:win.epoch,after:'0'}));
+  assert.doesNotMatch(JSON.stringify(pull),/native-call/);
+  for (const f of pull.frames as {payload:{tool:{call_id:string}}}[]) assert.equal(f.payload.tool.call_id,id);
+  assert.notDeepEqual(win.scoped('other',win.baseline()),snapshot);
+});

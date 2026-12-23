@@ -13,7 +13,7 @@ import {
 
 export type RunTurn = (options: {
   executable: string; cwd: string; env: NodeJS.ProcessEnv; prompt: string;
-  conversationId?: string; signal: AbortSignal;
+  model?: string; conversationId?: string; signal: AbortSignal;
   onText: (delta: string) => void; onConversation: (id: string) => void;
 }) => Promise<{ conversationId: string; text: string; model?: string }>;
 
@@ -35,10 +35,12 @@ export class Host {
 
   constructor(readonly install: Installation, private readonly runTurn: RunTurn) {
     this.journal = new Journal(join(install.state, alias(install.name, install.host, install.home) + '.sqlite'));
+    const models = Boolean(install.models?.length);
     this.capabilities = manifest({
       host: install.host, version: install.version, adapter: '0.0.1', content: ['text'],
-      enabled: [...reads, 'session.create', 'message.submit', 'attempt.cancel'],
-      features: { 'message.submit': lanes(), 'state.read': { kinds: stateKinds } },
+      enabled: [...reads, 'session.create', 'message.submit', 'attempt.cancel', ...(models ? ['model.list','model.select'] : [])],
+      features: { 'message.submit': lanes(), 'state.read': { kinds: models ? [...stateKinds,'session.model'] : stateKinds },
+        'model.select': { scopes: ['session'] } },
     });
   }
 
@@ -140,12 +142,34 @@ export class Host {
         if (!writer) return { rebaseline_required: true, reason: 'turn_ended' };
         return writer.window.wait(body, signal);
       }
+      const provider_id = this.install.name;
+      const choices = this.install.models ?? [];
+      const current = () => {
+        const model_id = session.model ?? this.install.env.ANTHROPIC_MODEL ?? null;
+        return { provider_id, model_id, revision: alias(session.id, model_id),
+          source: model_id ? 'cached' : 'unknown', thinking_level: null, reasoning_effort: null };
+      };
+      if (op === 'model.list') return {
+        providers: [{ provider_id, label: provider_id, configured: true, is_default: true }],
+        models: choices.map(model_id => ({ provider_id, model_id, label: model_id, available: true, efforts: [] })),
+        has_more: false, failures: [],
+      };
+      if (op === 'model.select') return this.decide(peer, x, () => {
+        if (writer || session.uncertain) throw new Rejection('session_busy');
+        if (x.if_match?.entity_revision !== current().revision) throw new Rejection('stale_revision');
+        if (body.scope !== 'session' || body.provider_id !== provider_id ||
+            typeof body.model_id !== 'string' || !choices.includes(body.model_id)) throw new Rejection('model_unavailable');
+        session.model = body.model_id;
+        this.journal.save(session);
+        return { result: { receipt: receipt(x, 'completed'), scope_effect: 'session',
+          current: current(), revision: current().revision } };
+      });
       if (op === 'state.read') {
-        if (Array.isArray(body.keys) && body.keys.some(key => !stateKinds.includes(key))) {
+        if (Array.isArray(body.keys) && body.keys.some(key => !(this.capabilities.operations['state.read']?.kinds as string[]).includes(key))) {
           throw new Rejection('unsupported_capability');
         }
         const own = writer && writer.peer === peer && writable;
-        return status(this.capabilities, head(session), occupancy(session), writable && !session.uncertain, {}, {
+        return status(this.capabilities, head(session), occupancy(session), writable && !session.uncertain, choices.length ? { model: current() } : {}, {
           ...(own ? { source: 'panel', can_cancel: true, active_attempt_id: writer.window.attempt, turn_id: writer.window.turn } : {}),
         });
       }
@@ -275,6 +299,7 @@ export class Host {
     try {
       const result = await this.runTurn({
         executable: this.install.exe, cwd: session.root, env: this.install.env,
+        ...(session.model && { model: session.model }),
         prompt, signal: writer.abort.signal,
         ...(session.native ? { conversationId: session.native } : {}),
         onConversation: id => {
