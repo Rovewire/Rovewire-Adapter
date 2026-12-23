@@ -172,3 +172,13 @@ test('a silent R3 peer is bounded and cannot accumulate pending calls', async t 
   await assert.rejects(transport.hostExchange(describe), {code:'backpressure'});
   await assert.rejects(pending, {code:'timeout'});
 });
+
+test('tagged desktop bridge routes reversed and coalesced replies by request', async t => {
+  const transport = ownedTransport({env:{ROVEWIRE_BRIDGE_TAGGED:'1'}});
+  t.after(()=>transport.close());
+  await transport.connect();
+  const [first,second] = await Promise.all([transport.hostExchange(describe),
+    transport.hostExchange({...describe,request_id:'ba112233-4455-4677-8899-aabbccddeeff'})]);
+  assert.deepEqual(first.result,{id:1});
+  assert.deepEqual(second.result,{id:2});
+});

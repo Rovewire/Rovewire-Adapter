@@ -167,3 +167,15 @@ test('writer deadline retains ownership until the child close event',async t=>{
   await rpc.exited;
   assert.equal(pool.size,0);
 });
+
+test('history deadlines are distinguishable from an unconfirmed mutation',async()=>{
+  assert.equal(rpcFailure('thread/turns/list',{}, {timedOut:true}),'timeout');
+  assert.equal(rpcFailure('thread/read',{}, {message:'EACCES private'}),'permission_denied');
+  assert.equal(rpcFailure('turn/start',{}, {timedOut:true}),'outcome_unknown');
+  const {history,importPage}=await import('../src/history.js');
+  const items=await history({call:async()=>({data:[{id:'t',status:'failed',itemsView:'full',items:[],
+    error:{message:'model_not_found private'}}]})},'thread');
+  const result=importPage({method:'host_exchange',op:'sync.pull',revision:3,request_id:'00000000-0000-4000-8000-000000000001',target:{binding_id:'b',workspace_id:'w',session_id:'s'},route:{import:true},body:{}},items);
+  assert.match(JSON.stringify(result),/model_unavailable.*turn.changed/);
+  assert.doesNotMatch(JSON.stringify([items,result]),/private/);
+});

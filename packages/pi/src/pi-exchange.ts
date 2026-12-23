@@ -15,14 +15,8 @@ function accounting(key: string, native: Row, time: number, scope: string): Row 
   return record(id, 'usage.reported', id, sample, time);
 }
 
-export function providerFailure(error: unknown) {
-  const text = typeof error === 'string' ? error : '';
-  if (/\b401\b|unauthorized|invalid (?:api[ _-]?key|credential)|no api key/i.test(text)) return 'authentication_required';
-  if (/\b403\b|forbidden/i.test(text)) return 'provider_denied';
-  if (/\b429\b|rate.limit|too many requests/i.test(text)) return 'rate_limited';
-  if (/\b(408|504)\b|timed?\s*out|deadline/i.test(text)) return 'provider_timeout';
-  return 'provider_unavailable';
-}
+import { providerFailure } from '@rovewire-labs/common/session-exchange';
+export { providerFailure };
 
 export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boolean, details = false): Row[] {
   const key = alias(scope, entry.id);

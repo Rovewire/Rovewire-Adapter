@@ -322,8 +322,11 @@ class OwnedExchange implements GatewayEndpoint {
   readonly #options: GatewayTransportOptions;
   readonly #onLost: (error: GatewayError) => void;
   #child: ChildProcessWithoutNullStreams | undefined;
-  #waiters: OwnedWaiter[] = [];
-  #decoder = new FrameDecoder(REPLY_FRAME_LIMIT);
+  #waiters = new Map<number,OwnedWaiter>();
+  #sent = 0;
+  #received = 0;
+  readonly #tagged: boolean;
+  #decoder: FrameDecoder;
   #closed = false;
   #lost: GatewayError | undefined;
   #address: string | undefined;
@@ -333,6 +336,8 @@ class OwnedExchange implements GatewayEndpoint {
 
   constructor(options: GatewayTransportOptions, onLost: (error: GatewayError) => void) {
     this.#options = options;
+    this.#tagged = options.env?.ROVEWIRE_BRIDGE_TAGGED === '1';
+    this.#decoder = new FrameDecoder(REPLY_FRAME_LIMIT + (this.#tagged ? 8 : 0));
     this.#onLost = onLost;
   }
 
@@ -415,7 +420,7 @@ class OwnedExchange implements GatewayEndpoint {
     const child = this.#child;
     if (child === undefined) throw new GatewayError('disconnected', 'Gateway process is not running');
     const maxQueue = this.#options.maxWriteQueue ?? MAX_RPC_IN_FLIGHT;
-    if (this.#waiters.length >= maxQueue) {
+    if (this.#waiters.size >= maxQueue) {
       throw new GatewayError('backpressure', 'Gateway write queue is full (' + String(maxQueue) + ' pending)');
     }
     const bytes = encodeGatewayFrame(text, REQUEST_FRAME_LIMIT);
@@ -454,7 +459,7 @@ class OwnedExchange implements GatewayEndpoint {
         timer.unref();
       }
       if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
-      this.#waiters.push(entry);
+      this.#waiters.set(this.#sent++ >>> 0, entry);
       child.stdin.write(Buffer.from(bytes), (error?: Error | null) => {
         if (error !== null && error !== undefined) {
           this.#markLost('Cannot write Gateway frame: ' + error.message);
@@ -565,7 +570,19 @@ class OwnedExchange implements GatewayEndpoint {
       ready?.resolve();
       return;
     }
-    const waiter = this.#waiters.shift();
+    // Hello has sequence zero and is always untagged. Keep timed-out
+    // positions reserved until the corresponding late frame is consumed.
+    let id = this.#received++ >>> 0;
+    if (this.#tagged && this.#received > 1) {
+      if (!/^[0-9a-f]{8}/.test(frame)) {
+        this.#markLost('Missing bridge reply sequence');
+        return;
+      }
+      id = Number.parseInt(frame.slice(0,8),16);
+      frame = frame.slice(8);
+    }
+    const waiter = this.#waiters.get(id);
+    this.#waiters.delete(id);
     if (waiter !== undefined) {
       waiter.resolve(frame);
       return;
@@ -586,7 +603,8 @@ class OwnedExchange implements GatewayEndpoint {
   }
 
   #failAll(error: GatewayError): void {
-    for (const waiter of this.#waiters.splice(0)) waiter.reject(error);
+    for (const waiter of this.#waiters.values()) waiter.reject(error);
+    this.#waiters.clear();
   }
 }
 

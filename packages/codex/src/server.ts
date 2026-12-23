@@ -22,6 +22,8 @@ export function serve(host:Host,token:string,port:number){
         const {revision,command,peer,token:auth}=JSON.parse(bytes.subarray(4).toString());
         if(revision!==3||typeof peer!=='string'||!/^[a-f0-9]{64}$/.test(peer)||typeof auth!=='string'||
           !timingSafeEqual(Buffer.from(token),Buffer.from(auth)))throw new Error();
+        if (command.op==='host_exchange' && ['session.bind','history.page','sync.pull','sync.snapshot','state.read'].includes(command.exchange?.op))
+          socket.setTimeout(100000);
         const body=command.op==='hello'?hello:command.op==='host_exchange'?await host.exchange(peer,command.exchange):null;
         if(!body||body!==hello&&!command.exchange.route?.import&&(!row(body)||!validReply(body)))throw new Error();
         const data=Buffer.from(JSON.stringify({status:'ok',body}));
