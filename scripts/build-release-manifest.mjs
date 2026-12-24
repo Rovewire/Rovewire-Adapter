@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFi
 import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { sha256 } from './archive.mjs';
-import { ADAPTER_VERSION_RE, filename, ids } from './validate-contracts.mjs';
+import { ADAPTER_VERSION_RE, RELEASE_VERSION_RE, filename, ids } from './validate-contracts.mjs';
 
 export const REPOSITORY = 'Rovewire/Rovewire-Adapter';
 const KINDS = new Set([
@@ -62,7 +62,11 @@ export function buildReleaseManifest({
 }) {
   assert.ok(typeof repository === 'string' && repository.includes('/'), 'repository must be owner/name');
   assert.ok(typeof releaseVersion === 'string' && releaseVersion, 'releaseVersion is required');
-  assert.match(adapterVersion, ADAPTER_VERSION_RE, 'adapterVersion must be X.Y.Z');
+  assert.match(releaseVersion, RELEASE_VERSION_RE,
+    'releaseVersion must have six numeric components of 1-6 digits each');
+  assert.match(adapterVersion, ADAPTER_VERSION_RE,
+    'adapterVersion must have 1-6 numeric components of 1-6 digits each');
+  assert.equal(adapterVersion, releaseVersion, 'adapterVersion must equal releaseVersion');
   assert.ok(typeof commit === 'string' && commit.length > 0, 'commit is required');
   assert.ok(typeof createdAt === 'string' && createdAt, 'createdAt is required');
   assert.ok(Array.isArray(packages), 'packages array is required');
@@ -117,7 +121,7 @@ export function verifySha256Sums(dir) {
 export function localDirByTag(manifest, { assetsDir, updatesDir }) {
   const map = {};
   for (const pkg of manifest.packages) {
-    if (pkg.release_tag === 'adapters-v' + manifest.adapter_version) {
+    if (pkg.release_tag === 'v' + manifest.release_version) {
       if (assetsDir) map[pkg.release_tag] = assetsDir;
     } else if (pkg.release_tag.startsWith('adapter-') || pkg.release_tag === 'adapter-index-v1') {
       if (updatesDir) map[pkg.release_tag] = updatesDir;
@@ -139,14 +143,18 @@ export function stageReleaseAssets({
 }) {
   mkdirSync(assetsDir, { recursive: true });
   assert.deepEqual(readdirSync(assetsDir), [], 'assetsDir must be empty: ' + assetsDir);
-  const aggregateTag = 'adapters-v' + adapterVersion;
+  assert.match(adapterVersion, ADAPTER_VERSION_RE,
+    'adapterVersion must have 1-6 numeric components of 1-6 digits each');
+  assert.match(releaseVersion, RELEASE_VERSION_RE,
+    'releaseVersion must have six numeric components of 1-6 digits each');
+  assert.equal(adapterVersion, releaseVersion, 'adapterVersion must equal releaseVersion');
+  const aggregateTag = 'v' + releaseVersion;
 
-  const adapterNames = ids.map(id => filename(id, adapterVersion));
+  const adapterNames = ids.map(id => filename(id, releaseVersion));
   for (const name of adapterNames) {
     copyFileSync(join(freshDir, name), join(assetsDir, name));
   }
-  const integrationName = basename(integrationZip);
-  assert.equal(integrationName, 'rovewire-integration-v0.0.1.zip', 'Unexpected integration archive name');
+  const integrationName = 'rovewire-integration-v' + releaseVersion + '.zip';
   copyFileSync(integrationZip, join(assetsDir, integrationName));
   copyFileSync(join(freshDir, 'catalog.json'), join(assetsDir, 'catalog.json'));
   for (const name of ['CHANGELOG.md', 'CHANGELOG.zh-CN.md']) {
@@ -165,7 +173,7 @@ export function stageReleaseAssets({
       filePath: join(assetsDir, name),
       kind: 'adapter',
       agentId: id,
-      version: adapterVersion,
+      version: releaseVersion,
       releaseTag: aggregateTag,
       url: releaseUrl(aggregateTag, name),
     }));
@@ -173,21 +181,21 @@ export function stageReleaseAssets({
   packages.push(packageEntry({
     filePath: join(assetsDir, integrationName),
     kind: 'integration',
-    version: adapterVersion,
+    version: releaseVersion,
     releaseTag: aggregateTag,
     url: releaseUrl(aggregateTag, integrationName),
   }));
   packages.push(packageEntry({
     filePath: join(assetsDir, 'catalog.json'),
     kind: 'catalog',
-    version: adapterVersion,
+    version: releaseVersion,
     releaseTag: aggregateTag,
     url: releaseUrl(aggregateTag, 'catalog.json'),
   }));
   packages.push(packageEntry({
     filePath: join(assetsDir, 'SHA256SUMS.txt'),
     kind: 'checksums',
-    version: adapterVersion,
+    version: releaseVersion,
     releaseTag: aggregateTag,
     url: releaseUrl(aggregateTag, 'SHA256SUMS.txt'),
   }));
@@ -195,7 +203,7 @@ export function stageReleaseAssets({
     packages.push(packageEntry({
       filePath: join(assetsDir, name),
       kind: 'changelog',
-      version: adapterVersion,
+      version: releaseVersion,
       releaseTag: aggregateTag,
       url: releaseUrl(aggregateTag, name),
     }));
@@ -207,7 +215,7 @@ export function stageReleaseAssets({
       filePath: join(updatesDir, name),
       kind: 'adapter',
       agentId: id,
-      version: adapterVersion,
+      version: releaseVersion,
       releaseTag: tag,
       url: releaseUrl(tag, name),
     }));
@@ -215,7 +223,7 @@ export function stageReleaseAssets({
   packages.push(packageEntry({
     filePath: join(updatesDir, 'index.json'),
     kind: 'update-index',
-    version: adapterVersion,
+    version: releaseVersion,
     releaseTag: 'adapter-index-v1',
     url: releaseUrl('adapter-index-v1', 'index.json'),
   }));

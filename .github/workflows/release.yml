@@ -9,7 +9,7 @@ on:
         default: true
         required: false
       adapter_version_override:
-        description: 'Optional three-part adapter version override for dry-run test builds only, for example 26.1224.99.'
+        description: 'Optional complete six-part release version override for dry-run test builds only, for example 0.0.1.26.1224.99.'
         type: string
         default: ''
         required: false
@@ -81,7 +81,7 @@ jobs:
           ].join('\n'));
 
           const targetTags = [
-            'adapters-v' + v.adapterVersion,
+            'v' + v.releaseVersion,
             ...ids.map(id => 'adapter-' + id + '-v' + v.adapterVersion),
           ];
           for (const tag of targetTags) {
@@ -105,6 +105,7 @@ jobs:
         env:
           ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
           RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+          ROVEWIRE_RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
           BRANCH: ${{ steps.version.outputs.branch }}
           DRY_RUN: ${{ steps.version.outputs.dry_run }}
           FRESH_DIST: ${{ runner.temp }}/fresh-dist-${{ github.run_id }}-${{ github.run_attempt }}
@@ -114,6 +115,7 @@ jobs:
           mkdir -p "$FRESH_DIST"
           node scripts/bump-version.mjs --adapter-version "$ADAPTER_VERSION"
           export ROVEWIRE_ADAPTER_VERSION="$ADAPTER_VERSION"
+          export ROVEWIRE_RELEASE_VERSION="$RELEASE_VERSION"
           for id in codex claude-code antigravity dsh pi; do
             node scripts/build-adapter.mjs --adapter "$id" --platform windows --arch x64 --out "$FRESH_DIST"
           done
@@ -141,6 +143,7 @@ jobs:
         shell: bash
         env:
           ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          ROVEWIRE_RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
         run: |
           set -euo pipefail
           node scripts/validate-contracts.mjs
@@ -181,13 +184,15 @@ jobs:
       - name: Build integration archive
         shell: bash
         env:
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
           ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          ROVEWIRE_RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
         run: |
           set -euo pipefail
           node scripts/build-integration.mjs
           node --input-type=module -e "import assert from 'node:assert/strict'; import fs from 'node:fs'; assert.equal(JSON.parse(fs.readFileSync('packages/common/package.json', 'utf8')).version, '0.0.1');"
           mkdir -p "$RUNNER_TEMP/aggregate-assets"
-          cp dist/rovewire-integration-v0.0.1.zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v0.0.1.zip"
+          cp dist/rovewire-integration-v0.0.1.zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v$RELEASE_VERSION.zip"
           if [ -n "$(git status --porcelain)" ]; then
             git status --porcelain
             exit 1
@@ -201,6 +206,7 @@ jobs:
           DRY_RUN: ${{ steps.version.outputs.dry_run }}
           ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
           ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          ROVEWIRE_RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
           FRESH_DIST: ${{ steps.prepare.outputs.fresh_dist }}
         run: |
           set -euo pipefail
@@ -262,7 +268,7 @@ jobs:
             --assets-dir "$RELEASE_ASSETS" \
             --fresh-dir "$FRESH_DIST" \
             --updates-dir "$UPDATES_OUT" \
-            --integration-zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v0.0.1.zip" \
+            --integration-zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v$RELEASE_VERSION.zip" \
             --notes-dir "$NOTES_DIR" \
             --release-version "$RELEASE_VERSION" \
             --adapter-version "$ADAPTER_VERSION" \
@@ -290,6 +296,7 @@ jobs:
         shell: bash
         env:
           ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
           UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
           NOTES_DIR: ${{ steps.notes.outputs.notes_dir }}
           RELEASE_ASSETS: ${{ steps.notes.outputs.release_assets }}
@@ -300,18 +307,18 @@ jobs:
             gh release create "adapter-$id-v$ADAPTER_VERSION" \
               --repo Rovewire/Rovewire-Adapter \
               --draft --latest=false --target "$COMMIT" \
-              --title "Adapter $id $ADAPTER_VERSION" \
+              --title "$id-$RELEASE_VERSION" \
               --notes-file "$NOTES_DIR/release-notes.md" \
               "$UPDATES_OUT/$id-windows-x64-v$ADAPTER_VERSION.zip"
           done
-          AGG_TAG="adapters-v$ADAPTER_VERSION"
+          AGG_TAG="v$RELEASE_VERSION"
           AGG_FILES=(
-            "$RELEASE_ASSETS/codex-windows-x64-v$ADAPTER_VERSION.zip"
-            "$RELEASE_ASSETS/claude-code-windows-x64-v$ADAPTER_VERSION.zip"
-            "$RELEASE_ASSETS/antigravity-windows-x64-v$ADAPTER_VERSION.zip"
-            "$RELEASE_ASSETS/dsh-windows-x64-v$ADAPTER_VERSION.zip"
-            "$RELEASE_ASSETS/pi-windows-x64-v$ADAPTER_VERSION.zip"
-            "$RELEASE_ASSETS/rovewire-integration-v0.0.1.zip"
+            "$RELEASE_ASSETS/codex-windows-x64-v$RELEASE_VERSION.zip"
+            "$RELEASE_ASSETS/claude-code-windows-x64-v$RELEASE_VERSION.zip"
+            "$RELEASE_ASSETS/antigravity-windows-x64-v$RELEASE_VERSION.zip"
+            "$RELEASE_ASSETS/dsh-windows-x64-v$RELEASE_VERSION.zip"
+            "$RELEASE_ASSETS/pi-windows-x64-v$RELEASE_VERSION.zip"
+            "$RELEASE_ASSETS/rovewire-integration-v$RELEASE_VERSION.zip"
             "$RELEASE_ASSETS/catalog.json"
             "$RELEASE_ASSETS/release-manifest.json"
             "$RELEASE_ASSETS/SHA256SUMS.txt"
@@ -321,7 +328,7 @@ jobs:
           gh release create "$AGG_TAG" \
             --repo Rovewire/Rovewire-Adapter \
             --draft --latest=false --target "$COMMIT" \
-            --title "Rovewire Adapters $ADAPTER_VERSION" \
+            --title "$RELEASE_VERSION" \
             --notes-file "$NOTES_DIR/release-notes.md" \
             "${AGG_FILES[@]}"
 
@@ -330,6 +337,7 @@ jobs:
         shell: bash
         env:
           ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
           UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
           RELEASE_ASSETS: ${{ steps.notes.outputs.release_assets }}
         run: |
@@ -337,7 +345,7 @@ jobs:
           VBASE="$RUNNER_TEMP/verify-downloads"
           rm -rf "$VBASE"
           mkdir -p "$VBASE"
-          AGG_TAG="adapters-v$ADAPTER_VERSION"
+          AGG_TAG="v$RELEASE_VERSION"
           mkdir -p "$VBASE/$AGG_TAG"
           gh release download "$AGG_TAG" --repo Rovewire/Rovewire-Adapter --dir "$VBASE/$AGG_TAG"
           args=(verify --manifest "$RELEASE_ASSETS/release-manifest.json" "--tag-dir" "$AGG_TAG=$VBASE/$AGG_TAG")
@@ -356,12 +364,13 @@ jobs:
         shell: bash
         env:
           ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
         run: |
           set -euo pipefail
           for id in codex claude-code antigravity dsh pi; do
             gh release edit "adapter-$id-v$ADAPTER_VERSION" --repo Rovewire/Rovewire-Adapter --draft=false --latest=false
           done
-          gh release edit "adapters-v$ADAPTER_VERSION" --repo Rovewire/Rovewire-Adapter --draft=false
+          gh release edit "v$RELEASE_VERSION" --repo Rovewire/Rovewire-Adapter --draft=false
 
       - name: Publish fixed adapter-index-v1 update index last
         if: steps.version.outputs.dry_run == 'false'
@@ -404,8 +413,18 @@ jobs:
           ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
         run: |
           set -uo pipefail
-          gh pr create --repo Rovewire/Rovewire-Adapter \
+          COMPARE_URL="https://github.com/Rovewire/Rovewire-Adapter/compare/main...$BRANCH?expand=1"
+          if PR_URL=$(gh pr create --repo Rovewire/Rovewire-Adapter \
             --base main --head "$BRANCH" \
             --title "chore(release): sync adapter versions for $RELEASE_VERSION" \
-            --body "Bumps the five adapter package and manifest versions to $ADAPTER_VERSION, refreshes catalog.json, and records last_release_version in release.config.json. Merge this PR so main carries the latest released adapter_version and catalog." \
-            || echo "::warning::Could not open the release sync PR automatically; merge $BRANCH into main manually."
+            --body "Bumps the five adapter package and manifest versions to $RELEASE_VERSION (the complete six-part release version), refreshes catalog.json, and records last_release_version in release.config.json. Merge this PR so main carries the latest released adapter version and catalog."); then
+            echo "Release sync PR: $PR_URL"
+            echo "Release sync PR: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Could not open the release sync PR automatically; merge $BRANCH into main manually: $COMPARE_URL"
+            {
+              echo "Could not open the release sync PR automatically."
+              echo "Open a compare view and merge $BRANCH into main manually: $COMPARE_URL"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi

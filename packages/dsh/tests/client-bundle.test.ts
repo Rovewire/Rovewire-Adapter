@@ -327,13 +327,13 @@ test('Connect opens management without requiring a local workspace or session', 
 });
 
 
-test('the local plugin exposes the browser bundle and uses a three-part numeric version', async () => {
+test('the local plugin exposes the browser bundle and uses 1-6 numeric version components', async () => {
   const manifest = JSON.parse(await text('package.json')) as {
     version: string;
     files: string[];
     exports: Record<string, string>;
   };
-  assert.match(manifest.version, /^[0-9]{1,6}(\.[0-9]{1,6}){2}$/);
+  assert.match(manifest.version, /^[0-9]{1,6}(\.[0-9]{1,6}){0,5}$/);
   assert.ok(manifest.files.includes('client.js'));
   assert.ok(manifest.files.includes('dist'));
   assert.equal(manifest.exports['./client'], './client.js');

@@ -2,18 +2,44 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { inspect, pack } from './archive.mjs';
-import { adapterVersion, filename, ids, json, readAdapter, releaseURL, root, validateAdapter, validateCatalog, validateDiscovery } from './validate-contracts.mjs';
+import {
+  adapterVersion,
+  filename,
+  ids,
+  json,
+  readAdapter,
+  releaseURL,
+  releaseVersion,
+  root,
+  validateAdapter,
+  validateCatalog,
+  validateDiscovery,
+} from './validate-contracts.mjs';
 
 const discovery = id => json(join(root, 'packages', id, 'discovery.json'));
 const catalog = () => json(join(root, 'catalog.json'));
+const frozenUrlOptions = () => ({ urlFor: id => releaseURL(id, readAdapter(id).version) });
+const VERSION_ENV = ['ROVEWIRE_ADAPTER_VERSION', 'ROVEWIRE_RELEASE_VERSION'];
+const SIX = '0.0.1.26.1224.1';
+
+function clearVersionEnv(t) {
+  const saved = Object.fromEntries(VERSION_ENV.map(key => [key, process.env[key]]));
+  for (const key of VERSION_ENV) delete process.env[key];
+  t.after(() => {
+    for (const key of VERSION_ENV) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+}
 
 test('all release manifests, discovery sources and catalog targets agree', () => {
   for (const id of ids) {
-    assert.equal(readAdapter(id).entry,'launch.mjs');
+    assert.equal(readAdapter(id).entry, 'launch.mjs');
     validateDiscovery(id, discovery(id));
     readAdapter(id);
   }
-  validateCatalog(catalog());
+  validateCatalog(catalog(), frozenUrlOptions());
 });
 
 function rejectRule(id, change) {
@@ -51,7 +77,7 @@ test('agent identity evidence and exclusions cannot be weakened', () => {
 
 test('reject inconsistent versions, target IDs, qualifications, paths and downloads', () => {
   const adapter = readAdapter('pi');
-  for (const patch of [{ entry: '../entry' }, { version: '1' }, { agent_id: 'dsh' },
+  for (const patch of [{ entry: '../entry' }, { version: '1.0.0.0.0.0.0' }, { agent_id: 'dsh' },
     { protocol_revision: 2 }, { launch_contract: 2 }, { command: 'run' }]) {
     assert.throws(() => validateAdapter('pi', { ...adapter, ...patch }));
   }
@@ -59,12 +85,12 @@ test('reject inconsistent versions, target IDs, qualifications, paths and downlo
     { format: 'tar' }, { url: 'https://example.org/other.zip' }, { entry: 'dist/index.js' }]) {
     const data = catalog();
     Object.assign(data.adapters.pi.artifacts[0], patch);
-    assert.throws(() => validateCatalog(data));
+    assert.throws(() => validateCatalog(data, frozenUrlOptions()));
   }
   for (const status of ['approved', 'release_qualified']) {
     const data = catalog();
     data.adapters.dsh.qualification = { status, supported_installations: [] };
-    assert.throws(() => validateCatalog(data));
+    assert.throws(() => validateCatalog(data, frozenUrlOptions()));
   }
 });
 
@@ -90,35 +116,86 @@ test('ZIP verification rejects unsafe members before extraction', () => {
   }
 });
 
-test('filename and releaseURL accept explicit versions and env override safely', t => {
-  assert.equal(filename('pi', '26.1224.1'), 'pi-windows-x64-v26.1224.1.zip');
-  assert.equal(releaseURL('pi', '26.0105.1'),
-    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v26.0105.1/pi-windows-x64-v26.0105.1.zip');
-  const previous = process.env.ROVEWIRE_ADAPTER_VERSION;
-  t.after(() => {
-    if (previous === undefined) delete process.env.ROVEWIRE_ADAPTER_VERSION;
-    else process.env.ROVEWIRE_ADAPTER_VERSION = previous;
-  });
-  try {
-    process.env.ROVEWIRE_ADAPTER_VERSION = '26.0105.1';
-    assert.equal(adapterVersion(), '26.0105.1');
-    assert.equal(filename('dsh'), 'dsh-windows-x64-v26.0105.1.zip');
-    assert.equal(releaseURL('dsh'),
-      'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v26.0105.1/dsh-windows-x64-v26.0105.1.zip');
-    process.env.ROVEWIRE_ADAPTER_VERSION = '26.0105';
-    assert.throws(() => adapterVersion());
-  } finally {
-    if (previous === undefined) delete process.env.ROVEWIRE_ADAPTER_VERSION;
-    else process.env.ROVEWIRE_ADAPTER_VERSION = previous;
+test('filename and releaseURL resolve checked-in versions by default and use six-part release URLs via either env', t => {
+  clearVersionEnv(t);
+
+  assert.equal(filename('pi', SIX), 'pi-windows-x64-v' + SIX + '.zip');
+  assert.equal(releaseURL('pi', SIX),
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip');
+  const checkedIn = readAdapter('pi').version;
+  assert.equal(filename('pi'), 'pi-windows-x64-v' + checkedIn + '.zip');
+  assert.equal(releaseURL('pi'), releaseURL('pi', checkedIn));
+  assert.equal(releaseURL('pi', '0.0.1'),
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v0.0.1/pi-windows-x64-v0.0.1.zip');
+
+  process.env.ROVEWIRE_ADAPTER_VERSION = SIX;
+  assert.equal(adapterVersion(), SIX);
+  assert.equal(releaseVersion(), undefined);
+  assert.equal(filename('pi'), 'pi-windows-x64-v' + SIX + '.zip');
+  assert.equal(releaseURL('pi'),
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip');
+
+  delete process.env.ROVEWIRE_ADAPTER_VERSION;
+  process.env.ROVEWIRE_RELEASE_VERSION = SIX;
+  assert.equal(adapterVersion(), SIX);
+  assert.equal(releaseVersion(), SIX);
+  assert.equal(filename('pi'), 'pi-windows-x64-v' + SIX + '.zip');
+  assert.equal(releaseURL('pi'),
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip');
+
+  process.env.ROVEWIRE_ADAPTER_VERSION = SIX;
+  assert.equal(adapterVersion(), SIX);
+  assert.equal(releaseURL('pi'), releaseURL('pi', SIX));
+  // An explicit baseline version still resolves to the frozen development URL.
+  assert.equal(releaseURL('pi', '0.0.1'),
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v0.0.1/pi-windows-x64-v0.0.1.zip');
+
+  process.env.ROVEWIRE_ADAPTER_VERSION = '26.1224.1';
+  assert.throws(() => adapterVersion(), /must match/);
+  delete process.env.ROVEWIRE_RELEASE_VERSION;
+  process.env.ROVEWIRE_ADAPTER_VERSION = '26.0105';
+  assert.equal(adapterVersion(), '26.0105');
+  process.env.ROVEWIRE_ADAPTER_VERSION = '26.0000000.1';
+  assert.throws(() => adapterVersion());
+  process.env.ROVEWIRE_ADAPTER_VERSION = '26.0105.1.1.1.1.1';
+  assert.throws(() => adapterVersion());
+  process.env.ROVEWIRE_ADAPTER_VERSION = SIX;
+  process.env.ROVEWIRE_RELEASE_VERSION = '26.1224.1';
+  assert.throws(() => releaseURL('pi'));
+});
+
+test('catalog schema and validation accept legacy and six-part official URLs only', t => {
+  clearVersionEnv(t);
+  const legacy = catalog();
+  validateCatalog(legacy, frozenUrlOptions());
+
+  const six = catalog();
+  for (const id of ids) six.adapters[id].artifacts[0].url = releaseURL(id, SIX);
+  validateCatalog(six, { urlFor: id => releaseURL(id, SIX) });
+
+  for (const badUrl of [
+    'https://example.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip',
+    'https://github.com/Other/Repo/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip',
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip/extra',
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.0000000.1/pi-windows-x64-v0.0.1.26.0000000.1.zip',
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-linux-x64-v' + SIX + '.zip',
+    'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v0.0.1/pi-windows-x64-v0.0.1.zip.evil',
+  ]) {
+    const data = catalog();
+    data.adapters.pi.artifacts[0].url = badUrl;
+    assert.throws(() => validateCatalog(data, { urlFor: () => badUrl }));
   }
 });
 
-test('adapter schema accepts leading-zero components and catalog version must match adapter', () => {
+test('adapter schema accepts 1-6 numeric components and catalog version must match adapter', () => {
   const base = readAdapter('pi');
-  validateAdapter('pi', { ...base, version: '26.0105.1' });
-  validateAdapter('pi', { ...base, version: '26.1224.1' });
-  assert.throws(() => validateAdapter('pi', { ...base, version: '26.0000000.1' }));
+  validateAdapter('pi', { ...base, version: '0.0.1' });
+  validateAdapter('pi', { ...base, version: '1.2' });
+  validateAdapter('pi', { ...base, version: '0.0.1.26' });
+  validateAdapter('pi', { ...base, version: SIX });
+  assert.throws(() => validateAdapter('pi', { ...base, version: '0.0.1.26.0000000.1' }));
+  assert.throws(() => validateAdapter('pi', { ...base, version: '0.0.1.26.1224.1.1' }));
   const data = catalog();
   data.catalog_version = data.catalog_version === '9.9.9' ? '8.8.8' : '9.9.9';
-  assert.throws(() => validateCatalog(data));
+  assert.throws(() => validateCatalog(data, frozenUrlOptions()));
 });
