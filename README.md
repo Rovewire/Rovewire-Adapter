@@ -62,3 +62,42 @@ Run `node scripts/build-integration.mjs` from a clean checkout to produce and ve
 The Gateway authenticates every local connector and negotiates `host_session_v1_r3` (`method: "host_exchange"`, `revision: 3`). Capability routing is driven strictly by each installation's declared `Manifest` rather than host names. Device file transfer and per-session grants remain separate from message admission, and native host permissions remain authoritative.
 
 See [local acceptance](docs/acceptance.md) for isolated real-host runs. This repository and all first-party packages are licensed under [Apache-2.0](LICENSE).
+
+## Automated releases (.github/workflows/release.yml)
+
+Releases are built and verified by `release.yml` on `ubuntu-24.04` with Node 24. Ordinary pull requests keep the checked-in `0.0.1` adapter manifests and `catalog.json` unchanged so `common.yml` frozen-artifact comparisons continue to pass; version bumps happen only inside the release workflow on a dedicated branch.
+
+### How to trigger a release
+
+- **Manual dry run (default):** In GitHub go to **Actions > Release adapters > Run workflow**, leave `dry_run` set to `true`, and optionally set `adapter_version_override` (for example `26.1224.99`). The override is accepted **only** for dry runs. A dry run builds, tests, signs (with an in-memory ephemeral Ed25519 key if `ADAPTER_INDEX_SIGNING_KEY` is unavailable), verifies hashes, and uploads a workflow artifact named `release-dry-run-<release_version>`. It **never** creates GitHub Releases, pushes branches or tags, or runs `gh release` write commands.
+- **Production release:** Run the same workflow manually with `dry_run=false`. Production runs push the release branch and publish GitHub Releases, and require the `ADAPTER_INDEX_SIGNING_KEY` secret whose public SPKI SHA-256 fingerprint matches `8547649765aaac7b4a39cd2117e1b557e99297179acd4f3115cc2f38947c4917` (`keys/adapter-index-public.pem`).
+- **Config push dry run:** Pushing a change to `release.config.json` on `main` runs the workflow automatically, and the push trigger is always forced to `dry_run=true`.
+- **Approval gate:** In repository **Settings > Environments**, create an environment named `release` and add **Required reviewers** (and restrict deployment branches to `main` if desired). Every run uses `environment: release`, so reviewers must approve the job before signing or publishing steps can use environment secrets.
+
+### Versions and tags
+
+`release.config.json` holds `{"base_version": "0.0.1", "notes": ""}`. Edit `base_version` manually only when positions 1–3 should change. The workflow computes the remaining three segments from the current date in `Asia/Shanghai` and existing remote tags, and records `last_release_version` in `release.config.json` on the release branch.
+
+- `release_version` = `<base_version>.<YY>.<MMDD>.<N>`, for example `0.0.1.26.1224.1` on 2026-12-24.
+- `adapter_version` is the last three segments, for example `26.1224.1` (always `X.Y.Z`, with leading zeroes preserved in `MMDD` such as `26.0105.1`). It is never computed by stripping a hardcoded `0.0.1.` prefix, so changing `base_version` to `1.2.3` yields `1.2.3.26.1224.1` and `26.1224.1`.
+- The second release on the same Shanghai day uses `0.0.1.26.1224.2` / `26.1224.2`; the next day resets `N` to 1 (`0.0.1.26.1225.1` / `26.1225.1`). `N` is `max(existing N for that YY.MMDD) + 1` over remote tags (counting maximum suffix numbers, never tag counts), matching both `.YY.MMDD.N` and `vYY.MMDD.N` suffixes.
+
+Release tags:
+
+| Tag | Purpose |
+| --- | --- |
+| `adapters-v<adapter_version>` | Aggregate initial-install release (5 fresh adapter ZIPs, integration ZIP, `catalog.json`, `release-manifest.json`, `SHA256SUMS.txt`, bilingual changelogs). Immutable once public. |
+| `adapter-<id>-v<adapter_version>` | Per-adapter online update release holding that adapter's update ZIP. |
+| `adapter-index-v1` | Fixed, public (non-draft) pointer release holding signed `index.json`. Updated **last**, after all versioned assets are public, and never used as the previous-release tag for release notes. |
+
+### Why version bumps use a release branch and a PR back to main
+
+`scripts/build-integration.mjs` refuses a dirty git tree and embeds the current `HEAD` commit SHA into `integration.json`, and `scripts/build-updates.mjs` requires ZIP-embedded `adapter.json` to match the checked-in manifest. The workflow therefore bumps the five `package.json` / `adapter.json` pairs, regenerates `catalog.json` (whose `catalog_version` and artifact URLs/digests match the new adapter version), and commits those files on `release/v<release_version>`. It never pushes to `main` directly (respecting branch protection) and never force-pushes or pushes tags. When `dry_run=false` it pushes `release/v<release_version>` and opens a pull request titled `chore(release): sync adapter versions for <release_version>` back to `main`; merge that PR so `main` carries the latest `adapter_version` and `catalog.json` (or enable auto-merge on the PR if repository rules allow).
+
+### Bilingual notes, manifest, and verification rules
+
+- Release notes are grouped from Conventional Commits (`feat`, `fix`, `perf`, `docs`, and others). The Chinese summary calls **GitHub Models** (`POST https://models.github.ai/inference/chat/completions`, default model `openai/gpt-4o-mini`, overridable with `RELEASE_NOTES_MODEL`) using the built-in `GITHUB_TOKEN` and workflow permission `models: read`. If no token is available, the model errors, times out (60 s), or returns empty content, generation logs a warning and falls back to rule-based Chinese sections (`## 新功能`, `## 问题修复`, `## 其他改动`) without failing the release.
+- The release page body (`release-notes.md`) shows `## 中文更新说明` followed by a collapsible `<details>` block with the full English list. `CHANGELOG.md` and `CHANGELOG.zh-CN.md` are attached as flat release assets and are **never auto-committed to main** (avoiding recursive workflow triggers and branch-protection conflicts).
+- `release-manifest.json` (`schema_version: 1`) has top-level `repository`, `release_version`, `adapter_version`, `commit`, and `created_at`. Its `packages` array lists **all release assets across their target `release_tag` values** (aggregate assets, per-adapter update ZIPs on `adapter-<id>-v<adapter_version>`, and `index.json` on `adapter-index-v1`) with `name`, `kind`, `agent_id`, `os`, `arch`, `version`, `size_bytes`, `sha256`, `release_tag`, and `url`. Verification groups entries by `release_tag` and downloads each tag's assets to check `size_bytes` and `sha256`. The manifest never contains its own hash.
+- `SHA256SUMS.txt` follows a non-circular rule: it lists the SHA-256 and file name of every staged payload file (5 fresh adapter ZIPs, integration ZIP, `catalog.json`, and both changelogs) **except `SHA256SUMS.txt` itself and `release-manifest.json`**. After writing `SHA256SUMS.txt`, the manifest records its checksum entry under `kind: 'checksums'`.
+- Production publishing builds the 5 per-adapter releases and 1 aggregate release as **drafts**, downloads their assets back via `gh release download`, verifies every `sha256` and `size_bytes` against `release-manifest.json`, and only then marks all six non-draft. Finally it backs up any previous `adapter-index-v1` `index.json`, uploads the new `index.json` with `--clobber` to that public non-draft release, verifies the uploaded index, and opens the sync PR back to `main`.

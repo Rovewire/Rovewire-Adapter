@@ -6,10 +6,21 @@ import { pathToFileURL } from 'node:url';
 
 export const root = join(import.meta.dirname, '..');
 export const ids = ['codex', 'claude-code', 'antigravity', 'dsh', 'pi'];
+export const ADAPTER_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){2}$/;
 export const json = file => JSON.parse(readFileSync(file, 'utf8'));
-export const filename = id => id + '-windows-x64-v0.0.1.zip';
-export const releaseURL = id =>
-  'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v0.0.1/' + filename(id);
+
+export function adapterVersion() {
+  const v = process.env.ROVEWIRE_ADAPTER_VERSION;
+  if (v) {
+    assert.match(v, ADAPTER_VERSION_RE, 'ROVEWIRE_ADAPTER_VERSION must be three numeric segments');
+    return v;
+  }
+  return json(join(root, 'packages', 'codex', 'adapter.json')).version || '0.0.1';
+}
+
+export const filename = (id, version = adapterVersion()) => id + '-windows-x64-v' + version + '.zip';
+export const releaseURL = (id, version = adapterVersion()) =>
+  'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v' + version + '/' + filename(id, version);
 
 const schemas = Object.fromEntries(['adapter', 'discovery', 'catalog'].map(name =>
   [name, json(join(root, 'schemas', name + '.schema.json'))]));
@@ -76,6 +87,7 @@ export function validateCatalog(catalog) {
     assert.equal(artifacts.length, 1);
     const [artifact] = artifacts;
     const adapter = readAdapter(id);
+    assert.equal(catalog.catalog_version, adapter.version);
     assert.deepEqual([artifact.os, artifact.arch, artifact.runtime_env, artifact.entry, artifact.url],
       [adapter.platform, adapter.arch, 'native', adapter.entry, releaseURL(id)], id);
     if (qualification.status === 'release_qualified') {

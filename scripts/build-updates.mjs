@@ -12,7 +12,7 @@ export function buildUpdates(source, releases, out, key) {
   const adapters = {};
   for (const [id, { version, notes }] of Object.entries(releases)) {
     assert.ok(ids.includes(id));
-    assert.match(version, /^(0|[1-9]\d{0,5})(\.(0|[1-9]\d{0,5})){2}$/);
+    assert.match(version, /^[0-9]{1,6}(\.[0-9]{1,6}){2}$/);
     assert.ok(typeof notes === 'string' && notes.trim() && notes.length <= 1000);
     const original = readFileSync(join(source, filename(id)));
     assert.equal(readFileSync(join(source, filename(id)+'.sha256'), 'utf8').trim(),
