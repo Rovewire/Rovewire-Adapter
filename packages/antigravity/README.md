@@ -30,8 +30,8 @@ workspace selection under local control.
 
 The caller owns authorization, writer exclusion, durable request tracking and
 R3 publication. This driver launches a private CLI process per turn. It sends
-one user event on stdin, disables slash command expansion and requests native
-review mode for this invocation. Native permission policies still apply.
+one user event on stdin, disables slash command expansion and inherits the native
+approval policy unless explicitly selected for the session. Native permission policies still apply.
 A tool that requires interactive approval can be denied in headless mode.
 
 Omit `conversationId` to start a conversation. For continuation, supply the
