@@ -16,14 +16,16 @@ test('bumpVersions updates five packages and preserves release config base_versi
     writeFileSync(join(p, 'adapter.json'), JSON.stringify({ agent_id: id, version: '0.0.1', entry: 'launch.mjs' }, null, 2) + '\n');
   }
   writeFileSync(join(dir, 'release.config.json'), '{\n  "base_version": "0.0.1",\n  "notes": "keep this note"\n}\n');
-  const r = bumpVersions({ dir, adapterVersion: '26.0105.1' });
+  const r = bumpVersions({ dir, adapterVersion: '0.0.1.26.0105.1' });
   assert.equal(r.releaseConfig.base_version, '0.0.1');
   assert.equal(r.releaseConfig.notes, 'keep this note');
-  assert.equal(r.releaseConfig.last_release_version, '26.0105.1');
+  assert.equal(r.releaseConfig.last_release_version, '0.0.1.26.0105.1');
   for (const id of ids) {
     const pkgText = readFileSync(join(dir, 'packages', id, 'package.json'), 'utf8');
-    assert.equal(pkgText, JSON.stringify({ name: '@test/' + id, version: '26.0105.1', private: true }, null, 2) + '\n');
-    assert.equal(JSON.parse(readFileSync(join(dir, 'packages', id, 'adapter.json'), 'utf8')).version, '26.0105.1');
+    assert.equal(pkgText, JSON.stringify({ name: '@test/' + id, version: '0.0.1.26.0105.1', private: true }, null, 2) + '\n');
+    assert.equal(JSON.parse(readFileSync(join(dir, 'packages', id, 'adapter.json'), 'utf8')).version, '0.0.1.26.0105.1');
   }
-  assert.throws(() => bumpVersions({ dir, adapterVersion: '26.1' }));
+  assert.throws(() => bumpVersions({ dir, adapterVersion: '0.0.1.26.0000000.1' }));
+  assert.throws(() => bumpVersions({ dir, adapterVersion: '0.0.1.26.0105.1.1' }));
+  assert.equal(bumpVersions({ dir, adapterVersion: '0.0.1' }).adapterVersion, '0.0.1');
 });

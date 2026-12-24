@@ -74,32 +74,58 @@ export function buildEnglishNotes({
   const groups = groupCommits(commits, { repository });
   const sections = [];
   for (const heading of HEADINGS) {
-    if (groups[heading]) sections.push(heading + '\n\n' + groups[heading].map(i => i.line).join('\n'));
+    if (groups[heading]) sections.push('### ' + heading.slice(3) + '\n\n' + groups[heading].map(i => i.line).join('\n'));
   }
-  const body = sections.length ? sections.join('\n\n') : '_No commits included._';
-  return '## ' + releaseVersion + '\n\n' + body;
+  return sections.length ? sections.join('\n\n') : '_No commits included._';
 }
 
 export function buildFallbackChineseNotes(groups) {
   const fill = items => items && items.length ? items.map(i => i.line).join('\n') : '- 无';
   const other = [...(groups['## Performance'] || []), ...(groups['## Documentation'] || []), ...(groups['## Other Changes'] || [])];
   return [
-    '## 新功能\n\n' + fill(groups['## Features']),
-    '## 问题修复\n\n' + fill(groups['## Bug Fixes']),
-    '## 其他改动\n\n' + fill(other),
+    '### 新功能\n\n' + fill(groups['## Features']),
+    '### 问题修复\n\n' + fill(groups['## Bug Fixes']),
+    '### 其他改动\n\n' + fill(other),
   ].join('\n\n');
 }
 
-export function formatReleaseBody({ zhBody, enBody }) {
-  return '## 中文更新说明\n\n' + zhBody.trim() +
-    '\n\n<details>\n<summary>English release notes (full commit list)</summary>\n\n' +
-    enBody.trim() + '\n\n</details>\n';
+export function releaseNoteSections({ zhBody, enBody }) {
+  return [
+    { id: 'release-notes-en', label: 'English', heading: 'English release notes', body: enBody.trim() },
+    { id: 'release-notes-zh', label: '简体中文', heading: '简体中文更新说明', body: zhBody.trim() },
+  ];
+}
+
+// Accepts an ordered sections array, { sections }, or { zhBody, enBody, extraSections }.
+// Each section is { id, label, heading, body }; new languages only need one extra section.
+export function formatReleaseBody(options) {
+  let sections;
+  if (Array.isArray(options)) {
+    sections = options;
+  } else if (Array.isArray(options?.sections)) {
+    sections = options.sections;
+  } else {
+    assert.ok(options && typeof options.zhBody === 'string' && typeof options.enBody === 'string',
+      'zhBody and enBody strings are required');
+    sections = [...releaseNoteSections(options), ...(options.extraSections || [])];
+  }
+  assert.ok(sections.length > 0, 'At least one release notes section is required');
+  for (const section of sections) {
+    assert.match(section.id, /^[a-z0-9-]+$/i, 'Section id must be a safe HTML anchor id');
+    assert.ok(section.label && section.heading && typeof section.body === 'string' && section.body.trim(),
+      'Section label, heading, and non-empty body are required');
+  }
+  const index = '**Languages / 语言：** ' +
+    sections.map(section => '[' + section.label + '](#' + section.id + ')').join(' · ');
+  const blocks = sections.map(section =>
+    '<a id="' + section.id + '"></a>\n## ' + section.heading + '\n\n' + section.body.trim());
+  return index + '\n\n' + blocks.join('\n\n') + '\n';
 }
 
 const SYSTEM_PROMPT = [
   '你是 Rovewire 产品的发版说明撰写助手。请将用户提供的英文 commit / PR 列表整理成面向最终用户的简体中文更新说明。',
   '要求：',
-  '1. 按「新功能」「问题修复」「改进与维护」组织小节，使用 Markdown 二级标题（例如 ## 新功能、## 问题修复、## 改进与维护），无内容的小节可省略。',
+  '1. 按「新功能」「问题修复」「改进与维护」组织小节，使用 Markdown 三级标题（例如 ### 新功能、### 问题修复、### 改进与维护），无内容的小节可省略。',
   '2. 将琐碎的 chore、格式化、测试、CI 调整合并成一条概括性说明，突出用户可感知的功能与修复。',
   '3. 保留关键条目的 PR 编号引用（如 #123）和必要的短哈希，严禁编造输入中没有的功能或修复。',
   '4. 只输出 Markdown 正文，不要输出寒暄、解释或代码围栏。',
@@ -112,6 +138,7 @@ export async function generateReleaseNotes({
   token = process.env.GITHUB_TOKEN,
   fetchImpl = globalThis.fetch,
   model = process.env.RELEASE_NOTES_MODEL || 'openai/gpt-4o-mini',
+  modelUrl = process.env.RELEASE_NOTES_MODEL_URL || MODEL_URL,
   warn = (...args) => console.warn(...args),
   timeoutMs = 60000,
 }) {
@@ -129,11 +156,12 @@ export async function generateReleaseNotes({
   }
 
   try {
-    const response = await fetchImpl(MODEL_URL, {
+    const response = await fetchImpl(modelUrl, {
       method: 'POST',
       headers: {
         Authorization: 'Bearer ' + token,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
       body: JSON.stringify({
         model,
@@ -149,7 +177,13 @@ export async function generateReleaseNotes({
       ? response.ok
       : response.status >= 200 && response.status < 300);
     if (!ok) throw new Error('GitHub Models returned HTTP ' + (response ? response.status : 'unknown'));
-    const data = await response.json();
+    const raw = await response.text();
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error('GitHub Models returned non-JSON response');
+    }
     const content = data?.choices?.[0]?.message?.content;
     if (typeof content !== 'string' || !content.trim()) throw new Error('GitHub Models returned empty content');
     return finish(content, 'model');
@@ -226,7 +260,7 @@ if (import.meta.main) {
   });
   const outDir = values['out-dir'];
   mkdirSync(outDir, { recursive: true });
-  writeFileSync(join(outDir, 'CHANGELOG.md'), '# Changelog\n\n' + result.enBody + '\n');
+  writeFileSync(join(outDir, 'CHANGELOG.md'), result.enBody + '\n');
   writeFileSync(join(outDir, 'CHANGELOG.zh-CN.md'), result.zhBody + '\n');
   writeFileSync(join(outDir, 'release-notes.md'), result.releaseBody);
   console.log(JSON.stringify({ source: result.source, outDir }));

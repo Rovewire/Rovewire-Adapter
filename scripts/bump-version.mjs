@@ -7,7 +7,8 @@ import { ADAPTER_VERSION_RE, ids, json, root } from './validate-contracts.mjs';
 const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
 
 export function bumpVersions({ dir = root, adapterVersion }) {
-  assert.match(adapterVersion, ADAPTER_VERSION_RE, 'adapterVersion must be three numeric segments (1-6 digits each)');
+  assert.match(adapterVersion, ADAPTER_VERSION_RE,
+    'adapterVersion must have 1-6 numeric components of 1-6 digits each');
   const changed = [];
   for (const id of ids) {
     const pkgPath = join(dir, 'packages', id, 'package.json');
@@ -29,8 +30,10 @@ export function bumpVersions({ dir = root, adapterVersion }) {
 
 if (import.meta.main) {
   const { values } = parseArgs({ options: { 'adapter-version': { type: 'string' } } });
-  const adapterVersion = values['adapter-version'] || process.env.ROVEWIRE_ADAPTER_VERSION;
-  assert.ok(adapterVersion, '--adapter-version or ROVEWIRE_ADAPTER_VERSION is required');
+  const adapterVersion = values['adapter-version'] || process.env.ROVEWIRE_ADAPTER_VERSION ||
+    process.env.ROVEWIRE_RELEASE_VERSION;
+  assert.ok(adapterVersion,
+    '--adapter-version, ROVEWIRE_ADAPTER_VERSION, or ROVEWIRE_RELEASE_VERSION is required');
   const result = bumpVersions({ dir: root, adapterVersion });
-  console.log('Updated ' + result.changed.length + ' files to adapter version ' + adapterVersion);
+  console.log('Updated ' + result.changed.length + ' files to release version ' + adapterVersion);
 }

@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 export const root = join(import.meta.dirname, '..');
-export const ADAPTER_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){2}$/;
+// Versions are unified on the complete numeric version. Components keep the
+// launcher-compatible 1-6 digit bound and versions allow 1-6 components.
+export const ADAPTER_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){0,5}$/;
+export const RELEASE_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){5}$/;
 
 // Accepts either git ls-remote --tags stdout or an array of tag names/refs.
 export function normalizeTags(remoteTags = []) {
@@ -48,14 +51,23 @@ export function deriveVersions({
   assert.match(baseVersion, /^\d+\.\d+\.\d+$/, 'baseVersion must be three numeric segments');
   const { yy, mmdd } = shanghaiParts(now);
   if (overrideAdapterVersion !== undefined && overrideAdapterVersion !== null && overrideAdapterVersion !== '') {
-    assert.match(overrideAdapterVersion, ADAPTER_VERSION_RE, 'overrideAdapterVersion must be X.Y.Z');
+    assert.match(overrideAdapterVersion, ADAPTER_VERSION_RE,
+      'overrideAdapterVersion must have 1-6 numeric components of 1-6 digits each');
+    // Accept a complete six-part release version or the legacy three-part
+    // suffix (composed after baseVersion). In both cases adapter_version is the
+    // complete release version, never a trailing fragment.
+    const releaseVersion = overrideAdapterVersion.split('.').length === 6
+      ? overrideAdapterVersion
+      : baseVersion + '.' + overrideAdapterVersion;
+    assert.match(releaseVersion, RELEASE_VERSION_RE,
+      'derived releaseVersion must have six numeric components of 1-6 digits each');
     return {
       baseVersion,
-      releaseVersion: baseVersion + '.' + overrideAdapterVersion,
-      adapterVersion: overrideAdapterVersion,
+      releaseVersion,
+      adapterVersion: releaseVersion,
       yy,
       mmdd,
-      n: Number(overrideAdapterVersion.split('.')[2]),
+      n: Number(releaseVersion.split('.')[5]),
     };
   }
   // Adapter tags end in v<YY>.<MMDD>.<N>; six-part tags end in .<YY>.<MMDD>.<N>.
@@ -66,11 +78,11 @@ export function deriveVersions({
     if (m) maxN = Math.max(maxN, Number(m[1]));
   }
   const n = maxN + 1;
-  const adapterVersion = yy + '.' + mmdd + '.' + n;
+  const releaseVersion = baseVersion + '.' + yy + '.' + mmdd + '.' + n;
   return {
     baseVersion,
-    releaseVersion: baseVersion + '.' + adapterVersion,
-    adapterVersion,
+    releaseVersion,
+    adapterVersion: releaseVersion,
     yy,
     mmdd,
     n,

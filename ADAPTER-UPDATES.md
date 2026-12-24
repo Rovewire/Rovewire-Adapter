@@ -1,9 +1,9 @@
 # Publishing Windows x64 adapter updates
 
 Automated releases normally run through [release.yml](.github/workflows/release.yml)
-(`Release adapters` in GitHub Actions). It computes the six-part release version
-and three-part `adapter_version`, bumps manifests on a release branch, rebuilds
-fresh initial-install ZIPs and `catalog.json`, runs the test gates, signs the
+(`Release adapters` in GitHub Actions). It computes the complete six-part release
+version and uses the same value for `adapter_version`, bumps manifests on a
+release branch, rebuilds fresh initial-install ZIPs and `catalog.json`, runs the test gates, signs the
 update index via stdin, builds and verifies draft releases, publishes them, and
 updates the fixed `adapter-index-v1` index **last** (see README.md under
 "Automated releases").
@@ -14,16 +14,17 @@ reviewed manual signing outside the release workflow. Use a trusted checkout,
 reviewed build inputs and the normal adapter build and smoke checks. Keep
 signing credentials outside the checkout and pass the private key on stdin.
 
-1. Bump package and manifest versions to the release `adapter_version`
-   (for example with `node scripts/bump-version.mjs --adapter-version 26.1224.1`)
+1. Bump package and manifest versions to the complete release version
+   (for example with `node scripts/bump-version.mjs --adapter-version 0.0.1.26.1224.1`)
    and regenerate `catalog.json`, committing on a release branch so the git tree
    is clean. For local unsigned test fixtures only, build the source ZIPs into a
    fresh source directory using scripts/build-adapter.mjs (it also writes the
    adjacent `.zip.sha256` sidecars).
 2. Prepare a release plan as JSON. Each key is an adapter ID. Each value contains
    a `version` string and plain-text `notes` (1 to 1000 characters). Include every
-   current offer. Use three decimal version components of one to six digits each;
-   leading zeroes in the date segment (such as `26.0105.1`) are allowed.
+   current offer. Use the complete six-part numeric version, with one to six
+   digits in each component and leading zeroes preserved (for example
+   `0.0.1.26.0105.1`); `adapter_version` equals that full version.
 3. For real signing, use the stdin wrapper so the private PEM never appears in
    shell arguments, process listings, or files:
    `ADAPTER_INDEX_SIGNING_KEY=... node scripts/sign-updates.mjs SOURCE_DIR PLAN_JSON NEW_OUTPUT_DIR`
@@ -36,8 +37,10 @@ signing credentials outside the checkout and pass the private key on stdin.
    --public-key-out <public.pem>` to generate a one-off keypair in memory and
    verify with `scripts/verify-index.mjs INDEX_JSON PUBLIC_PEM ZIP_DIR [FRESH_DIR]`.
 4. Verify and smoke-test each final ZIP. Upload each new
-   `<id>-windows-x64-v<version>.zip` to its own immutable GitHub release
-   tagged `adapter-<id>-v<version>`. Never reuse a published version for changed bytes.
+   `<id>-windows-x64-v<version>.zip` (where `<version>` is the complete six-part
+   version) to its own immutable GitHub release tagged
+   `adapter-<id>-v<version>` and titled `<id>-<version>`. Never reuse a published
+   version for changed bytes.
 5. Create draft releases, download assets back and verify SHA-256 digests, then
    make those releases public. **Last**, publish `index.json` under the stable
    `adapter-index-v1` release in Rovewire/Rovewire-Adapter as a public non-draft

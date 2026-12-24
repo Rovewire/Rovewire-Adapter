@@ -6,21 +6,46 @@ import { pathToFileURL } from 'node:url';
 
 export const root = join(import.meta.dirname, '..');
 export const ids = ['codex', 'claude-code', 'antigravity', 'dsh', 'pi'];
-export const ADAPTER_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){2}$/;
+export const ADAPTER_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){0,5}$/;
+export const RELEASE_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){5}$/;
 export const json = file => JSON.parse(readFileSync(file, 'utf8'));
 
 export function adapterVersion() {
-  const v = process.env.ROVEWIRE_ADAPTER_VERSION;
-  if (v) {
-    assert.match(v, ADAPTER_VERSION_RE, 'ROVEWIRE_ADAPTER_VERSION must be three numeric segments');
-    return v;
+  const adapter = process.env.ROVEWIRE_ADAPTER_VERSION;
+  const release = process.env.ROVEWIRE_RELEASE_VERSION;
+  if (adapter) {
+    assert.match(adapter, ADAPTER_VERSION_RE,
+      'ROVEWIRE_ADAPTER_VERSION must have 1-6 numeric components of 1-6 digits each');
   }
+  if (release) {
+    assert.match(release, RELEASE_VERSION_RE,
+      'ROVEWIRE_RELEASE_VERSION must have six numeric components of 1-6 digits each');
+  }
+  if (adapter && release) {
+    assert.equal(adapter, release, 'ROVEWIRE_ADAPTER_VERSION and ROVEWIRE_RELEASE_VERSION must match');
+  }
+  if (adapter) return adapter;
+  if (release) return release;
   return json(join(root, 'packages', 'codex', 'adapter.json')).version || '0.0.1';
 }
 
+export function releaseVersion() {
+  const v = process.env.ROVEWIRE_RELEASE_VERSION;
+  if (!v) return undefined;
+  assert.match(v, RELEASE_VERSION_RE, 'ROVEWIRE_RELEASE_VERSION must be six numeric segments');
+  return v;
+}
+
 export const filename = (id, version = adapterVersion()) => id + '-windows-x64-v' + version + '.zip';
-export const releaseURL = (id, version = adapterVersion()) =>
-  'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v' + version + '/' + filename(id, version);
+// Six-part versions are public release versions with immutable aggregate tags
+// v<version>. The checked-in 0.0.1 development baseline keeps its legacy
+// adapters-v0.0.1 URLs so ordinary PR builds still match frozen catalog.json.
+export const releaseURL = (id, version = adapterVersion()) => {
+  assert.match(version, ADAPTER_VERSION_RE,
+    'version must have 1-6 numeric components of 1-6 digits each');
+  const tag = RELEASE_VERSION_RE.test(version) ? 'v' + version : 'adapters-v' + version;
+  return 'https://github.com/Rovewire/Rovewire-Adapter/releases/download/' + tag + '/' + filename(id, version);
+};
 
 const schemas = Object.fromEntries(['adapter', 'discovery', 'catalog'].map(name =>
   [name, json(join(root, 'schemas', name + '.schema.json'))]));
@@ -80,7 +105,7 @@ export function readAdapter(id) {
   return adapter;
 }
 
-export function validateCatalog(catalog) {
+export function validateCatalog(catalog, { urlFor = id => releaseURL(id) } = {}) {
   assert.ok(matches(schemas.catalog, catalog), 'catalog schema');
   for (const id of ids) {
     const { artifacts, qualification } = catalog.adapters[id];
@@ -89,7 +114,7 @@ export function validateCatalog(catalog) {
     const adapter = readAdapter(id);
     assert.equal(catalog.catalog_version, adapter.version);
     assert.deepEqual([artifact.os, artifact.arch, artifact.runtime_env, artifact.entry, artifact.url],
-      [adapter.platform, adapter.arch, 'native', adapter.entry, releaseURL(id)], id);
+      [adapter.platform, adapter.arch, 'native', adapter.entry, urlFor(id)], id);
     if (qualification.status === 'release_qualified') {
       assert.ok(qualification.supported_installations.length, id + ': missing qualified installations');
     }
