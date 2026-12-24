@@ -13,6 +13,7 @@ import {
 
 export type RunTurn = (options: {
   executable: string; cwd: string; env: NodeJS.ProcessEnv; prompt: string;
+  permissionMode?: string; onPermissionMode?: (mode: string) => void;
   model?: string; conversationId?: string; signal: AbortSignal;
   onText: (delta: string) => void; onConversation: (id: string) => void;
 }) => Promise<{ conversationId: string; text: string; model?: string }>;
@@ -25,7 +26,33 @@ const maximumWriters = 4;
 const maximumText = 64 * 1024;
 const head = (s: Session) => alias(s.id, s.sequence);
 const occupancy = (s: Session) => s.uncertain ? 'external_unknown' : s.active ? 'managed_active' : 'detached_idle';
-const stateKinds = ['session.state', 'session.controls'];
+const stateKinds = ['session.state', 'session.controls', 'session.permissions'];
+
+function permissionItems(name: string) {
+  const modes = name === 'claude-code' ? [
+    ['manual', 'Manual', '由 Claude Code 判断哪些工具需要确认。'],
+    ['acceptEdits', 'Accept edits', '自动允许文件编辑，其他操作仍按宿主规则处理。'],
+    ['plan', 'Plan', '先调研和制定计划，限制修改。'],
+    ['dontAsk', "Don't ask", '拒绝需要询问的工具调用。'],
+    ['auto', 'Auto', '由宿主自动评估工具风险，需要宿主和账号支持。'],
+    ['bypassPermissions', 'Bypass permissions', '跳过工具权限确认，仅用于可信隔离环境。'],
+  ] : [
+    ['request-review', 'Request review', '按 Antigravity 的审核规则执行。'],
+    ['always-proceed', 'Always proceed', '跳过权限确认，仅用于可信环境。'],
+  ];
+  modes.unshift(['default', 'Host default', '清除本会话的选择，下一回合使用宿主默认设置，随后显示宿主报告的实际模式。']);
+  return modes.map(([id, label, description]) => ({ id, label, description, selectable: true }));
+}
+
+function permissions(s: Session) {
+  const preset_id = s.permissionMode ?? s.observedMode ?? 'default';
+  // The revision guards the session selection. Observing the inherited mode
+  // on the next turn changes the label but does not write a new selection.
+  const revision = s.permissionRevision ?? alias(s.id, s.permissionMode ?? 'default');
+  return { preset_id, revision, live: true,
+    sandbox: null, approval_policy: null, approvals_reviewer: null,
+    source: s.observedMode === preset_id ? 'effective' : s.permissionMode ? 'cached' : 'unknown' };
+}
 
 export class Host {
   readonly capabilities;
@@ -38,8 +65,9 @@ export class Host {
     const models = Boolean(install.models?.length);
     this.capabilities = manifest({
       host: install.host, version: install.version, adapter: '0.0.1', content: ['text'],
-      enabled: [...reads, 'session.create', 'message.submit', 'attempt.cancel', ...(models ? ['model.list','model.select'] : [])],
+      enabled: [...reads, 'permission.list', 'permission.select', 'session.create', 'message.submit', 'attempt.cancel', ...(models ? ['model.list','model.select'] : [])],
       features: { 'message.submit': lanes(), 'state.read': { kinds: models ? [...stateKinds,'session.model'] : stateKinds },
+        'permission.select': { scopes: ['session'] },
         'model.select': { scopes: ['session'] } },
     });
   }
@@ -164,12 +192,32 @@ export class Host {
         return { result: { receipt: receipt(x, 'completed'), scope_effect: 'session',
           current: current(), revision: current().revision } };
       });
+      if (op === 'permission.list') {
+        return { items: permissionItems(provider_id), current: permissions(session), has_more: false };
+      }
+      if (op === 'permission.select') return this.decide(peer, x, () => {
+        if (writer || session.uncertain) throw new Rejection('session_busy');
+        if (x.if_match?.entity_revision !== permissions(session).revision) throw new Rejection('stale_revision');
+        const id = row(body.selection) ? body.selection.preset_id : undefined;
+        if (body.scope !== 'session' || typeof id !== 'string' ||
+            !permissionItems(provider_id).some(item => item.id === id && item.selectable)) {
+          throw new Rejection('unsupported_semantics');
+        }
+        if (id === 'default') delete session.permissionMode;
+        else session.permissionMode = id;
+        delete session.observedMode;
+        session.permissionRevision = alias(session.id, peer, x.request_id, id);
+        this.journal.save(session);
+        const current = permissions(session);
+        return { result: { receipt: receipt(x, 'completed'), scope_effect: 'session',
+          current, revision: current.revision } };
+      });
       if (op === 'state.read') {
         if (Array.isArray(body.keys) && body.keys.some(key => !(this.capabilities.operations['state.read']?.kinds as string[]).includes(key))) {
           throw new Rejection('unsupported_capability');
         }
         const own = writer && writer.peer === peer && writable;
-        return status(this.capabilities, head(session), occupancy(session), writable && !session.uncertain, choices.length ? { model: current() } : {}, {
+        return status(this.capabilities, head(session), occupancy(session), writable && !session.uncertain, { permissions: permissions(session), ...(choices.length && { model: current() }) }, {
           ...(own ? { source: 'panel', can_cancel: true, active_attempt_id: writer.window.attempt, turn_id: writer.window.turn } : {}),
         });
       }
@@ -299,6 +347,8 @@ export class Host {
     try {
       const result = await this.runTurn({
         executable: this.install.exe, cwd: session.root, env: this.install.env,
+        ...(session.permissionMode && { permissionMode: session.permissionMode }),
+        onPermissionMode: mode => { session.observedMode = mode; },
         ...(session.model && { model: session.model }),
         prompt, signal: writer.abort.signal,
         ...(session.native ? { conversationId: session.native } : {}),

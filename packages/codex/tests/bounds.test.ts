@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {Windows} from '@rovewire-labs/common/live-window';
 import {Feed} from '../src/live.js';
+import {policy} from '../src/permissions.js';
 import {Pool,Writer} from '../src/writer-pool.js';
 import {Interactions} from '../src/interactions.js';
 import {Reader} from '../src/reader.js';
@@ -190,4 +191,33 @@ test('Codex named permission profiles follow native constraints and are rechecke
   data[0]!.allowed=false;
   await assert.rejects(namedProfile(reader,{preset_id:':workspace'}),/unsupported_semantics/);
   await assert.rejects(namedProfile(reader,{preset_id:'unknown'}),/unsupported_semantics/);
+});
+
+test('thread settings updates keep permission profile and sandbox snapshot consistent',()=>{
+  const writer=new Writer('thread-a',channel(),9000);
+  writer.dispatch=0;
+  writer.info={activePermissionProfile:{id:':read-only'},sandbox:{type:'readOnly'},approvalPolicy:'on-request',approvalsReviewer:'user'};
+  const feed=new Feed(writer,new Windows(),false);
+  feed.push('thread/settings/updated',{threadId:'thread-other',threadSettings:{activePermissionProfile:{id:':wrong'},sandboxPolicy:{type:'dangerFullAccess'}}});
+  assert.equal(policy(writer.info).preset_id,':read-only');
+  feed.push('thread/settings/updated',{threadId:'thread-a',threadSettings:{activePermissionProfile:{id:':workspace',extends:null},sandboxPolicy:{type:'workspaceWrite',writableRoots:[],networkAccess:false},approvalPolicy:'on-request',approvalsReviewer:'user'}});
+  const next=policy(writer.info);
+  assert.equal(next.preset_id,':workspace');
+  assert.equal(next.sandbox,'workspaceWrite');
+  assert.equal(next.approval_policy,'on-request');
+  assert.equal(next.approvals_reviewer,'user');
+  assert.equal(next.live,true);
+  writer.closed=true;
+  feed.close();
+});
+
+test('the qualified Windows preview only admits its exact writer and known store generations',()=>{
+  const version='0.180.0-alpha.5.1';
+  assert.equal(versionOf('codex-cli '+version),version);
+  const files=['state_5.sqlite','thread_history_1.sqlite','turn_metadata_1.sqlite','logs_2.sqlite',
+    'goals_1.sqlite','memories_1.sqlite','queue_1.sqlite'];
+  checkStore(files,version,version);
+  assert.throws(()=>checkStore(files,version,'0.179.0'),/incompatible_store/);
+  assert.throws(()=>checkStore([...files,'state_6.sqlite'],version,version),/incompatible_store/);
+  assert.throws(()=>versionOf('codex-cli 0.180.0-alpha.5.2'),/incompatible_kernel/);
 });

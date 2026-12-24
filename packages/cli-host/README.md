@@ -42,7 +42,7 @@ peer IDs. Reading requires `read`, continuation and cancellation require
 which operations it routes. Protect the journal like the native profile,
 since it stores prompts, answers and session handles.
 
-Configure a provider for Claude Code bare mode in the connector environment.
+Configure a provider for Claude Code in the connector environment.
 The connector forwards Anthropic provider settings only to Claude Code.
 Use a dedicated, signed-in Antigravity profile for `agy`. Keep credentials out
 of the installation file, prompts and command-line arguments. A successful
@@ -59,7 +59,7 @@ returns model choices at startup, a writable idle session can select one for
 subsequent turns. Claude Code reports aliases during stream initialization.
 Antigravity exposes its model directory through the models command. An empty
 directory disables selection. Neither connector edits the native default.
-Native permissions still apply. Use only trusted workspaces and profiles.
+Permission selection is persisted per idle session and takes effect on the next turn. The driver verifies the requested mode at native initialization. Headless tools requiring interaction may be denied. Use only trusted workspaces and profiles.
 
 Creation allocates a local session. The first admitted turn starts the CLI.
 Continuation uses its exact recorded conversation ID. Acceptance confirms

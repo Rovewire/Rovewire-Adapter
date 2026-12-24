@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path'
 const instructions = [
   '--print', '--verbose', '--input-format', 'stream-json',
   '--output-format', 'stream-json', '--include-partial-messages',
-  '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config',
+  '--strict-mcp-config',
   '--disable-slash-commands', '--setting-sources', '',
 ]
 const sessionId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
@@ -56,10 +56,11 @@ function tokenCounts(usage) {
 
 // A turn consists of one native session, optional partials, and a matching terminal result.
 // Assistant snapshots repeat the partials and can also contain private provider diagnostics.
-function transcript({ conversationId: resume, onConversation, onText }, onResult) {
+function transcript({ conversationId: resume, permissionMode, onPermissionMode, onConversation, onText }, onResult) {
   let conversationId, model, result
   let text = ''
   let bytes = 0
+  let messageStart = 0
   function append(delta) {
     if (typeof delta !== 'string' || (bytes += Buffer.byteLength(delta)) > maxText) {
       throw failure('outcome_unknown')
@@ -79,13 +80,18 @@ function transcript({ conversationId: resume, onConversation, onText }, onResult
       }
       if (message.type === 'system' && message.subtype === 'init') {
         const id = message.session_id
+        // Claude Code 2.1.304 calls manual mode "default" in stream-json.
+        const mode = message.permissionMode === 'default' ? 'manual' : message.permissionMode
         if (conversationId || typeof id !== 'string' || !sessionId.test(id) || (resume && id !== resume) ||
-            message.permissionMode !== 'dontAsk' || !Array.isArray(message.tools) || message.tools.length ||
+            !Array.isArray(message.tools) || !message.tools.every(tool => typeof tool === 'string') ||
+            typeof mode !== 'string' || !/^[a-zA-Z][a-zA-Z-]*$/.test(mode) ||
+            (permissionMode && mode !== permissionMode) ||
             !Array.isArray(message.mcp_servers) || message.mcp_servers.length) {
           throw failure('outcome_unknown')
         }
         conversationId = id
         if (typeof message.model === 'string' && message.model.length <= 128) model = message.model
+        onPermissionMode?.(mode)
         onConversation?.(id)
         return
       }
@@ -95,15 +101,18 @@ function transcript({ conversationId: resume, onConversation, onText }, onResult
       if (!conversationId) throw failure('outcome_unknown')
       if (message.type === 'stream_event' && !message.parent_tool_use_id) {
         const event = message.event
+        if (event?.type === 'message_start') messageStart = text.length
         if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta') append(event.delta.text)
       }
       if (message.type === 'result') {
         const final = message.result
-        if (message.is_error !== false || typeof final !== 'string' || !final.startsWith(text)) {
+        // After a tool, result can contain only the final assistant message.
+        const prefix = typeof final === 'string' && final.startsWith(text) ? text : text.slice(messageStart)
+        if (message.is_error !== false || typeof final !== 'string' || !final.startsWith(prefix)) {
           throw failure('outcome_unknown')
         }
         onResult()
-        append(final.slice(text.length))
+        append(final.slice(prefix.length))
         const usage = tokenCounts(message.usage)
         result = { conversationId, text, ...(model && { model }), ...(usage && { usage }) }
       }
@@ -111,15 +120,15 @@ function transcript({ conversationId: resume, onConversation, onText }, onResult
   }
 }
 
-/** Run one text-only Claude Code turn using an explicitly selected native executable. */
+/** Run one native Claude Code turn using an explicitly selected native executable. */
 export async function runTurn(options) {
   if (!options || typeof options !== 'object') throw failure('invalid_request')
   validate(options)
   const { executable, cwd, prompt, conversationId, signal, env } = options
   const flags = env?.ANTHROPIC_API_KEY ? instructions : [...instructions.slice(0,-1), 'user', '--settings', '{"disableAllHooks":true}']
   const args = conversationId ? [...flags, '--resume', conversationId] : [...flags]
+  if (options.permissionMode) args.push('--permission-mode', options.permissionMode)
   if (options.model) args.push('--model', options.model);
-  if (env?.ANTHROPIC_API_KEY) args.unshift('--bare')
   // Keep the user message as a content block for native history and explicit resume.
   const input = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: prompt }] } }
   let child

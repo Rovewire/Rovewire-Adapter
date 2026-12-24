@@ -184,3 +184,15 @@ for (const [mode, code] of Object.entries(errors)) {
     assert.equal(calls.length, 1);
   });
 }
+
+test('only explicit approval bypass emits the native flag and verifies init', async t => {
+  const { options } = writer(t, 'proceed');
+  const modes = [];
+  await runTurn({ ...options, permissionMode:'always-proceed', onPermissionMode:m => modes.push(m) });
+  assert.deepEqual(modes, ['always-proceed']);
+});
+
+test('a native permission mismatch cannot silently satisfy selection', async t => {
+  const { options } = writer(t, 'ignored');
+  await assert.rejects(runTurn({ ...options, permissionMode:'always-proceed' }), { code:'outcome_unknown' });
+});

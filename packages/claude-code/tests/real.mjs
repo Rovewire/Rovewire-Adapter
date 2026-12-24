@@ -119,5 +119,5 @@ test('installed Claude Code streams, resumes, handles 401 and closes on cancella
   }), { code: 'cancelled' })
   assert.ok(controller.signal.aborted)
   assert.equal(requests.length, 4)
-  assert.ok(requests.every(r => r.tools === 0 && r.stream))
+  assert.ok(requests.every(r => r.tools > 0 && r.stream))
 })

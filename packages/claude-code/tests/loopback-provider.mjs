@@ -25,7 +25,7 @@ const server = createServer(async (req, res) => {
       if (data.length > 16*1024*1024) throw Error();
     }
     const { model, messages, tools, stream } = JSON.parse(data);
-    if (!stream || tools?.length || messages.at(-1)?.role !== 'user') throw Error();
+    if (!stream || !tools?.length || messages.at(-1)?.role !== 'user') throw Error();
     const prior = messages.slice(0,-1);
     resumed ||= prior.some(x => x.role === 'assistant') && prior.some(x => x.role === 'user');
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });

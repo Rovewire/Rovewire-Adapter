@@ -23,7 +23,7 @@ function intercept(t, scenario) {
   return launch
 }
 
-test('one tools-off writer streams text once and reconciles a missing suffix', async t => {
+test('one native writer streams text once and reconciles a missing suffix', async t => {
   const launch = intercept(t, 'normal')
   const events = []
   const result = await runTurn({
@@ -40,9 +40,9 @@ test('one tools-off writer streams text once and reconciles a missing suffix', a
   assert.equal(launch.options.shell, false)
   assert.equal(launch.options.windowsHide, true)
   assert.deepEqual(launch.args, [
-    ...(process.env.ANTHROPIC_API_KEY ? ['--bare'] : []), '--print', '--verbose', '--input-format', 'stream-json',
-    '--output-format', 'stream-json', '--include-partial-messages', '--tools', '',
-    '--permission-mode', 'dontAsk', '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', ...(process.env.ANTHROPIC_API_KEY ? [''] : ['user','--settings','{"disableAllHooks":true}']),
+    '--print', '--verbose', '--input-format', 'stream-json',
+    '--output-format', 'stream-json', '--include-partial-messages',
+    '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', ...(process.env.ANTHROPIC_API_KEY ? [''] : ['user','--settings','{"disableAllHooks":true}']),
   ])
 })
 
@@ -147,4 +147,18 @@ test('pre-init UI invalidation cannot establish identity or emit text', async t 
 test('pre-init text is still rejected', async t => {
   intercept(t, 'early-text')
   await assert.rejects(runTurn(turn), { code: 'outcome_unknown' })
+})
+
+test('native mode selection preserves pre-tool text when result covers only the last message', async t => {
+  const launch = intercept(t, 'multi')
+  const modes = []
+  const result = await runTurn({ ...turn, permissionMode:'manual', onPermissionMode:m => modes.push(m) })
+  assert.deepEqual(launch.args.slice(-2), ['--permission-mode', 'manual'])
+  assert.deepEqual(modes, ['manual'])
+  assert.equal(result.text, 'before done!')
+})
+
+test('a different native permission mode cannot silently satisfy selection', async t => {
+  intercept(t, 'normal')
+  await assert.rejects(runTurn({ ...turn, permissionMode:'plan' }), { code:'outcome_unknown' })
 })

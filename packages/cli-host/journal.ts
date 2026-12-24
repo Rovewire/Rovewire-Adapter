@@ -9,6 +9,9 @@ export type Session = {
   title: string;
   native?: string;
   model?: string;
+  permissionMode?: string;
+  permissionRevision?: string;
+  observedMode?: string;
   active?: string;
   uncertain?: boolean;
   sequence: number;

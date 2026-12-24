@@ -27,11 +27,17 @@ if (scenario === 'early-text') out(delta('early'))
 out({
   type: 'system', subtype: 'init', model: 'test-model',
   session_id: scenario === 'wrong-init' ? other : id,
-  tools: scenario === 'tools' ? ['Bash'] : [],
-  permissionMode: scenario === 'permissions' ? 'default' : 'dontAsk',
+  tools: scenario === 'tools' ? [null] : ['Bash','Write'],
+  permissionMode: scenario === 'permissions' ? '' : 'default',
   mcp_servers: scenario === 'mcp' ? [{}] : [],
 })
 switch (scenario) {
+  case 'multi':
+    out(delta('before '))
+    out({ type:'stream_event', event:{type:'message_start'} })
+    out(delta('done'))
+    finish('done!')
+    break
   case 'invalidate':
   case 'normal':
     out({ ...delta('hidden'), parent_tool_use_id: 'child' })
