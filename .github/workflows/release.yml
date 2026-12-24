@@ -1,0 +1,411 @@
+name: Release adapters
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only build, verify, sign, and upload a workflow artifact. Never creates GitHub Releases or pushes branches or tags.'
+        type: boolean
+        default: true
+        required: false
+      adapter_version_override:
+        description: 'Optional three-part adapter version override for dry-run test builds only, for example 26.1224.99.'
+        type: string
+        default: ''
+        required: false
+  push:
+    branches: [main]
+    paths: ['release.config.json']
+
+permissions:
+  contents: write
+  models: read
+
+concurrency:
+  group: adapter-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Compute release versions and verify target tags are free
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          OVERRIDE_ADAPTER_VERSION: ${{ inputs.adapter_version_override }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          import { deriveVersions, listRemoteTags } from './scripts/release-version.mjs';
+          import { ids, json } from './scripts/validate-contracts.mjs';
+
+          const config = json('release.config.json');
+          const isDispatch = process.env.EVENT_NAME === 'workflow_dispatch';
+          const dryRun = !isDispatch || String(process.env.INPUT_DRY_RUN) !== 'false';
+          const overrideInput = (process.env.OVERRIDE_ADAPTER_VERSION || '').trim();
+          const overrideAdapterVersion = dryRun && overrideInput ? overrideInput : undefined;
+          const tags = listRemoteTags();
+          const v = deriveVersions({
+            baseVersion: config.base_version,
+            now: new Date(),
+            remoteTags: tags,
+            overrideAdapterVersion,
+          });
+          const branch = 'release/v' + v.releaseVersion;
+          appendFileSync(process.env.GITHUB_OUTPUT, [
+            'release_version=' + v.releaseVersion,
+            'adapter_version=' + v.adapterVersion,
+            'branch=' + branch,
+            'dry_run=' + String(dryRun),
+            '',
+          ].join('\n'));
+
+          const targetTags = [
+            'adapters-v' + v.adapterVersion,
+            ...ids.map(id => 'adapter-' + id + '-v' + v.adapterVersion),
+          ];
+          for (const tag of targetTags) {
+            const ls = spawnSync('git', ['ls-remote', '--tags', 'origin',
+              'refs/tags/' + tag, 'refs/tags/' + tag + '^{}'], { encoding: 'utf8' });
+            if (ls.status !== 0 || ls.stdout.trim() !== '') {
+              throw new Error('Remote tag already exists or could not be checked: ' + tag);
+            }
+            const view = spawnSync('gh', ['release', 'view', tag, '--repo', 'Rovewire/Rovewire-Adapter'],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+            if (view.status === 0) {
+              throw new Error('GitHub Release (or draft) already exists for tag: ' + tag);
+            }
+          }
+          console.log('Computed versions: ' + JSON.stringify({ ...v, branch, dryRun }));
+          EOF
+
+      - name: Bump versions, rebuild fresh archives, and commit release branch
+        id: prepare
+        shell: bash
+        env:
+          ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+          DRY_RUN: ${{ steps.version.outputs.dry_run }}
+          FRESH_DIST: ${{ runner.temp }}/fresh-dist-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          rm -rf "$FRESH_DIST"
+          mkdir -p "$FRESH_DIST"
+          node scripts/bump-version.mjs --adapter-version "$ADAPTER_VERSION"
+          export ROVEWIRE_ADAPTER_VERSION="$ADAPTER_VERSION"
+          for id in codex claude-code antigravity dsh pi; do
+            node scripts/build-adapter.mjs --adapter "$id" --platform windows --arch x64 --out "$FRESH_DIST"
+          done
+          node scripts/build-catalog.mjs --out "$FRESH_DIST"
+          cp "$FRESH_DIST/catalog.json" catalog.json
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$BRANCH"
+          git add release.config.json catalog.json
+          for id in codex claude-code antigravity dsh pi; do
+            git add "packages/$id/package.json" "packages/$id/adapter.json"
+          done
+          git commit -m "chore(release): prepare $RELEASE_VERSION"
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo 'Working tree must be clean before building release artifacts' >&2
+            exit 1
+          fi
+          if [ "$DRY_RUN" != 'true' ]; then
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+          echo "fresh_dist=$FRESH_DIST" >> "$GITHUB_OUTPUT"
+
+      - name: Run contract checks, script tests, and five package test gates
+        shell: bash
+        env:
+          ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+        run: |
+          set -euo pipefail
+          node scripts/validate-contracts.mjs
+          node --test scripts/*.test.mjs
+
+          node scripts/build-common.mjs
+
+          npm --prefix packages/pi ci
+          npm --prefix packages/pi run typecheck
+          npm --prefix packages/pi run build
+          PI_ROVEWIRE_REAL=1 npm --prefix packages/pi test
+
+          npm --prefix packages/dsh ci
+          npm --prefix packages/dsh run license:check
+          npm --prefix packages/dsh run typecheck
+          npm --prefix packages/dsh test
+          npm --prefix packages/dsh run build
+
+          npm --prefix packages/codex ci --ignore-scripts
+          npm --prefix packages/codex run typecheck
+          npm --prefix packages/codex run build
+          npm --prefix packages/codex test
+
+          npm --prefix packages/cli-host ci --ignore-scripts
+          npm --prefix packages/cli-host run typecheck
+          for package in claude-code antigravity; do
+            npm --prefix "packages/$package" ci --ignore-scripts
+            npm --prefix "packages/$package" run typecheck
+            npm --prefix "packages/$package" test
+          done
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo 'Package tests left unexpected tracked changes' >&2
+            exit 1
+          fi
+
+      - name: Build integration archive
+        shell: bash
+        env:
+          ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+        run: |
+          set -euo pipefail
+          node scripts/build-integration.mjs
+          node --input-type=module -e "import assert from 'node:assert/strict'; import fs from 'node:fs'; assert.equal(JSON.parse(fs.readFileSync('packages/common/package.json', 'utf8')).version, '0.0.1');"
+          mkdir -p "$RUNNER_TEMP/aggregate-assets"
+          cp dist/rovewire-integration-v0.0.1.zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v0.0.1.zip"
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            exit 1
+          fi
+
+      - name: Sign adapter updates via stdin wrapper
+        id: sign
+        shell: bash
+        env:
+          ADAPTER_INDEX_SIGNING_KEY: ${{ secrets.ADAPTER_INDEX_SIGNING_KEY }}
+          DRY_RUN: ${{ steps.version.outputs.dry_run }}
+          ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          FRESH_DIST: ${{ steps.prepare.outputs.fresh_dist }}
+        run: |
+          set -euo pipefail
+          UPDATES_OUT="$RUNNER_TEMP/updates-out"
+          rm -rf "$UPDATES_OUT"
+          node --input-type=module <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          import { ids } from './scripts/validate-contracts.mjs';
+          const v = process.env.ADAPTER_VERSION;
+          const plan = {};
+          for (const id of ids) {
+            plan[id] = {
+              version: v,
+              notes: '更新 ' + id + ' 适配器至 ' + v + '：包含最新连接、稳定性与兼容性改进。',
+            };
+          }
+          writeFileSync(process.env.RUNNER_TEMP + '/plan.json', JSON.stringify(plan, null, 2) + '\n');
+          EOF
+          if [ -z "$ADAPTER_INDEX_SIGNING_KEY" ] && [ "$DRY_RUN" = 'true' ]; then
+            echo '::warning::ADAPTER_INDEX_SIGNING_KEY is empty in dry run; using an in-memory ephemeral Ed25519 key.'
+            PUBKEY="$RUNNER_TEMP/signing-public.pem"
+            node scripts/sign-updates.mjs "$FRESH_DIST" "$RUNNER_TEMP/plan.json" "$UPDATES_OUT" \
+              --ephemeral-key --public-key-out "$PUBKEY"
+          else
+            if [ -z "$ADAPTER_INDEX_SIGNING_KEY" ]; then
+              echo 'ADAPTER_INDEX_SIGNING_KEY is required for production releases' >&2
+              exit 1
+            fi
+            PUBKEY="keys/adapter-index-public.pem"
+            node scripts/sign-updates.mjs "$FRESH_DIST" "$RUNNER_TEMP/plan.json" "$UPDATES_OUT"
+          fi
+          echo "updates_out=$UPDATES_OUT" >> "$GITHUB_OUTPUT"
+          echo "public_key_file=$PUBKEY" >> "$GITHUB_OUTPUT"
+
+      - name: Verify signed index signature and update ZIP hashes locally
+        shell: bash
+        env:
+          UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
+          PUBKEY: ${{ steps.sign.outputs.public_key_file }}
+          FRESH_DIST: ${{ steps.prepare.outputs.fresh_dist }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-index.mjs "$UPDATES_OUT/index.json" "$PUBKEY" "$UPDATES_OUT" "$FRESH_DIST"
+
+      - name: Generate bilingual release notes, release manifest, and checksums
+        id: notes
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+          ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          FRESH_DIST: ${{ steps.prepare.outputs.fresh_dist }}
+          UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
+          NOTES_DIR: ${{ runner.temp }}/release-notes
+          RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          node scripts/generate-release-notes.mjs --release-version "$RELEASE_VERSION" --out-dir "$NOTES_DIR"
+          node scripts/build-release-manifest.mjs build \
+            --assets-dir "$RELEASE_ASSETS" \
+            --fresh-dir "$FRESH_DIST" \
+            --updates-dir "$UPDATES_OUT" \
+            --integration-zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v0.0.1.zip" \
+            --notes-dir "$NOTES_DIR" \
+            --release-version "$RELEASE_VERSION" \
+            --adapter-version "$ADAPTER_VERSION" \
+            --commit "$(git rev-parse HEAD)"
+          node scripts/build-release-manifest.mjs verify \
+            --manifest "$RELEASE_ASSETS/release-manifest.json" \
+            --assets-dir "$RELEASE_ASSETS" \
+            --updates-dir "$UPDATES_OUT" \
+            --sums-dir "$RELEASE_ASSETS"
+          echo "notes_dir=$NOTES_DIR" >> "$GITHUB_OUTPUT"
+          echo "release_assets=$RELEASE_ASSETS" >> "$GITHUB_OUTPUT"
+
+      - name: Upload dry-run release assets artifact
+        if: steps.version.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dry-run-${{ steps.version.outputs.release_version }}
+          path: |
+            ${{ steps.notes.outputs.release_assets }}
+            ${{ steps.sign.outputs.updates_out }}/index.json
+            ${{ steps.sign.outputs.updates_out }}/*.zip
+
+      - name: Create draft per-adapter and aggregate releases
+        if: steps.version.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
+          NOTES_DIR: ${{ steps.notes.outputs.notes_dir }}
+          RELEASE_ASSETS: ${{ steps.notes.outputs.release_assets }}
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD)"
+          for id in codex claude-code antigravity dsh pi; do
+            gh release create "adapter-$id-v$ADAPTER_VERSION" \
+              --repo Rovewire/Rovewire-Adapter \
+              --draft --latest=false --target "$COMMIT" \
+              --title "Adapter $id $ADAPTER_VERSION" \
+              --notes-file "$NOTES_DIR/release-notes.md" \
+              "$UPDATES_OUT/$id-windows-x64-v$ADAPTER_VERSION.zip"
+          done
+          AGG_TAG="adapters-v$ADAPTER_VERSION"
+          AGG_FILES=(
+            "$RELEASE_ASSETS/codex-windows-x64-v$ADAPTER_VERSION.zip"
+            "$RELEASE_ASSETS/claude-code-windows-x64-v$ADAPTER_VERSION.zip"
+            "$RELEASE_ASSETS/antigravity-windows-x64-v$ADAPTER_VERSION.zip"
+            "$RELEASE_ASSETS/dsh-windows-x64-v$ADAPTER_VERSION.zip"
+            "$RELEASE_ASSETS/pi-windows-x64-v$ADAPTER_VERSION.zip"
+            "$RELEASE_ASSETS/rovewire-integration-v0.0.1.zip"
+            "$RELEASE_ASSETS/catalog.json"
+            "$RELEASE_ASSETS/release-manifest.json"
+            "$RELEASE_ASSETS/SHA256SUMS.txt"
+            "$RELEASE_ASSETS/CHANGELOG.md"
+            "$RELEASE_ASSETS/CHANGELOG.zh-CN.md"
+          )
+          gh release create "$AGG_TAG" \
+            --repo Rovewire/Rovewire-Adapter \
+            --draft --latest=false --target "$COMMIT" \
+            --title "Rovewire Adapters $ADAPTER_VERSION" \
+            --notes-file "$NOTES_DIR/release-notes.md" \
+            "${AGG_FILES[@]}"
+
+      - name: Download draft assets back and verify hashes against manifest
+        if: steps.version.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+          UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
+          RELEASE_ASSETS: ${{ steps.notes.outputs.release_assets }}
+        run: |
+          set -euo pipefail
+          VBASE="$RUNNER_TEMP/verify-downloads"
+          rm -rf "$VBASE"
+          mkdir -p "$VBASE"
+          AGG_TAG="adapters-v$ADAPTER_VERSION"
+          mkdir -p "$VBASE/$AGG_TAG"
+          gh release download "$AGG_TAG" --repo Rovewire/Rovewire-Adapter --dir "$VBASE/$AGG_TAG"
+          args=(verify --manifest "$RELEASE_ASSETS/release-manifest.json" "--tag-dir" "$AGG_TAG=$VBASE/$AGG_TAG")
+          for id in codex claude-code antigravity dsh pi; do
+            tag="adapter-$id-v$ADAPTER_VERSION"
+            mkdir -p "$VBASE/$tag"
+            gh release download "$tag" --repo Rovewire/Rovewire-Adapter --dir "$VBASE/$tag"
+            args+=("--tag-dir" "$tag=$VBASE/$tag")
+          done
+          args+=("--tag-dir" "adapter-index-v1=$UPDATES_OUT")
+          args+=("--sums-dir" "$VBASE/$AGG_TAG")
+          node scripts/build-release-manifest.mjs "${args[@]}"
+
+      - name: Publish verified draft releases
+        if: steps.version.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+        run: |
+          set -euo pipefail
+          for id in codex claude-code antigravity dsh pi; do
+            gh release edit "adapter-$id-v$ADAPTER_VERSION" --repo Rovewire/Rovewire-Adapter --draft=false --latest=false
+          done
+          gh release edit "adapters-v$ADAPTER_VERSION" --repo Rovewire/Rovewire-Adapter --draft=false
+
+      - name: Publish fixed adapter-index-v1 update index last
+        if: steps.version.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD)"
+          IDXDIR="$RUNNER_TEMP/index-upload"
+          rm -rf "$IDXDIR"
+          mkdir -p "$IDXDIR"
+          cp "$UPDATES_OUT/index.json" "$IDXDIR/index.json"
+          if ! gh release view adapter-index-v1 --repo Rovewire/Rovewire-Adapter >/dev/null 2>&1; then
+            gh release create adapter-index-v1 --repo Rovewire/Rovewire-Adapter \
+              --target "$COMMIT" \
+              --title 'Adapter update index' \
+              --notes 'Signed online update index. Do not delete or rename.' \
+              --latest=false
+          fi
+          BAKDIR="$RUNNER_TEMP/index-backup"
+          rm -rf "$BAKDIR"
+          mkdir -p "$BAKDIR"
+          gh release download adapter-index-v1 --repo Rovewire/Rovewire-Adapter \
+            --pattern index.json --dir "$BAKDIR" || echo "::warning::No previous index.json asset to back up"
+          gh release upload adapter-index-v1 "$IDXDIR/index.json" --repo Rovewire/Rovewire-Adapter --clobber
+          VLD="$RUNNER_TEMP/index-verify"
+          rm -rf "$VLD"
+          mkdir -p "$VLD"
+          gh release download adapter-index-v1 --repo Rovewire/Rovewire-Adapter --pattern index.json --dir "$VLD"
+          node scripts/verify-index.mjs "$VLD/index.json" keys/adapter-index-public.pem "$UPDATES_OUT"
+
+      - name: Open pull request to sync release branch back to main
+        if: steps.version.outputs.dry_run == 'false'
+        shell: bash
+        continue-on-error: true
+        env:
+          BRANCH: ${{ steps.version.outputs.branch }}
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+          ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
+        run: |
+          set -uo pipefail
+          gh pr create --repo Rovewire/Rovewire-Adapter \
+            --base main --head "$BRANCH" \
+            --title "chore(release): sync adapter versions for $RELEASE_VERSION" \
+            --body "Bumps the five adapter package and manifest versions to $ADAPTER_VERSION, refreshes catalog.json, and records last_release_version in release.config.json. Merge this PR so main carries the latest released adapter_version and catalog." \
+            || echo "::warning::Could not open the release sync PR automatically; merge $BRANCH into main manually."

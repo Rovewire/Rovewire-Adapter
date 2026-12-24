@@ -18,7 +18,7 @@
     "schema_version": {"const": 1},
     "adapter_id": {"enum": ["codex", "claude-code", "antigravity", "dsh", "pi"]},
     "agent_id": {"enum": ["codex", "claude-code", "antigravity", "dsh", "pi"]},
-    "version": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,5})([.](0|[1-9][0-9]{0,5})){2}$"},
+    "version": {"type": "string", "pattern": "^[0-9]{1,6}([.][0-9]{1,6}){2}$"},
     "platform": {"enum": ["windows", "linux", "macos"]},
     "arch": {"enum": ["x64", "arm64"]},
     "runtime": {"const": "node"},

@@ -13,7 +13,8 @@
       "const": 1
     },
     "catalog_version": {
-      "const": "0.0.1"
+      "type": "string",
+      "pattern": "^[0-9]{1,6}([.][0-9]{1,6}){2}$"
     },
     "protocol_revision": {
       "const": 3
@@ -146,7 +147,7 @@
         },
         "url": {
           "type": "string",
-          "pattern": "^https://github\\.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v0\\.0\\.1/[a-z0-9-]+-v0\\.0\\.1\\.zip$"
+          "pattern": "^https://github\\.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v[0-9]{1,6}([.][0-9]{1,6}){2}/[a-z0-9-]+-v[0-9]{1,6}([.][0-9]{1,6}){2}\\.zip$"
         },
         "size_bytes": {
           "type": "integer",

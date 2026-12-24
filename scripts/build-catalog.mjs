@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { encode, inspect, sha256 } from './archive.mjs';
-import { filename, ids, json, readAdapter, releaseURL, root, validateCatalog } from './validate-contracts.mjs';
+import { adapterVersion, filename, ids, json, readAdapter, releaseURL, root, validateCatalog } from './validate-contracts.mjs';
 
 const { values } = parseArgs({ options: {
   out: { type: 'string', default: join(root, 'dist') },
@@ -34,7 +34,7 @@ for (const id of ids) {
     }],
   };
 }
-const catalog = { schema_version: 1, catalog_version: '0.0.1', protocol_revision: 3, adapters };
+const catalog = { schema_version: 1, catalog_version: adapterVersion(), protocol_revision: 3, adapters };
 validateCatalog(catalog);
 writeFileSync(join(values.out, 'catalog.json'), encode(catalog));
 console.log('Verified and indexed five adapter ZIPs');

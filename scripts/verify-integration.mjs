@@ -19,7 +19,7 @@ assert.equal(meta.launch_contract, 1);
 assert.equal(meta.discovery_schema, 1);
 assert.equal(meta.catalog_schema, 1);
 assert.equal(catalog.schema_version, meta.catalog_schema);
-assert.equal(catalog.catalog_version, meta.version);
+assert.match(catalog.catalog_version, /^[0-9]{1,6}(\.[0-9]{1,6}){2}$/);
 assert.equal(catalog.protocol_revision, meta.host_session_revision);
 for (const id of ['codex', 'claude-code', 'antigravity', 'dsh', 'pi']) {
   const rule = JSON.parse(readFileSync('../discovery/' + id + '.json', 'utf8'));

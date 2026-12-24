@@ -80,3 +80,59 @@ For real-host and paired Gateway qualification (using isolated temporary homes a
 - [ ] No credentials, private paths, or fixed `sleep` synchronization were introduced.
 - [ ] `git diff --check` passes cleanly and CI workflows (`.github/workflows/{common,pi,dsh,codex,cli-hosts,dependency-policy}.yml`) pass.
 - [ ] For new adapters, read and satisfy all requirements in [docs/adapter-authoring-guide.md](docs/adapter-authoring-guide.md).
+
+## Release versioning and automated releases
+
+All Rovewire product releases use a six-part release version:
+
+```text
+<super-major>.<major>.<minor>.<YY>.<MMDD>.<N>
+```
+
+| Position | Meaning | How it is set |
+| --- | --- | --- |
+| 1 | Super-major version (new generation / fundamental changes) | Manually via `base_version` in `release.config.json` |
+| 2 | Major version (large feature milestones) | Manually via `base_version` in `release.config.json` |
+| 3 | Minor version (small feature or maintenance milestones) | Manually via `base_version` in `release.config.json` |
+| 4 | Release year as two digits (`YY`, e.g. `26` for 2026) | Automatic from the release date in `Asia/Shanghai` |
+| 5 | Month and day (`MMDD`, e.g. `1224` for December 24) | Automatic from the release date in `Asia/Shanghai` |
+| 6 | Sequence number of that day's release (1, 2, ...) | Automatic: highest `N` already tagged for that day + 1 |
+
+Examples with `base_version` set to `0.0.1`:
+
+- First release on 2026-12-24: `0.0.1.26.1224.1`
+- Second release on 2026-12-24: `0.0.1.26.1224.2`
+- First release on 2026-12-25: `0.0.1.26.1225.1`
+
+Rules:
+
+- Only edit `base_version` in `release.config.json` when you want to advance positions 1–3. Positions 4–6 are computed by the GitHub Actions release workflow; never edit or hardcode dates or daily counters manually.
+- Sequence number `N` is counted from existing release tags for the current date, so releases on different days never collide and re-running a release on the same day never reuses a published version.
+- Release tags are immutable once published. If a release has a defect, publish a new release with the next sequence number instead of overwriting an existing tag or release.
+
+### Adapter package versions and release tags
+
+Adapter archives (`adapter.json` `version`, `package.json` `version`, and `catalog.json` `catalog_version`) must remain three-part numeric versions (`X.Y.Z`) for the launcher and update service. Therefore, for an adapter release:
+
+- `adapter_version` is the last three segments of `release_version` (`<YY>.<MMDD>.<N>`, e.g. `26.1224.1`), which increases monotonically and is always valid `X.Y.Z`.
+- `release_version` (`0.0.1.26.1224.1`) is the public release version shown on the release page, in `release-manifest.json`, and for the aggregate initial-install release.
+- Initial installation (`catalog.json`) always points to the latest versioned adapter release (`adapters-v<adapter_version>`), so first-time users install the newest adapters directly rather than an old baseline followed by an upgrade. Once an initial release is published, its tag and ZIP assets are never overwritten, keeping the SHA-256 digests pinned in portable builds valid forever.
+- Online update packages for each adapter are attached as flat assets to per-adapter tags `adapter-<id>-v<adapter_version>` with asset name `<id>-windows-x64-v<adapter_version>.zip`. The signed update index `index.json` is published to the fixed release tag `adapter-index-v1` **after** the new update ZIP releases are public, so the index never points at a not-yet-downloadable file.
+- Release archives are flat: each adapter ZIP unpacks directly to `launch.mjs`, `adapter.json`, `dist/`, and `node_modules/` without nested ZIP archives. The release asset list also includes `release-manifest.json` (indexing every file name, size, SHA-256, URL, and version) and `SHA256SUMS.txt`.
+
+### Release workflow safety
+
+- Release workflow: `.github/workflows/release.yml` (manual `workflow_dispatch` for production releases with `dry_run=false`; pushes that change `release.config.json` only run a dry-run build and verification).
+- Signing key: the Ed25519 private key for `index.json` lives only in the GitHub Actions secret `ADAPTER_INDEX_SIGNING_KEY`. Never commit private keys or print them in logs. The public verification key is stored in `keys/adapter-index-public.pem`.
+- The release workflow builds draft releases first, downloads the uploaded assets back from GitHub to verify their SHA-256 digests, and only publishes them after verification succeeds.
+### Automated release notes (English commits to Chinese + English notes)
+
+Release notes are generated automatically by GitHub Actions. You do not need to write release notes by hand, but commit messages and PR titles should follow **Conventional Commits** (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `chore:`, etc.) in English so commits can be grouped accurately.
+
+How the automation works:
+
+1. **Collect commits and PRs:** The workflow collects all commits since the previous published release tag and their associated pull request numbers and links.
+2. **Build English release notes:** Commits are grouped by Conventional Commits prefix (Features, Bug Fixes, Performance, Documentation, Maintenance) with short commit hashes and PR links preserved.
+3. **Produce the Chinese notes automatically:** The workflow calls **GitHub Models** (enabled via the built-in `models: read` workflow permission using `GITHUB_TOKEN`, so no separate paid API key secret is required) to translate and summarize the English notes into clear Simplified Chinese. Trivial maintenance commits (such as formatting or typo-only changes) are merged into one summary bullet, while user-facing features and fixes are highlighted with their PR references.
+4. **Release page layout and artifacts:** The published release body shows **中文更新说明** (Simplified Chinese summary) at the top, followed by a collapsible **English release notes (full commit list)** section. The standalone files `CHANGELOG.zh-CN.md` and `CHANGELOG.md` are also attached to the release for download. The workflow writes these as release artifacts and does not auto-commit changelogs back to `main` (avoiding recursive workflow triggers and branch-protection issues).
+5. **Non-blocking fallback:** Release notes generation never blocks a release. If the GitHub Models endpoint is rate-limited, times out, or is unavailable, the workflow automatically falls back to a rule-based Chinese template with the grouped English commit entries so the release still completes.
