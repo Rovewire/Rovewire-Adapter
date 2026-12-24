@@ -218,9 +218,8 @@ export function checkLogin(install: Installation) {
 export function discoverModels(install: Installation) {
   const claude = install.name === 'claude-code';
   const args = claude ? [
-    ...(install.env.ANTHROPIC_API_KEY ? ['--bare'] : []),
     '--print','--verbose','--input-format','stream-json','--output-format','stream-json',
-    '--tools','','--strict-mcp-config','--disable-slash-commands','--setting-sources','',
+    '--strict-mcp-config','--disable-slash-commands','--setting-sources','',
   ] : ['models'];
   const input = claude ? JSON.stringify({
     type:'control_request', request_id:'models', request:{subtype:'initialize'},

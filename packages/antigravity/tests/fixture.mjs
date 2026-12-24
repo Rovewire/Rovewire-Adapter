@@ -4,7 +4,8 @@ const args = process.argv.slice(2);
 const id = 'e51f1303-b22d-4a22-9757-ffae6eb1e675';
 const mode = process.env.SCENARIO;
 const options = ['--no-server', '--input-format', 'stream-json', '--output-format', 'stream-json',
-  '--disable-slash-commands', '--settings', '{"agentMode":""}', '--print-timeout', '15m'];
+  '--disable-slash-commands', '--print-timeout', '15m'];
+if (mode === 'proceed' || mode === 'ignored') options.push('--dangerously-skip-permissions');
 if (mode === 'resume') options.push('--conversation', id);
 if (mode === 'mismatch') options.push('--conversation', 'different');
 assert.deepEqual(args, options);
@@ -34,9 +35,12 @@ if (mode === 'login') {
   process.exitCode = 1;
 } else {
   const init = { event: 'init', conversation_id: id, init: { model: 'fixture', permission_mode: 'request-review' } };
-  if (mode === 'unsafe') init.init.permission_mode = 'always-proceed';
+  if (mode === 'proceed') init.init.permission_mode = 'always-proceed';
+  if (mode === 'unsafe') init.init.permission_mode = '';
   write(init);
   switch (mode) {
+    case 'proceed':
+    case 'ignored':
     case 'resume':
     case 'stream': {
       process.stderr.write('private warning');

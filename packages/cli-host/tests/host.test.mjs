@@ -292,7 +292,7 @@ test('stale and unsupported requests cannot start a native process', async t => 
     client_message_id: 'media', mode: 'start',
     content: [{ id: 'file', type: 'image', resource_id: 'resource' }],
   }, { match: { head: s.head }, error: 'unsupported_semantics' });
-  await s.call('state.read', { keys: ['session.permissions'] }, { error: 'unsupported_capability' });
+  await s.call('state.read', { keys: ['session.model'] }, { error: 'unsupported_capability' });
   await s.submit('stale', { match: { head: s.head, profile_epoch: 'old' }, error: 'stale_revision' });
   assert.equal(calls.length, 0);
 });
@@ -416,4 +416,77 @@ test('model selection survives restart and is bound to the next native turn', as
   await session.submit('use selected model');
   await setImmediate();
   assert.equal(calls[0].model, 'two');
+});
+
+test('native permissions stay session-scoped across busy, read-only and restart boundaries', async t => {
+  const gate = Promise.withResolvers();
+  const { open, restart, calls } = rig(t, async options => {
+    await gate.promise;
+    return finish(options);
+  });
+  const session = await open();
+  const { items, current } = await session.call('permission.list');
+  assert.ok(items.length >= 2 && items.every(p => p.label && p.description && p.selectable));
+  assert.equal(current.live, true);
+  assert.deepEqual((await session.call('state.read', { keys:['session.permissions'] })).permissions, current);
+  const body = { scope:'session', selection:{ preset_id:items[1].id } };
+  const match = { entity_revision:current.revision };
+  for (const actor of [peer, stranger]) {
+    const read = await open(session, 'read', actor);
+    await read.call('permission.select', body, { match, error:'grant_denied' });
+  }
+  await session.submit('first');
+  try {
+    await session.call('permission.select', body, { match, error:'session_busy' });
+    assert.equal(calls[0].signal.aborted, false);
+    assert.equal(calls[0].permissionMode, undefined);
+  } finally { gate.resolve(); }
+  await setImmediate();
+  const selected = await session.call('permission.select', body, { match });
+  assert.equal(selected.scope_effect, 'session');
+  assert.equal(selected.current.preset_id, items[1].id);
+  await session.call('permission.select', body, { match, error:'stale_revision' });
+  await restart();
+  const resumed = await open(session);
+  assert.deepEqual((await resumed.call('state.read')).permissions, selected.current);
+  await resumed.submit('second', { client:'second' });
+  await setImmediate();
+  assert.equal(calls[1].permissionMode, items[1].id);
+  assert.ok(calls[1].conversationId);
+});
+
+test('restore host default, observe the inherited mode, then select again with the returned revision', async t => {
+  const [inherited, next] = driverName === 'antigravity'
+    ? ['request-review', 'always-proceed'] : ['manual', 'plan'];
+  const { open, restart, calls } = rig(t, options => {
+    options.onPermissionMode(options.permissionMode ?? inherited);
+    return finish(options);
+  });
+  const session = await open();
+  const initial = (await session.call('permission.list')).current;
+  const select = (preset_id, entity_revision, error) => session.call('permission.select',
+    { scope:'session', selection:{preset_id} }, { match:{entity_revision}, error });
+  const first = await select(inherited, initial.revision);
+  const reset = await select('default', first.revision);
+  assert.equal(reset.current.preset_id, 'default');
+  assert.equal(reset.current.revision, reset.revision);
+  assert.notEqual(reset.revision, initial.revision);
+  await select(next, first.revision, 'stale_revision');
+  await session.submit('use host default');
+  await setImmediate();
+  assert.equal(calls[0].permissionMode, undefined);
+  await restart();
+  const { current } = await session.call('permission.list');
+  assert.equal(current.preset_id, inherited);
+  assert.equal(current.source, 'effective');
+  assert.equal(current.revision, reset.revision);
+  assert.deepEqual((await session.call('state.read')).permissions, current);
+  await select(next, initial.revision, 'stale_revision');
+  const changed = await select(next, reset.revision);
+  assert.equal(changed.current.preset_id, next);
+  assert.notEqual(changed.revision, reset.revision);
+  const resumed = await open(session);
+  await resumed.submit('use explicit selection', { client:'again' });
+  await setImmediate();
+  assert.equal(calls[1].permissionMode, next);
 });

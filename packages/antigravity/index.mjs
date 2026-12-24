@@ -32,7 +32,7 @@ function stop(child) {
   }
 }
 
-function reader({ conversationId, onConversation, onText }, onResult) {
+function reader({ conversationId, permissionMode, onPermissionMode, onConversation, onText }, onResult) {
   let id, model, result;
   let text = '';
 
@@ -42,9 +42,11 @@ function reader({ conversationId, onConversation, onText }, onResult) {
     if (frame.event === 'init') {
       if (id || !validId(frame.conversation_id) ||
           (conversationId !== undefined && conversationId !== frame.conversation_id) ||
-          frame.init?.permission_mode !== 'request-review') throw failure('outcome_unknown');
+          !validId(frame.init?.permission_mode) ||
+          (permissionMode && permissionMode !== frame.init.permission_mode)) throw failure('outcome_unknown');
       id = frame.conversation_id;
       if (typeof frame.init.model === 'string' && frame.init.model.length <= 256) model = frame.init.model;
+      onPermissionMode?.(frame.init.permission_mode);
       onConversation?.(id);
     } else if (frame.event === 'step_update') {
       const step = frame.step_update;
@@ -111,9 +113,12 @@ export async function runTurn(options = {}) {
       (onConversation !== undefined && typeof onConversation !== 'function')) throw failure('invalid_request');
   if (signal?.aborted) throw failure('cancelled');
 
-  // CLI 1.6.1 ignores --mode default. The empty agentMode pins request-review for this process.
   const args = ['--no-server', '--input-format', 'stream-json', '--output-format', 'stream-json',
-    '--disable-slash-commands', '--settings', '{"agentMode":""}', '--print-timeout', '15m'];
+    '--disable-slash-commands', '--print-timeout', '15m'];
+  // Agent execution modes are distinct from the approval policy reported by init.
+  if (options.permissionMode === 'always-proceed') args.push('--dangerously-skip-permissions');
+  else if (options.permissionMode === 'request-review') args.push('--settings', '{"agentMode":""}');
+  else if (options.permissionMode !== undefined) throw failure('invalid_request');
   if (options.model) args.push('--model', options.model);
   if (conversationId) args.push('--conversation', conversationId);
   let child;
