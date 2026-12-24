@@ -454,3 +454,39 @@ test('native permissions stay session-scoped across busy, read-only and restart 
   assert.equal(calls[1].permissionMode, items[1].id);
   assert.ok(calls[1].conversationId);
 });
+
+test('restore host default, observe the inherited mode, then select again with the returned revision', async t => {
+  const [inherited, next] = driverName === 'antigravity'
+    ? ['request-review', 'always-proceed'] : ['manual', 'plan'];
+  const { open, restart, calls } = rig(t, options => {
+    options.onPermissionMode(options.permissionMode ?? inherited);
+    return finish(options);
+  });
+  const session = await open();
+  const initial = (await session.call('permission.list')).current;
+  const select = (preset_id, entity_revision, error) => session.call('permission.select',
+    { scope:'session', selection:{preset_id} }, { match:{entity_revision}, error });
+  const first = await select(inherited, initial.revision);
+  const reset = await select('default', first.revision);
+  assert.equal(reset.current.preset_id, 'default');
+  assert.equal(reset.current.revision, reset.revision);
+  assert.notEqual(reset.revision, initial.revision);
+  await select(next, first.revision, 'stale_revision');
+  await session.submit('use host default');
+  await setImmediate();
+  assert.equal(calls[0].permissionMode, undefined);
+  await restart();
+  const { current } = await session.call('permission.list');
+  assert.equal(current.preset_id, inherited);
+  assert.equal(current.source, 'effective');
+  assert.equal(current.revision, reset.revision);
+  assert.deepEqual((await session.call('state.read')).permissions, current);
+  await select(next, initial.revision, 'stale_revision');
+  const changed = await select(next, reset.revision);
+  assert.equal(changed.current.preset_id, next);
+  assert.notEqual(changed.revision, reset.revision);
+  const resumed = await open(session);
+  await resumed.submit('use explicit selection', { client:'again' });
+  await setImmediate();
+  assert.equal(calls[1].permissionMode, next);
+});

@@ -37,16 +37,19 @@ function permissionItems(name: string) {
     ['auto', 'Auto', '由宿主自动评估工具风险，需要宿主和账号支持。'],
     ['bypassPermissions', 'Bypass permissions', '跳过工具权限确认，仅用于可信隔离环境。'],
   ] : [
-    ['request-review', 'Request review', '由 Antigravity 请求审核。'],
-    ['always-proceed', 'Always proceed', '自动批准工具请求，仅用于可信隔离环境。'],
+    ['request-review', 'Request review', '按 Antigravity 的审核规则执行。'],
+    ['always-proceed', 'Always proceed', '跳过权限确认，仅用于可信环境。'],
   ];
-  modes.unshift(['default', 'Host default', '不传权限参数，使用宿主默认设置。']);
+  modes.unshift(['default', 'Host default', '清除本会话的选择，下一回合使用宿主默认设置，随后显示宿主报告的实际模式。']);
   return modes.map(([id, label, description]) => ({ id, label, description, selectable: true }));
 }
 
 function permissions(s: Session) {
   const preset_id = s.permissionMode ?? s.observedMode ?? 'default';
-  return { preset_id, revision: alias(s.id, preset_id), live: true,
+  // The revision guards the session selection. Observing the inherited mode
+  // on the next turn changes the label but does not write a new selection.
+  const revision = s.permissionRevision ?? alias(s.id, s.permissionMode ?? 'default');
+  return { preset_id, revision, live: true,
     sandbox: null, approval_policy: null, approvals_reviewer: null,
     source: s.observedMode === preset_id ? 'effective' : s.permissionMode ? 'cached' : 'unknown' };
 }
@@ -203,6 +206,7 @@ export class Host {
         if (id === 'default') delete session.permissionMode;
         else session.permissionMode = id;
         delete session.observedMode;
+        session.permissionRevision = alias(session.id, peer, x.request_id, id);
         this.journal.save(session);
         const current = permissions(session);
         return { result: { receipt: receipt(x, 'completed'), scope_effect: 'session',

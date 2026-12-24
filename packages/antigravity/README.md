@@ -2,10 +2,23 @@
 
 For Gateway installations, follow the [R3 CLI host setup](../cli-host/README.md). The connector serves text sessions through the local Gateway. The lower-level API below can also be used independently.
 
+## Permission modes and verification
+
+The session starts with the host default. Request review follows Antigravity's
+review rules. Always proceed skips permission prompts and is suitable only for
+trusted environments. Switching back to Host default clears the override.
+The next turn starts without a permission flag and reports the effective mode.
+Only an idle, writable session can change the selection.
+
+**Windows native CLI acceptance — NOT RUN.** The verification machine did
+not have an installed Windows `agy` CLI. The desktop application and the
+offline fixture tests do not establish native Windows CLI compatibility.
+A standalone Linux CLI with a loopback provider exercises a separate environment.
+
 ## Turn driver
 
 This module runs one text turn with the official Google Antigravity CLI
-(`agy`, tested with 1.6.1). Use Node 22.19+ on the same system as the CLI.
+(`agy` 1.x, minimum 1.6.1). Use Node 22.19+ on the same system as the CLI.
 The IDE launcher is a separate program. The caller supplies a qualified
 executable, an authorized working directory and an environment for the
 intended native profile. Sign in locally before sending a turn.

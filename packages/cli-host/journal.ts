@@ -10,6 +10,7 @@ export type Session = {
   native?: string;
   model?: string;
   permissionMode?: string;
+  permissionRevision?: string;
   observedMode?: string;
   active?: string;
   uncertain?: boolean;
