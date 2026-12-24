@@ -1,6 +1,6 @@
 {
   "name": "@rovewire-labs/antigravity-rovewire",
-  "version": "0.0.1",
+  "version": "0.0.1.26.1224.1",
   "private": true,
   "type": "module",
   "main": "./index.mjs",

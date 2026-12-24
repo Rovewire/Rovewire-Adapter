@@ -1,6 +1,6 @@
 {
   "name": "@rovewire-labs/pi-rovewire",
-  "version": "0.0.1",
+  "version": "0.0.1.26.1224.1",
   "description": "Portable Rovewire host adapter for Pi Agent",
   "license": "Apache-2.0",
   "repository": {
