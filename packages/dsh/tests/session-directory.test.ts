@@ -16,7 +16,8 @@ test('DSH permission setter targets the live session and model selection require
     },
     sessionController:{selectModel:async(next:typeof model)=>({selected:model=next})},
   };
-  const dir=directory(ctx,session.id,[]);
+  const dir=directory(ctx,session.id,[{seq:1,type:'approval/policy',data:{policy:'ask'}}]);
+  assert.equal(dir.status().permissions?.approval,'ask');
   await assert.rejects(dir.selectPreset('plugin',true),/session_busy/);
   await assert.rejects(dir.selectPreset('missing',false),/unsupported_semantics/);
   assert.equal(preset,'workspace-write');

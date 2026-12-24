@@ -236,7 +236,7 @@ function metadata(dir:ReturnType<typeof directory>){
   const m={provider_id:v.model?.provider??null,model_id:v.model?.model_id??null,thinking_level:null,
     reasoning_effort:v.thinking_level,source:v.model?.source??'unknown'};
   const p={preset_id:v.permissions?.current??null,sandbox:v.permissions?.sandbox??null,
-    approval_policy:['never','on-request','untrusted'].includes(String(v.permissions?.approval))?v.permissions?.approval:null,
+    approval_policy:['never','on-request','untrusted','ask'].includes(String(v.permissions?.approval))?v.permissions?.approval:null,
     approvals_reviewer:null,live:!!v.permissions?.live,source:v.permissions?.live?'effective':'cached'};
   return {model:{...m,revision:alias(m)},permissions:{...p,revision:alias(p)}};
 }
@@ -414,7 +414,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             return {receipt:receipt(x),current:value,revision:value.revision,scope_effect:x.body.scope};
           }
           if (x.op === 'model.list') {
-            const readCatalog = host.sessionController.modelCatalog?.bind(host.sessionController) ?? controls.localCatalog;
+            const readCatalog = host.sessionController.modelCatalog ? () => host.sessionController.modelCatalog!() : controls.localCatalog;
             if (!readCatalog) throw new Rejection('unsupported_capability');
             const page = x.body.page ?? '0';
             if (typeof page !== 'string' || !/^(0|[1-9][0-9]{0,6})$/.test(page)) throw new Rejection('stale_cursor');

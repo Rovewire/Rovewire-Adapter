@@ -32,6 +32,17 @@ export class Feed{
       return;
     }
     if(method==='serverRequest/resolved'){this.cards.resolved(p.requestId);return}
+    // Native settings snapshots carry profile, sandbox, and approval policy together.
+    if(method==='thread/settings/updated'&&id===undefined&&p.threadSettings&&typeof p.threadSettings==='object'){
+      const s=p.threadSettings as Native;
+      w.info={...w.info,
+        ...(s.activePermissionProfile?{activePermissionProfile:s.activePermissionProfile}:{}),
+        ...(s.sandboxPolicy?{sandbox:s.sandboxPolicy}:{}),
+        ...(s.approvalPolicy?{approvalPolicy:s.approvalPolicy}:{}),
+        ...(s.approvalsReviewer?{approvalsReviewer:s.approvalsReviewer}:{}),
+      };
+      return;
+    }
     if(id!==undefined){
       if(!w.active||p.turnId&&p.turnId!==w.turn)w.rpc.reply(id,{code:-32602,message:'stale turn'},true);
       else this.cards.open(method,p,id);

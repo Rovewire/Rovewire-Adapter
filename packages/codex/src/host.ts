@@ -466,7 +466,6 @@ export class Host{
       try{
         const {turn}=await writer.rpc.call('turn/start',{threadId:id,input,clientUserMessageId:body.client_message_id,...settings?.params});
         if (settings?.params?.model) writer.info.model = settings.params.model;
-        if (settings?.params?.permissions) writer.info.activePermissionProfile = {id:settings.params.permissions};
         if(writer.active)writer.turn=window.turn=turn.id;
         this.journal.put({},...key);
         return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:x.request_id,turn_id:turn.id})};

@@ -662,6 +662,29 @@ test('R3 paired requester to DSH controller through real Gateway', {
     },
     follow: web.follow.bind(web)
   };
+  const sessionImpl = ctx.sessionController;
+  // Cordis traceable services expose shadow proxies; binding to a fresh proxy read
+  // loses the owning receiver context, unlike direct method invocation.
+  Object.defineProperty(ctx, 'sessionController', {
+    configurable: true,
+    get() {
+      const proxy: unknown = new Proxy(sessionImpl, {
+        get(target, prop) {
+          if (prop === 'modelCatalog') {
+            const original = (target as Record<string, unknown>)[prop] as () => unknown;
+            return new Proxy(original, {
+              apply(inner, thisArg, args) {
+                if (thisArg !== proxy) throw new Error("cannot get property agentDefaultModel without inject");
+                return Reflect.apply(inner, sessionImpl, args);
+              },
+            });
+          }
+          return Reflect.get(target, prop);
+        },
+      });
+      return proxy;
+    },
+  });
   let selected = { provider: 'provider', model: 'previous' };
   Object.assign(agent, { model: { current: () => selected } });
   ctx.sessionController.selectModel = async ({ provider, model }: Record_) => ({ selected: selected = { provider, model } });
