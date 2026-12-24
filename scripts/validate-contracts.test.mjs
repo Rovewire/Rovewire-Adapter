@@ -116,13 +116,16 @@ test('ZIP verification rejects unsafe members before extraction', () => {
   }
 });
 
-test('filename and releaseURL keep baseline URLs by default and use six-part release URLs via either env', t => {
+test('filename and releaseURL resolve checked-in versions by default and use six-part release URLs via either env', t => {
   clearVersionEnv(t);
 
   assert.equal(filename('pi', SIX), 'pi-windows-x64-v' + SIX + '.zip');
   assert.equal(releaseURL('pi', SIX),
     'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip');
-  assert.equal(releaseURL('pi'),
+  const checkedIn = readAdapter('pi').version;
+  assert.equal(filename('pi'), 'pi-windows-x64-v' + checkedIn + '.zip');
+  assert.equal(releaseURL('pi'), releaseURL('pi', checkedIn));
+  assert.equal(releaseURL('pi', '0.0.1'),
     'https://github.com/Rovewire/Rovewire-Adapter/releases/download/adapters-v0.0.1/pi-windows-x64-v0.0.1.zip');
 
   process.env.ROVEWIRE_ADAPTER_VERSION = SIX;
