@@ -210,3 +210,14 @@ test('thread settings updates keep permission profile and sandbox snapshot consi
   writer.closed=true;
   feed.close();
 });
+
+test('the qualified Windows preview only admits its exact writer and known store generations',()=>{
+  const version='0.180.0-alpha.5.1';
+  assert.equal(versionOf('codex-cli '+version),version);
+  const files=['state_5.sqlite','thread_history_1.sqlite','turn_metadata_1.sqlite','logs_2.sqlite',
+    'goals_1.sqlite','memories_1.sqlite','queue_1.sqlite'];
+  checkStore(files,version,version);
+  assert.throws(()=>checkStore(files,version,'0.179.0'),/incompatible_store/);
+  assert.throws(()=>checkStore([...files,'state_6.sqlite'],version,version),/incompatible_store/);
+  assert.throws(()=>versionOf('codex-cli 0.180.0-alpha.5.2'),/incompatible_kernel/);
+});
