@@ -235,8 +235,10 @@ function metadata(dir:ReturnType<typeof directory>){
   const v=dir.status();
   const m={provider_id:v.model?.provider??null,model_id:v.model?.model_id??null,thinking_level:null,
     reasoning_effort:v.thinking_level,source:v.model?.source??'unknown'};
+  // DSH calls its interactive policy "ask". R3 names that policy "on-request".
+  const approval=v.permissions?.approval==='ask'?'on-request':v.permissions?.approval;
   const p={preset_id:v.permissions?.current??null,sandbox:v.permissions?.sandbox??null,
-    approval_policy:['never','on-request','untrusted','ask'].includes(String(v.permissions?.approval))?v.permissions?.approval:null,
+    approval_policy:approval==='never'||approval==='on-request'||approval==='untrusted'?approval:null,
     approvals_reviewer:null,live:!!v.permissions?.live,source:v.permissions?.live?'effective':'cached'};
   return {model:{...m,revision:alias(m)},permissions:{...p,revision:alias(p)}};
 }
@@ -400,7 +402,17 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             if(x.op.endsWith('.select')&&selected().revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
             if(permission){
               if(!isRecord(x.body.selection)||!x.body.selection.preset_id)throw new Rejection('unsupported_semantics');
-              await dir.selectPreset(String(x.body.selection.preset_id),current.running);
+              const id=String(x.body.selection.preset_id);
+              await dir.selectPreset(id,current.running);
+              // The original observation predates the sandbox and approval events written by set().
+              const fresh=await host.sessionQuery.observeSession(sessionId).catch(() => {
+                throw new Rejection('outcome_unknown');
+              });
+              try {
+                const value=metadata(directory(host,sessionId,fresh.events)).permissions;
+                if(value.preset_id!==id)throw new Rejection('outcome_unknown');
+                return {receipt:receipt(x),current:value,revision:value.revision,scope_effect:x.body.scope};
+              } finally { fresh[Symbol.dispose](); }
             }else{
               const r:Row=await dir.invoke({...x,body:x.op==='model.select'?{scope:x.body.scope,model:{
                 provider:x.body.provider_id,model_id:x.body.model_id}}:x.body},signal,current.running);

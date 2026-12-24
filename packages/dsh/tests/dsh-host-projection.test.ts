@@ -1,3 +1,5 @@
+import { validReply } from '@rovewire-labs/common/manifest';
+import { randomUUID } from 'node:crypto';
 import {capabilities} from '../src/dsh-host.js';
 import { projectDsh } from '../src/dsh-exchange.js';
 import { deepStrictEqual, equal, match, doesNotMatch, rejects, throws } from 'node:assert/strict';
@@ -407,4 +409,80 @@ test('unknown granted folder is listed virtually and registered once on first au
   match(JSON.stringify(await call('session.create')),/binding_id/);
   await call('session.create');
   equal(creates,1);
+});
+
+test('DSH permission replies use the committed sandbox and R3 approval policy across consecutive selections', async t => {
+  const host = await startHost([]);
+  t.after(host.close);
+  let preset = 'workspace-write';
+  let observers = 0;
+  const services = new Map<string, unknown>([
+    ['agents', new Map([['test', {session:{id:'test'}}]])],
+    ['permissionPresets', {
+      current: () => preset,
+      catalog: () => ({options:['workspace-write','danger-full-access','read-only'].map(value => ({value,name:value}))}),
+      set: (_session:unknown, value:string) => { preset = value; },
+    }],
+  ]);
+  Object.assign(host.ctx, {
+    get: (name:string) => services.get(name),
+    sessionQuery: {observeSession:async () => {
+      observers++;
+      return {header:{}, events:[
+        {seq:1,type:'sandbox/mode',data:{mode:preset}},
+        {seq:2,type:'approval/policy',data:{policy:preset==='danger-full-access'?'never':'ask'}},
+      ], [Symbol.dispose]() { observers--; }};
+    }},
+  });
+  type Policy = {revision:string; preset_id:string; sandbox:string; approval_policy:string};
+  type Result = {current:Policy; permissions:Policy; revision:string};
+  const call = async (op:string, body:object={}, revision?:string) => {
+    const reply = await host.read(undefined, {op:'host_exchange',exchange:{
+      method:'host_exchange', revision:3, request_id:randomUUID(), op, body,
+      target:{session_id:'test',binding_id:'bound'}, route:{workspace_id:'ws',session:'test',mode:'continue'},
+      ...(revision && {if_match:{profile_epoch:capabilities().profile_epoch, entity_revision:revision}}),
+    }});
+    equal(reply.status,'ok');
+    equal(validReply(reply.body),true,op);
+    equal(observers,0);
+    const {result,error} = reply.body as unknown as {result:Result;error?:{code:string}};
+    if (error) throw new Error(op + ': ' + error.code);
+    return result;
+  };
+  let {current} = await call('permission.list');
+  equal(current.approval_policy,'on-request');
+  for (const [id,approval] of [['danger-full-access','never'],['read-only','on-request']]) {
+    const result = await call('permission.select',{selection:{preset_id:id},scope:'session'},current.revision);
+    current = result.current;
+    equal(current.preset_id,id);
+    equal(current.sandbox,id);
+    equal(current.approval_policy,approval);
+    equal(result.revision,current.revision);
+    deepStrictEqual((await call('state.read')).permissions,current);
+  }
+});
+
+test('DSH model.list calls the catalog with the Cordis receiver it was read from', async t => {
+  const host = await startHost([]);
+  t.after(host.close);
+  const controller = {
+    async modelCatalog() {
+      return {groups:[{id:'local',models:[{id:'alpha',name:'Alpha'}]}],failures:[],routableProviders:['local']};
+    },
+  };
+  Object.defineProperty(host.ctx,'sessionController',{get() {
+    const receiver = Object.create(controller);
+    return Object.defineProperty(receiver,'modelCatalog',{value:function(this:unknown) {
+      equal(this,receiver);
+      return controller.modelCatalog();
+    }});
+  }});
+  const reply = await host.read(undefined, {op:'host_exchange',exchange:{
+    method:'host_exchange',revision:3,request_id:randomUUID(),op:'model.list',body:{},
+    target:{session_id:'test',binding_id:'bound'},route:{workspace_id:'ws',session:'test',mode:'continue'},
+  }});
+  equal(reply.status,'ok');
+  equal(validReply(reply.body),true);
+  deepStrictEqual((reply.body as unknown as {result:{models:unknown[]}}).result.models,
+    [{provider_id:'local',model_id:'alpha',label:'Alpha',available:true,efforts:[]}]);
 });
