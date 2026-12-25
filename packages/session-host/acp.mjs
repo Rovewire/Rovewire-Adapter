@@ -358,13 +358,14 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     }
   }
 
-  async function open({ id, readOnly = false, replay = readOnly, fork = false } = {}) {
+  async function open({ id, readOnly = false, replay = readOnly, fork = false, signal, onDispatch } = {}) {
+    if (signal?.aborted) throw failure('cancelled');
     if (opening || sessionId || reading) throw failure('session_busy');
     if (closing) throw failure('unavailable');
     if ((fork || id !== undefined) && !stringId(id)) throw failure('invalid_request');
     if (readOnly) {
       if (!stringId(id) || !replay || fork) throw failure('invalid_request');
-      return loadHistory(id);
+      return loadHistory(id, {signal});
     }
     const method = fork ? 'fork' : !id ? 'new' : replay || !capabilities.resume ? 'load' : 'resume';
     if (method !== 'new' && !capabilities[method]) throw failure('unsupported_capability');
@@ -384,7 +385,9 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
           opening.id = actual;
           opening.loaded = true;
         };
-        await call('session/' + name, { cwd, mcpServers:[], sessionId:target }, { timeoutMs:60000, onResult });
+        const creating = name === 'new' || name === 'fork';
+        await call('session/' + name, { cwd, mcpServers:[], sessionId:target },
+          { timeoutMs:60000, onResult, ...(creating && {onDispatch}) });
         if (!opening.loaded) throw failure('outcome_unknown');
         if (opening.replay?.overflow) throw failure('payload_too_large');
         return opening.id;
@@ -464,14 +467,16 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     renaming = true;
     try {
       if (commandTitle) return await renameByCommand(title, signal);
+      if (signal?.aborted) throw failure('cancelled');
       const stored = await call('session/set_title', {sessionId, title});
       if (!stringId(stored?.title)) throw failure('outcome_unknown');
       return stored.title;
     } finally { renaming = false; }
   }
 
-  async function select(kind, id) {
+  async function select(kind, id, {signal} = {}) {
     requireIdle();
+    if (signal?.aborted) throw failure('cancelled');
     const previous = config.control(kind);
     selecting = { kind, published:previous };
     try {

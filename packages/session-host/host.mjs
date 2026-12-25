@@ -15,10 +15,11 @@ const head = s => alias(s.id, s.sequence);
 const validTitle = value => typeof value === 'string' && !!value.trim() && value.length <= 256 &&
   !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
 const fault = (code, extra) => { throw new Rejection(code, extra); };
+const checkDeadline = signal => { if (signal?.aborted) fault('timeout'); };
 const failures = new Set(['session_busy','unsupported_capability','unsupported_semantics',
   'model_unavailable','invalid_request','authentication_required','provider_denied','rate_limited',
   'outcome_unknown','execution_failed','backpressure','history_unavailable','not_found','external_locked','stale_revision',
-  'unsupported_version','invalid_host_binary','incompatible_kernel','payload_too_large','cancelled']);
+  'unsupported_version','invalid_host_binary','incompatible_kernel','payload_too_large','cancelled','timeout']);
 const codeOf = err => err instanceof Rejection ? err.message :
   failures.has(err?.code) ? err.code : 'host_unavailable';
 
@@ -304,7 +305,7 @@ export class Host {
 
   // Reserve the operation ID before native I/O. Commit admission, local
   // changes and the response together. Replays return the original decision.
-  async #decide(peer, x, sessionId, action) {
+  async #decide(peer, x, sessionId, signal, action) {
     const key = alias(peer, x.request_id);
     const fact = {workspace:x.target.workspace_id, binding:x.route?.session,
       digest:x.route?.digest ?? alias(x)};
@@ -332,7 +333,7 @@ export class Host {
       decision.after?.();
       return result;
     } catch (error) {
-      const code = codeOf(error);
+      const code = signal?.aborted && codeOf(error) === 'cancelled' ? 'timeout' : codeOf(error);
       remember({error:code});
       fault(code);
     } finally {
@@ -364,7 +365,11 @@ export class Host {
     if (slot.session) return slot;
     // Only this acquisition owns the opening process. A warm session must
     // remain usable if a new turn is cancelled before dispatch.
+    // Stop a cold launch or a parent read on expiry. Once the native
+    // create/fork has left the process, keep the channel for the receipt.
     const cancelOpen = () => slot.lifetime.abort();
+    const onDispatch = () => signal?.removeEventListener('abort', cancelOpen);
+    let created = false;
     signal?.addEventListener('abort', cancelOpen, {once:true});
     try {
       if (signal?.aborted) fault('cancelled');
@@ -374,7 +379,11 @@ export class Host {
       if (fork && !caps.fork || replay && !fork && !caps.load ||
           s.native && !caps.load && !caps.resume) fault('unsupported_capability');
       if (readOnly && !caps.readOnlyReplay) fault('history_unavailable');
-      const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly});
+      const creating = !!fork || !s.native;
+      const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly,
+        ...(creating && {onDispatch}), signal});
+      created = creating;
+      if (!creating && signal?.aborted) fault('cancelled');
       if (!identifier(opened.id) || s.native && opened.id !== s.native || opened.id === fork)
         fault('outcome_unknown');
       // These versions allocate a process-local ID on session/new. Only
@@ -392,7 +401,8 @@ export class Host {
           if_match:{entity_revision:choices(this.install.agent, {...s, config:slot.config}, true).model?.revision},
         });
         if (slot.config.model !== proposed.id) {
-          slot.config = normalize(await driver.select('model', proposed.id));
+          checkDeadline(signal);
+          slot.config = normalize(await driver.select('model', proposed.id, {signal}));
           if (slot.config.model !== proposed.id) fault('outcome_unknown');
         }
       }
@@ -413,13 +423,15 @@ export class Host {
       return slot;
     } catch (err) {
       await this.#pool.discard(slot);
+      // Local validation or journal failure cannot undo a native child.
+      if (created) fault('outcome_unknown');
       throw err;
     } finally {
       signal?.removeEventListener('abort', cancelOpen);
     }
   }
 
-  async #open(peer, x, root, source) {
+  async #open(peer, x, root, signal, source) {
     const {body, op} = x;
     const workspace = x.target.workspace_id;
     const bind = op === 'session.bind';
@@ -440,11 +452,12 @@ export class Host {
     const probe = mode === 'continue' && s.native && !this.#pool.owns(s.id) &&
       !Object.keys(this.#flags).length;
     if (!bind || s.imported || probe || this.#refresh(s)) {
-      slot = await this.#attach(s, {fork:source?.native, readOnly:mode === 'read',
+      slot = await this.#attach(s, {signal, fork:source?.native, readOnly:mode === 'read',
         initial:body.model_id ? body : undefined});
       if (mode === 'read') await this.#pool.discard(slot);
       else this.#pool.idle(slot);
     }
+    if (bind) checkDeadline(signal);
     return { commit:() => this.#result(peer, x, s, mode, source?.id) };
   }
 
@@ -454,18 +467,19 @@ export class Host {
     return session;
   }
 
-  async #select(x, s) {
+  async #select(x, s, signal) {
     const agent = this.install.agent;
     selection(agent, s, x);
-    const slot = await this.#attach(s);
+    const slot = await this.#attach(s, {signal});
     try {
+      checkDeadline(signal);
       const {kind, field, id} = selection(agent, s, x);
       const previous = slot.config;
       const revision = kind === 'reasoning' ? 'model' : kind;
       s.settingsRevisions ??= {};
       let config;
       try {
-        config = normalize(await slot.driver.select(kind, id));
+        config = normalize(await slot.driver.select(kind, id, {signal}));
         if (this.#pool.get(s.id) !== slot || config[kind] !== id) fault('outcome_unknown');
       } catch (err) {
         if (!['outcome_unknown','host_unavailable'].includes(codeOf(err))) throw err;
@@ -670,7 +684,7 @@ export class Host {
       const driver = this.#pool.get(s.id)?.driver;
       if (run.compact || !driver?.capabilities.steer || !driver.steer) fault('unsupported_capability');
       const {text} = prompt(x, false);
-      const guide = await driver.steer(text);
+      const guide = await driver.steer(text, {signal});
       return {commit:() => {
         // ZCode persists a guided row. It must not become a second public
         // message on later import. Never store the ephemeral steering text.
@@ -692,19 +706,21 @@ export class Host {
         const before = s.config;
         const slot = await this.#attach(s, {signal});
         this.#pool.idle(slot);
-        if (signal?.aborted || this.#closing) fault('gateway_unavailable');
+        checkDeadline(signal);
+        if (this.#closing) fault('gateway_unavailable');
         if (changedSettings(before, slot.config)) fault('stale_revision');
       }
       return this.#start(peer, x, s);
     }
-    if (op.endsWith('.select')) return this.#select(x, s);
-    if (op === 'session.fork_latest') return this.#open(peer, x, s.root, s);
+    if (op.endsWith('.select')) return this.#select(x, s, signal);
+    if (op === 'session.fork_latest') return this.#open(peer, x, s.root, signal, s);
     if (op === 'session.rename') {
       if (!validTitle(body.title)) fault('invalid_request');
-      const slot = await this.#attach(s);
+      const slot = await this.#attach(s, {signal});
       try {
         if (!slot.driver.rename || !(slot.driver.capabilities.rename || s.native && s.sequence && slot.config.commandRename))
           fault('unsupported_capability');
+        checkDeadline(signal);
         const stored = await slot.driver.rename(body.title, {signal});
         if (this.#pool.get(s.id) !== slot || !validTitle(stored)) fault('outcome_unknown');
         return {commit:() => {
@@ -716,7 +732,7 @@ export class Host {
       } finally { this.#pool.idle(slot); }
     }
     if (op === 'session.resume') {
-      const slot = await this.#attach(s);
+      const slot = await this.#attach(s, {signal});
       this.#pool.idle(slot);
       return {commit:() => ({receipt:receipt(x), session:this.#entry(s, false)})};
     }
@@ -732,7 +748,8 @@ export class Host {
   }
 
   async #route(peer, x, signal) {
-    if (this.#closing || signal?.aborted) fault('gateway_unavailable');
+    if (this.#closing) fault('gateway_unavailable');
+    checkDeadline(signal);
     const {op, target, body} = x;
     // Keep verification inside the reply boundary. A missing path or an
     // invalid installation must not tear down a healthy Gateway connection.
@@ -751,9 +768,9 @@ export class Host {
     const check = () => {
       if (x.if_match && x.if_match.profile_epoch !== manifest.profile_epoch) fault('stale_revision');
     };
-    if (open) return this.#decide(peer, x, body.native_handle, () => {
+    if (open) return this.#decide(peer, x, body.native_handle, signal, () => {
       check();
-      return this.#open(peer, x, ws.root);
+      return this.#open(peer, x, ws.root, signal);
     });
 
     const b = this.#journal.find('binding', this.install.host, peer, target.session_id);
@@ -771,7 +788,7 @@ export class Host {
       // A native steer may wait for the current turn. Cancellation targets
       // its exact peer, turn and attempt and must not wait behind that write.
       const lock = op === 'attempt.cancel' ? undefined : s.id;
-      return this.#decide(peer, x, lock, () => {
+      return this.#decide(peer, x, lock, signal, () => {
         check();
         available();
         return this.#mutate(peer, x, s, signal);

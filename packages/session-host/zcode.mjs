@@ -183,7 +183,10 @@ export async function connect(options) {
     await rpc.call('v4/conversation/unsubscribe', sub.target);
   }
 
-  async function command(type, payload, { id = sessionId, commandId = randomUUID(), base, onDispatch } = {}) {
+  async function command(type, payload, { id = sessionId, commandId = randomUUID(), base, onDispatch, signal:request } = {}) {
+    // Expiry can prevent a write. After dispatch the native ACK or inbox
+    // decides its outcome, even if the original caller has gone away.
+    if (request?.aborted) throw failure('cancelled');
     const envelope = {
       commandId, clientId, sessionId: id, workspace, issuedAt: Date.now(), type, payload,
       ...(pluginDiscoveryUi && { pluginDiscoveryUi }), ...base,
@@ -443,7 +446,8 @@ export async function connect(options) {
     return pages.reverse().flat();
   }
 
-  async function open({ id, replay = false, fork = false, readOnly } = {}) {
+  async function open({ id, replay = false, fork = false, readOnly, signal, onDispatch } = {}) {
+    if (signal?.aborted) throw failure('cancelled');
     if (closed) throw failure('unavailable');
     if (opening || sessionId || (fork && !id) || (id !== undefined && !validId(id))) {
       throw failure('invalid_request');
@@ -452,6 +456,7 @@ export async function connect(options) {
       throw failure('unsupported_capability');
     }
     opening = true;
+    let created = false;
     try {
       if (id && replay && !fork && readOnly !== false && capabilities.readOnlyReplay) {
         // historyFirst can publish the persisted rows before the server's
@@ -470,7 +475,8 @@ export async function connect(options) {
       }
       if (!id) {
         // Session scope leaves the project's permission preference untouched.
-        const ack = await command('createSession', { workspaceId: cwd, permissionScope: 'session' }, { id: null });
+        const ack = await command('createSession', { workspaceId: cwd, permissionScope: 'session' }, { id: null, onDispatch, signal });
+        created = true;
         id = ack.result?.sessionId;
         if (!validId(id)) throw failure('outcome_unknown');
       }
@@ -481,7 +487,8 @@ export async function connect(options) {
         if (!latest?.actions?.canFork || !latest.entityId || state.availability?.fork?.allowed === false) {
           throw failure('unsupported_capability');
         }
-        const ack = await command('forkAssistant', { target: targetOf(latest) }, { base: cas(state) });
+        const ack = await command('forkAssistant', { target: targetOf(latest) }, { base: cas(state), onDispatch, signal });
+        created = true;
         const child = ack.result?.sessionId;
         if (!validId(child) || child === id) throw failure('outcome_unknown');
         await unsubscribe(conversationFeed);
@@ -493,6 +500,7 @@ export async function connect(options) {
       return { id: sessionId, config: current, ...(replay && { history }) };
     } catch (error) {
       await close();
+      if (created) throw failure('outcome_unknown');
       throw error;
     } finally {
       opening = false;
@@ -522,7 +530,7 @@ export async function connect(options) {
     onEvent({ type: 'config', config: current });
   }
 
-  async function rename(title) {
+  async function rename(title, {signal} = {}) {
     await requireSession();
     if (active || renaming || selecting || ['running', 'prewarming'].includes(state.control.phase)) {
       throw failure('session_busy');
@@ -531,7 +539,7 @@ export async function connect(options) {
     const { meta, revision, logEpoch } = state;
     renaming = true;
     try {
-      const ack = await command('renameSession', { title });
+      const ack = await command('renameSession', { title }, {signal});
       if (ack.status === 'noop' || ack.revisionAtDecision < 0) throw failure('outcome_unknown');
       // The title frame can precede the ACK. Even an identical title needs
       // a fresh native observation, never the snapshot from before the write.
@@ -548,15 +556,15 @@ export async function connect(options) {
     } finally { renaming = false; }
   }
 
-  async function select(kind, id) {
+  async function select(kind, id, {signal} = {}) {
     await requireSession();
     if (renaming || selecting) throw failure('session_busy');
     selecting = true;
-    try { return await selectConfig(kind, id); }
+    try { return await selectConfig(kind, id, signal); }
     finally { selecting = false; }
   }
 
-  async function selectConfig(kind, id) {
+  async function selectConfig(kind, id, signal) {
     const { type, payload } = configCommand(current, kind, id);
     if (kind === 'model') {
       const options = catalog.configOptions.find(v => v.id === 'model')?.options;
@@ -566,7 +574,7 @@ export async function connect(options) {
     const matches = () => current[kind] === id &&
       !(kind === 'permission' && state.config.planEnabled === true);
     if (matches()) return current;
-    const ack = await command(type, payload, { base: cas(state) });
+    const ack = await command(type, payload, { base: cas(state), signal });
     // The command may commit before its coalesced notification is delivered.
     if (!matches() || state.revision < ack.revisionAtDecision) {
       try { await conversationFeed.refresh(); }
@@ -804,7 +812,7 @@ export async function connect(options) {
     return turn.promise;
   }
 
-  async function steer(text) {
+  async function steer(text, {signal} = {}) {
     await requireSession();
     const turn = active;
     if (turn?.submitted && !turn.accepted) await turn.admission;
@@ -812,7 +820,7 @@ export async function connect(options) {
         !['guide', 'enqueue'].includes(state.inputRouting?.mode)) throw failure('unsupported_capability');
     if (typeof text !== 'string' || !text.trim()) throw failure('invalid_request');
     const id = randomUUID();
-    const ack = await command('sendText', { text, requestedDelivery: 'guide' }, { commandId: id });
+    const ack = await command('sendText', { text, requestedDelivery: 'guide' }, { commandId: id, signal });
     // Older 0.18 servers call both guided and queued admissions "queue".
     // Check the ledger or a promoted guided row before reporting success.
     if (ack.result?.delivery === 'guide') return {commandId:id};

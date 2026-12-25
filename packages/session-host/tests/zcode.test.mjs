@@ -109,6 +109,34 @@ test('fork uses the stable assistant target and binds only the returned child', 
   assert.equal((await instance.prompt({ text: 'Continue' })).stopReason, 'end_turn');
 });
 
+test('expiry during a parent read blocks the fork before dispatch', limit, async t => {
+  const { instance } = await driver(t, 'fork');
+  const controller = new AbortController();
+  const refresh = Subscription.prototype.refresh;
+  t.mock.method(Subscription.prototype, 'refresh', async function () {
+    const result = await refresh.call(this);
+    if (this.params.topic.startsWith('conversation/')) controller.abort();
+    return result;
+  });
+  let writes = 0;
+  await assert.rejects(instance.open({id:'sess_old', fork:true, replay:true,
+    signal:controller.signal, onDispatch:() => writes++}), {code:'cancelled'});
+  assert.equal(writes,0);
+});
+
+test('a lost child snapshot after a fork ACK cannot report no effect', limit, async t => {
+  const { instance } = await driver(t, 'fork');
+  const refresh = Subscription.prototype.refresh;
+  t.mock.method(Subscription.prototype, 'refresh', function () {
+    if (this.params.topic.startsWith('conversation/sess_child')) throw new Error('missing child');
+    return refresh.call(this);
+  });
+  let writes = 0;
+  await assert.rejects(instance.open({id:'sess_old', fork:true, replay:true,
+    onDispatch:() => writes++}), {code:'outcome_unknown'});
+  assert.equal(writes,1);
+});
+
 test('rename confirms an early custom title and ignores stale, generated and duplicate updates', limit, async t => {
   const { instance, events } = await driver(t, 'rename');
   assert.equal(instance.capabilities.rename, true);

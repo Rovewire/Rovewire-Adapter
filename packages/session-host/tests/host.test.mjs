@@ -65,7 +65,7 @@ function rig(t, agent = 'opencode', version = '1.0.0') {
         view_id: binding.view_id, digest: alias(op, target, body, request.if_match), ...route };
     } else if (route) request.route = route;
     if (opts.resources) request.resources = opts.resources;
-    const reply = await host.exchange(peer, request);
+    const reply = await host.exchange(peer, request, opts.signal);
     assert.equal(reply.request_id, request_id);
     assert.equal(reply.op, op);
     assert.doesNotMatch(JSON.stringify(reply), /private native diagnostic/);
@@ -1152,6 +1152,84 @@ test('a local frame rejection before native dispatch leaves a recoverable failur
   const {turn} = await s.begin('smaller prompt',{match:{head:view.head}});
   turn.finish();
   await s.settled();
+});
+
+test('an expired cold create never reaches the native session or retries the same request', async t => {
+  const r = rig(t);
+  const owner = new AbortController();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    owner.abort();
+    return driver;
+  };
+  const request_id = randomUUID();
+  const request = {profile:{}};
+  const error = await r.send('session.create',request,{signal:owner.signal,request_id,error:'timeout'});
+  assert.equal(error.effect,'none');
+  r.host.connect = connect;
+  await r.send('session.create',request,{request_id,error:'timeout'});
+  assert.equal(r.native.opens.length,0);
+  await r.create();
+  assert.equal(r.native.opens.length,1);
+});
+
+test('an expired cold selection, rename or resume cannot mutate the reopened session', async t => {
+  const r = rig(t);
+  r.native.capabilities.rename = true;
+  const s = await r.create();
+  const match = {entity_revision:(await s.state()).permissions.revision};
+  await s.call('session.release');
+  const connect = r.host.connect;
+  for (const [op,body] of [['permission.select',permission('all')], ['session.rename',{title:'Test'}], ['session.resume',{}]]) {
+    const controller = new AbortController();
+    r.host.connect = async options => {
+      const driver = await connect(options);
+      const open = driver.open;
+      driver.open = async input => {
+        const result = await open(input);
+        controller.abort();
+        return result;
+      };
+      return driver;
+    };
+    const opts = {request_id:randomUUID(),error:'timeout', ...(op === 'permission.select' && {match})};
+    assert.equal((await s.call(op,body,{...opts,signal:controller.signal})).effect,'none');
+    r.host.connect = connect;
+    await s.call(op,body,opts);
+  }
+  assert.deepEqual(r.native.selections,[]);
+  assert.deepEqual(r.native.titles,[]);
+  await s.call('session.resume');
+  assert.equal((await s.state()).permissions.preset_id,'ask');
+});
+
+test('a dispatched native create survives expiry but an additional model write does not', async t => {
+  const r = rig(t);
+  const connect = r.host.connect;
+  for (const select of [false,true]) {
+    const controller = new AbortController();
+    r.host.connect = async options => {
+      const driver = await connect(options);
+      const open = driver.open;
+      driver.open = input => {
+        input.onDispatch();
+        controller.abort();
+        assert.equal(options.signal.aborted,false);
+        return open(input);
+      };
+      return driver;
+    };
+    const request = {profile:{},...(select && {provider_id:'remote', model_id:'lab/large'})};
+    const opts = {request_id:randomUUID(),route:{digest:alias(request)},...(select && {error:'outcome_unknown'})};
+    const reply = await r.send('session.create',request,{...opts,signal:controller.signal});
+    if (select) assert.equal(reply.effect,'unknown');
+    else assert.equal(reply.receipt.state,'completed');
+    const again = await r.send('session.create',request,opts);
+    assert.deepEqual(JSON.parse(JSON.stringify(again)), JSON.parse(JSON.stringify(reply)));
+  }
+  assert.equal(r.native.sessions.size,2);
+  assert.equal(r.native.selections.length,0);
 });
 
 test('cancel while resuming ends the opening child without starting a prompt', {timeout:12000}, async t => {
