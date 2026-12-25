@@ -82,7 +82,13 @@ function handlePrompt(blocks) {
     done();
     return;
   }
-  if (scenario.startsWith('compact-')) {
+  if (scenario === 'title-events') {
+    update('session_info_update',{title:'Updated'});
+    update('session_info_update',{title:null},'another');
+    update('session_info_update',{updatedAt:'2026-01-01T00:00:00Z'});
+    update('session_info_update',{title:null});
+    done();
+  } else if (scenario.startsWith('compact-')) {
     assert.equal(text,'/compact preserve filenames');
     if (scenario === 'compact-reject') {
       chunk('/compact failed: private native diagnostic');
@@ -214,6 +220,11 @@ for await (const line of createInterface({ input:process.stdin })) {
       }
       if (scenario === 'fork' && method === 'session/load') assert.equal(p.sessionId, 'child');
       sessionId = method === 'session/fork' ? 'child' : p.sessionId ?? 'new';
+      if (scenario === 'title-events') {
+        update('session_info_update',{title:'Existing'});
+        update('session_info_update',{title:null},'another');
+        update('session_info_update',{updatedAt:'2026-01-01T00:00:00Z'});
+      }
       if (scenario === 'read-interactive') {
         ask('approval', 'session/request_permission', { sessionId, ...permission });
         break;

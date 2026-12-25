@@ -9,6 +9,9 @@ import { invalidParams, respond } from './acp-interactions.mjs';
 const supported = flag => flag === true || !!flag && typeof flag === 'object' && !Array.isArray(flag);
 const stringId = value => typeof value === 'string' && value.length > 0;
 const settings = new Set(['config_option_update','current_mode_update','current_model_update','available_commands_update']);
+// An omitted title leaves the prior value intact. An explicit null clears it.
+const titleUpdate = update => update.sessionUpdate === 'session_info_update' &&
+  (update.title === null || stringId(update.title));
 const textBlock = text => ({ type:'text', text });
 
 // Never copy a provider diagnostic into assistant history. Older clients
@@ -188,6 +191,11 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
   let sessionId, opening, reading, turn, closing, selecting;
   let rpc, renaming = false;
 
+  function applyOpening(update) {
+    if (titleUpdate(update)) opening.title = update.title;
+    else config.apply(update);
+  }
+
   function onNotification(method, params) {
     if (closing || !params) return;
     if (reading) {
@@ -205,8 +213,8 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     const { update } = params;
     if (opening) {
       if (opening.id && params.sessionId !== opening.id) return;
-      if (settings.has(update.sessionUpdate)) {
-        if (opening.loaded) return config.apply(update);
+      if (settings.has(update.sessionUpdate) || titleUpdate(update)) {
+        if (opening.loaded) return applyOpening(update);
         // Copilot can announce slash commands before session/new returns its ID.
         const early = opening.settings;
         if (!early.has(params.sessionId) && early.size < 16) early.set(params.sessionId, new Map());
@@ -223,7 +231,7 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
       config.apply(update);
       if (selecting) selecting.published = config.control(selecting.kind);
       onEvent({ type:'config', config:snapshot() });
-    } else if (!renaming && update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
+    } else if (!renaming && titleUpdate(update)) {
       onEvent({type:'title', title:update.title});
     } else if (turn) {
       if (turn.compressionReport !== undefined && turn.compressionReport.length < 1024 &&
@@ -383,7 +391,7 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
           const creating = name === 'new' || name === 'fork';
           const actual = creating ? result.sessionId : result.sessionId ?? target;
           if (!stringId(actual) || name === 'fork' && actual === target || !creating && actual !== target) return;
-          for (const update of opening.settings.get(actual)?.values() ?? []) config.apply(update);
+          for (const update of opening.settings.get(actual)?.values() ?? []) applyOpening(update);
           opening.settings.clear();
           config.apply(result);
           opening.id = actual;
@@ -417,7 +425,8 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
         }
       }
       sessionId = actual;
-      return { id:sessionId, config:snapshot(), ...(opening.replay && { history:opening.replay.items }) };
+      return { id:sessionId, config:snapshot(), ...(Object.hasOwn(opening,'title') && {title:opening.title}),
+        ...(opening.replay && { history:opening.replay.items }) };
     } finally {
       opening = undefined;
     }

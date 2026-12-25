@@ -129,8 +129,10 @@ export class Host {
       ...this.#options(slot.cwd), signal:slot.lifetime.signal,
       onEvent:event => {
         if (!current()) return;
-        if (event.type === 'title' && slot.session && validTitle(event.title)) {
-          slot.session.title = event.title;
+        if (event.type === 'title') {
+          if (event.title !== null && !validTitle(event.title)) return;
+          if (!slot.session) { slot.pendingTitle = event.title; return; }
+          slot.session.title = event.title ?? title();
           slot.session.nativeTitle = true;
           this.#journal.save(slot.session);
           this.#notify(slot.id);
@@ -412,6 +414,12 @@ export class Host {
       }
       if (this.#closing || this.#pool.get(s.id) !== slot) fault('outcome_unknown');
       this.install.verify?.({project:s.root});
+      const observed = Object.hasOwn(slot,'pendingTitle') ? slot.pendingTitle : opened.title;
+      delete slot.pendingTitle;
+      if (observed === null || validTitle(observed)) {
+        s.title = observed ?? title();
+        s.nativeTitle = true;
+      }
       if (!refresh || !readOnly) s.config = slot.config;
       this.#observe(caps, s.config);
       this.#journal.atomic(() => {

@@ -1069,6 +1069,29 @@ const imagePrompt = (s,error='unsupported_semantics') => s.call('message.submit'
     {type:'image',id:'asset',resource_id:'gateway-resource'}],
 },{match:{head:s.head},resources:{asset:{media_type:'image/png',data:'YWJj'}},error});
 
+test('a cleared native title survives the first turn and a new adapter process', async t => {
+  const r = rig(t);
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, async open(input) { return {...await driver.open(input),title:'Existing'}; }};
+  };
+  const s = await r.create();
+  const current = async () => (await r.send('catalog.list')).sessions[0].title;
+  assert.equal(s.session.title,'Existing');
+  const {onEvent} = r.native.connections[0];
+  onEvent({type:'title',title:'New title'});
+  onEvent({type:'title'});
+  assert.equal(await current(),'New title');
+  onEvent({type:'title',title:null});
+  assert.equal(await current(),'New conversation');
+  const {turn} = await s.begin('Keep the title cleared');
+  turn.finish();
+  await s.settled();
+  await r.restart();
+  assert.equal(await current(),'New conversation');
+});
+
 test('Cline 3.0.77 exposes Plan and Act on drafts and keeps live approval choices on saved tasks', async t => {
   const r = rig(t,'cline','3.0.77');
   const s = await r.create();

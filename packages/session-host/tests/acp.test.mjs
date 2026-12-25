@@ -380,6 +380,16 @@ test('agent cancellation withdraws only its matching question and leaves the pro
   assert.equal(signals.get('string').aborted, false);
 });
 
+test('opening titles are scoped by native ID and only an explicit clear removes one', timed, async t => {
+  const events = [];
+  const driver = await client(t,'title-events',{onEvent:e => events.push(e)});
+  assert.equal((await driver.open()).title,'Existing');
+  await driver.prompt({text:'replace and clear'});
+  assert.deepEqual(events.filter(e => e.type === 'title'), [
+    {type:'title',title:'Updated'}, {type:'title',title:null},
+  ]);
+});
+
 test('session titles require the negotiated ACP capability and a stored value', timed, async t => {
   const driver = await client(t, 'titles');
   assert.equal(driver.capabilities.rename,true);
