@@ -507,7 +507,7 @@ export class Host {
     const command = compact || x.op === 'command.invoke';
     const commandId = compact ? this.#compactCommand(s.config) : x.body.command_id;
     const commandArgs = compact ? x.body.instructions ?? '' : x.body.arguments;
-    if (compact && commandArgs && !['kimi-code','minimax-code'].includes(this.install.agent)) fault('unsupported_semantics');
+    if (compact && commandArgs && !['kimi-code','minimax-code','copilot'].includes(this.install.agent)) fault('unsupported_semantics');
     if (x.if_match.head !== head(s)) fault('stale_revision');
     if (x.body.acknowledged_queue_revision !== undefined) fault('unsupported_semantics');
     if (this.#active.size >= 2) fault('backpressure');
@@ -560,7 +560,13 @@ export class Host {
       // or dispatch a pending prompt using different native settings.
       if (changedSettings(before, slot.config)) fault('stale_revision');
       if (input.commandId && !slot.config.commands.some(item => item.id === input.commandId)) fault('stale_revision');
-      if (input.compact && this.#compactCommand(slot.config) !== input.commandId) fault('stale_revision');
+      const nativeCompact = this.#compactCommand(slot.config);
+      if (input.compact && nativeCompact !== input.commandId) fault('stale_revision');
+      // These native commands display a reply but do not append it to
+      // session/load. Keep it in our journal without expecting an echo.
+      const command = !input.images.length && input.text.startsWith('/') && input.text.slice(1).split(' ',1)[0];
+      const compact = input.compact || this.install.agent !== 'zcode' && !!nativeCompact && command === nativeCompact;
+      const rename = slot.config.commandRename && command === 'rename';
       if (input.images.length && (!slot.driver.capabilities.images || slot.config.imageInput === false))
         fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);
@@ -575,7 +581,7 @@ export class Host {
         dispatched = true;
         delete slot.draftId;
       }});
-      replay = this.install.agent === 'zcode' && input.compact ? 'local' : reply.replay;
+      replay = reply.replay ?? (compact || rename ? 'local' : undefined);
       if (reply.stopReason === 'end_turn') outcome = 'completed';
       else if (reply.stopReason === 'cancelled') outcome = 'interrupted';
       else if (['refusal','max_tokens','max_turn_requests','error','failed'].includes(reply.stopReason)) {

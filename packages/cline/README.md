@@ -35,6 +35,10 @@ defaults. If a background restart changes a previously observed setting,
 the pending message fails before being sent. Review the current settings
 before submitting it again.
 
+Cline CLI 3.0.77 can load a known task but does not publish an ACP
+session list. You can reopen conversations started here. Other Cline
+tasks do not appear in the project picker.
+
 Cline CLI 3.0.77 accepts only text in its ACP prompt handler, even though the
 initial handshake reports support for images. Image input is unavailable
 for this version so an attachment cannot be silently dropped.

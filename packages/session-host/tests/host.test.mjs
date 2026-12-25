@@ -1548,19 +1548,21 @@ test('an old writer cannot dispatch over an unseen native tail after a managed t
   assert.equal(r.native.prompts.length,2);
 });
 
-test('Kimi context compaction carries instructions without adding a user prompt', async t => {
-  const r = rig(t,'kimi-code','2.11.0');
-  r.native.initial.commands = [{id:'compact'}];
-  const s = await r.create();
-  assert.equal(s.manifest.operations['context.compact'].enabled,true);
-  const started = r.native.started.promise;
-  await s.call('context.compact',{instructions:'Keep filenames.'},{match:{head:s.head}});
-  const turn = await started;
-  assert.equal(turn.text,'/compact Keep filenames.');
-  assert.equal((await s.state()).controls.can_steer,false);
-  turn.finish();
-  assert.ok((await s.settled()).records.every(row=>row.payload.role !== 'user'));
-});
+for (const [agent,version] of [['kimi-code','2.11.0'],['copilot','1.0.129'],['minimax-code','0.9.2']]) {
+  test(agent + ' compaction carries instructions without adding a user prompt', async t => {
+    const r = rig(t,agent,version);
+    r.native.initial.commands = [{id:'compact'}];
+    const s = await r.create();
+    assert.equal(s.manifest.operations['context.compact'].enabled,true);
+    const started = r.native.started.promise;
+    await s.call('context.compact',{instructions:'Keep filenames.'},{match:{head:s.head}});
+    const turn = await started;
+    assert.equal(turn.text,'/compact Keep filenames.');
+    assert.equal((await s.state()).controls.can_steer,false);
+    turn.finish();
+    assert.ok((await s.settled()).records.every(row=>row.payload.role !== 'user'));
+  });
+}
 
 test('a Kimi skill named compact cannot be invoked by a native context operation on cold resume', async t => {
   const r = rig(t,'kimi-code','2.11.0');
@@ -1814,6 +1816,35 @@ test('a withdrawal cannot change a committed selection receipt or advertise orph
   assert.deepEqual(await s.call('permission.select',permission('all'),opts),receipt);
   assert.equal(r.native.selections.length,1);
 });
+
+for (const [agent,version] of [['copilot','1.0.129'],['minimax-code','0.9.2']]) {
+  test(agent + ' keeps local command output but requires the actual replies on reimport', async t => {
+    const r = rig(t,agent,version);
+    r.native.capabilities.readOnlyReplay = true;
+    const original = [{role:'user',text:'first'}, {role:'assistant',text:'original reply'}];
+    const external = {cwd:r.root,title:'Local',config:{...config,commands:[{id:'compact'}]},
+      history:[...original]};
+    r.native.sessions.set('local',external);
+    await r.host.inventory();
+    const [item] = (await r.send('catalog.list')).sessions;
+    const s = await r.bind(item);
+    const {turn} = await s.begin('/compact');
+    turn.emit({type:'text',text:'native command output'});
+    turn.finish();
+    const before = await s.settled();
+    await r.restart();
+    external.history = [original[0]];
+    await r.host.inventory();
+    await r.send('session.bind',{native_handle:item.native_handle,mode:'read'},
+      {peer:reader,error:'history_unavailable'});
+    external.history = [...original,{role:'user',text:'another'}];
+    await r.host.inventory();
+    const reopened = await r.bind(item,'read');
+    const more = await reopened.history(before.checkpoint);
+    assert.deepEqual(more.records.map(r => r.payload.blocks[0].text),['another']);
+    assert.deepEqual((await reopened.history()).records.slice(0,before.records.length),before.records);
+  });
+}
 
 for (const success of [true,false]) {
   test('Kimi reconciles only confirmed, earlier compaction gaps, success=' + success, async t => {

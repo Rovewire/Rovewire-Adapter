@@ -80,7 +80,7 @@ Kimi starts with project watching disabled unless the user set
   publish `context.compact` through their native `/compact` command. Hermes
   0.22.7+395.g36b29e8 uses `/compress`. The agent must advertise the command
   in the active session. A Kimi skill with the same name disables this
-  mapping. Only Kimi and MiniMax accept additional instructions. The agent
+  mapping. Kimi, MiniMax and Copilot accept additional instructions. The agent
   decides whether the conversation is long enough to summarize.
 - Cline, Copilot CLI 1.0.129 and MiniMax Code 0.9.2 may discard an empty
   native session when their process exits. Rovewire can reopen an unsent
@@ -158,7 +158,8 @@ With the general gateway variables above, run each of these tests separately.
   message for ZCode, Kimi, Copilot, Hermes and MiniMax.
 - `tests/gateway-goal.real.mjs` checks ZCode's stored goal and verifier result.
 - `tests/gateway-import.real.mjs` checks discovery, replay and continuation
-  after another client adds messages in Kimi or ZCode.
+  after another client adds messages in Kimi, ZCode, OpenCode, Kilo,
+  Copilot or MiniMax.
 
 These runs validate the simulated provider or signed-out behavior.
 They cannot qualify a live account.

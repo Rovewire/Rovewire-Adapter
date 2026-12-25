@@ -35,11 +35,12 @@ async function seed(agent, profile, signal, existing) {
 }
 
 test('native discovery, read import and continuation with real ' + agent, {timeout:270000}, async t => {
-  assert.ok(['kimi-code','zcode'].includes(agent));
+  assert.ok(['kimi-code','zcode','copilot','opencode','kilo','minimax-code'].includes(agent));
   assert.ok(Object.values(networkInterfaces()).flat().every(a => a.internal), 'Require loopback-only networking');
   const entry = requiredPath('ROVEWIRE_AGENT_ENTRY');
-  const installation = {entry_path:entry, kind:process.env.ROVEWIRE_AGENT_KIND,
-    package_root:requiredPath('ROVEWIRE_AGENT_ROOT')};
+  const kind = process.env.ROVEWIRE_AGENT_KIND;
+  const installation = {entry_path:entry, kind,
+    ...(kind !== 'native' && {package_root:requiredPath('ROVEWIRE_AGENT_ROOT')})};
   const root = mkdtempSync(join(tmpdir(),'rw-'));
   t.after(() => rmSync(root, {recursive:true, force:true, maxRetries:3}));
   const provider = await startLoopbackProvider({requireAuth:false, reply:info =>
@@ -125,12 +126,25 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
         await command('command.invoke',{command_id:'help',arguments:''});
         assert.equal(provider.requests.length,count);
       }
-      await command('context.compact',{});
+      if (agent === 'copilot') {
+        const before = provider.requests.length;
+        await command('command.invoke',{command_id:'rename',arguments:'First local title'});
+        const title = 'RW imported 新标题';
+        const renamed = await writer('session.rename',{title},{profile_epoch:current.profile_epoch});
+        assert.equal(renamed.title,title);
+        assert.equal(provider.requests.length,before);
+      }
+      const compact = ['kimi-code','zcode','copilot','minimax-code'].includes(agent);
+      if (compact) await command('context.compact',agent === 'copilot' ? {instructions:'Preserve project details.'} : {});
       const beforeRefresh = await writer('history.page');
       const count = provider.requests.length;
       await writer('session.release',{},{profile_epoch:current.profile_epoch});
       await gateway.inventory();
       await bind('read');
+      if (agent === 'copilot') {
+        const {sessions} = await call('catalog.list',{host_ref});
+        assert.equal(sessions.find(s => s.native_handle === native_handle)?.title,'RW imported 新标题');
+      }
       assert.deepEqual((await writer('history.page')).records,beforeRefresh.records);
       assert.equal(provider.requests.length,count);
       await seed(agent,profile,t.signal,native);
@@ -143,7 +157,8 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       assert.deepEqual(more.events.map(r => r.payload.role),['user','assistant']);
       assert.equal(text([more.events[0]]),extra);
       assert.equal(provider.requests.length,afterCompact);
-      t.diagnostic('Native commands preserved the original view and a new external turn arrived once after compaction.');
+      t.diagnostic('Rediscovery preserved the original view and a new external turn arrived once' +
+        (compact ? ' after compaction.' : '.'));
       // A removable volume may disappear before the owner's next update.
       // Revoke it while missing, then verify the same identity on return.
       const other = join(root,'secondary');

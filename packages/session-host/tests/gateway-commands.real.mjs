@@ -80,7 +80,7 @@ test(agent + ' handles native compaction after a completed exchange',{timeout:30
             content:[{id:'note', type:'text', text}]});
         }
       }
-      await submit('context.compact',['kimi-code','minimax-code'].includes(agent) ? {instructions:'Preserve project details.'} : {});
+      await submit('context.compact',['kimi-code','minimax-code','copilot'].includes(agent) ? {instructions:'Preserve project details.'} : {});
       const before = provider.requests.length;
       await submit('message.submit',{mode:'start',client_message_id:randomUUID(),
         content:[{id:'continue',type:'text',text:'Continue using the summarized context.'}]});
