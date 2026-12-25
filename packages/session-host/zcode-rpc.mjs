@@ -32,6 +32,7 @@ export function nativeFailure(detail, fallback = 'execution_failed') {
 
 const maxLine = 16 * 1024 * 1024;
 const maxPickerDrain = 64 * 1024 * 1024;
+const rpcTimeoutMs = 30_000;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const validId = id => Number.isSafeInteger(id) || (typeof id === 'string' && id.length <= 256);
 
@@ -231,7 +232,27 @@ export class ZCodeRpc {
     this.#pending.get(id)?.finish(Object.hasOwn(msg, 'error') ? nativeFailure(msg.error) : null, msg.result);
   }
 
-  async call(method, params, { signal, timeoutMs = 30000, onResult, onDispatch, optionalModelPicker } = {}) {
+  // Only the caller's wait expires early. Keep the native request ID and
+  // its original deadline so even a partial, oversized reply is validated
+  // before reading the next frame. A late picker can still update the UI.
+  async modelPicker(params, { signal, waitMs, onResult }) {
+    if (signal?.aborted || waitMs <= 0) return;
+    const waiting = Promise.withResolvers();
+    const release = () => waiting.resolve();
+    const timer = waitMs < rpcTimeoutMs ? setTimeout(release, waitMs).unref() : undefined;
+    signal?.addEventListener('abort', release, { once: true });
+    try {
+      await Promise.race([
+        this.call('session/resume', params, { optionalModelPicker: true, onResult }),
+        waiting.promise,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', release);
+    }
+  }
+
+  async call(method, params, { signal, timeoutMs = rpcTimeoutMs, onResult, onDispatch, optionalModelPicker } = {}) {
     if (!this.#io.writable || this.#pending.size >= 64) throw failure('unavailable');
     if (signal?.aborted) throw failure('cancelled');
     const id = ++this.#seq;

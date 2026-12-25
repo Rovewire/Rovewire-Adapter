@@ -21,9 +21,9 @@ test('a framed host cancels stalled operations before the corresponding Gateway 
   const token = 'a'.repeat(64);
   const calls = new EventEmitter();
   const server = serve({
-    async exchange(_peer, command, signal) {
+    async exchange(_peer, command, signal, deadlineMs) {
       assert.ok(signal);
-      calls.emit('dispatch', (command as Native).op, signal);
+      calls.emit('dispatch', (command as Native).op, signal, deadlineMs);
       await once(signal, 'abort');
       throw new Error('aborted');
     },
@@ -41,11 +41,13 @@ test('a framed host cancels stalled operations before the corresponding Gateway 
       command:{op:'host_exchange', exchange:request}}));
     const header = Buffer.alloc(4);
     header.writeUInt32BE(data.length);
+    const started = performance.now();
     const dispatched = once(calls, 'dispatch');
     const socket = connect(port, '127.0.0.1');
     const closed = once(socket, 'close');
     socket.end(Buffer.concat([header, data]));
-    const [actual, signal] = await dispatched;
+    const [actual, signal, deadlineMs] = await dispatched;
+    assert.ok(deadlineMs >= started + expires && deadlineMs <= performance.now() + expires);
     assert.equal(actual, op);
     t.mock.timers.tick(before);
     assert.equal(signal.aborted, false);

@@ -60,8 +60,8 @@ export class FixtureDriver {
         return { items: entries.slice(start, start + 1),
           ...(start + 1 < entries.length && { next: String(start + 1) }) };
       },
-      open: async ({ id, replay, fork } = {}) => {
-        this.opens.push({ id, replay, fork, cwd: options.cwd });
+      open: async ({ id, replay, fork, deadlineMs } = {}) => {
+        this.opens.push({ id, replay, fork, cwd: options.cwd, ...(deadlineMs != null && {deadlineMs}) });
         if (session) throw failure('session_busy');
         const prior = this.sessions.get(id);
         if (id && !prior) throw failure('not_found');

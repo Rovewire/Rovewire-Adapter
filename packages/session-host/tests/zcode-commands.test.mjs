@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
@@ -69,7 +69,9 @@ async function open(t, options = {}) {
     const { id, method, params } = JSON.parse(data);
     calls.push(method);
     if (method === 'runtime/capabilities') {
-      send({ id, result: { historyFirst: true, residentRowsRange: true } });
+      send({ id, result: { historyFirst: true, residentRowsRange: true, sessionLifecycleWorkspace: !!options.picker } });
+    } else if (method === 'session/resume' && options.picker) {
+      options.picker(result => send({ id, result }));
     } else if (method === 'session/list') {
       send({ id, result: { sessions: [{ sessionId, workspace }] } });
     } else if (method === 'v4/conversation/subscribe' || method === 'v4/conversation/resync') {
@@ -80,7 +82,8 @@ async function open(t, options = {}) {
       const ack = extra => send({ id, result: { commandId: params.commandId, revisionAtDecision: state.revision,
         status: 'accepted', ...extra } });
       commands.push({ ...params, ack });
-      if (!options.defer || commands.length > 1) ack();
+      if (params.type === 'createSession') ack({ result: { type: 'createSession', sessionId } });
+      else if (!options.defer || commands.length > 1) ack();
     } else {
       send({ id, error: { code: -32601 } });
     }
@@ -95,7 +98,7 @@ async function open(t, options = {}) {
     },
   }).finally(() => spawn.mock.restore());
   t.after(() => driver.close());
-  const { config } = await driver.open({ id: sessionId, ...options.open });
+  const { id, config } = await driver.open({ id: sessionId, ...options.open });
   async function submit(input) {
     const count = commands.length;
     let dispatched = 0;
@@ -108,8 +111,59 @@ async function open(t, options = {}) {
     assert.deepEqual(command.workspace, workspace);
     return { result, command };
   }
-  return { config, driver, submit, update, commands, events, offers, calls, frame, send };
+  return { id, config, driver, submit, update, commands, events, offers, calls, frame, send };
 }
+
+test('a confirmed create returns before its deadline and accepts a late picker during the first turn', limit, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => 80_000);
+  const request = new AbortController();
+  const picker = Promise.withResolvers();
+  const opening = open(t, {
+    open: { id: undefined, deadlineMs: 100_000, signal: request.signal },
+    state: { config: { mode: 'build', provider: 'local', model: 'test' } },
+    picker: picker.resolve,
+  });
+  const reply = await picker.promise;
+  t.mock.timers.tick(14_999);
+  assert.equal(await Promise.race([opening, setImmediate(null)]), null);
+  t.mock.timers.tick(1);
+  const { id, config, commands, events, submit, update, send } = await opening;
+  assert.equal(id, sessionId);
+  assert.deepEqual(config.models.map(v => v.id), ['local/test']);
+  assert.deepEqual(commands.map(c => c.type), ['createSession']);
+  assert.equal(getEventListeners(request.signal, 'abort').length, 0);
+  request.abort(); // Normal socket teardown after delivery.
+
+  const { result, command } = await submit({ text: 'Continue' });
+  const ref = { providerId: 'local', modelId: 'test' };
+  send({ method: 'state.updated', params: { type: 'state.updated', scope: 'session', sessionId, revision: 8,
+    patch: { model: { available: [{ ref, properties: { inputFormat: { supportsImage: false } } }] } } } });
+  t.mock.timers.tick(10_000);
+  reply({ session: { sessionId }, runtime: { stateRevision: 7 }, settings: { model: { available: [
+    { ref, properties: { inputFormat: { supportsImage: true } } },
+    { ref: { providerId: 'other', modelId: 'new' } },
+  ] } } });
+  const changed = events.at(-1);
+  assert.equal(changed.type, 'config');
+  assert.deepEqual(changed.config.models.map(v => v.id), ['local/test', 'other/new']);
+  assert.equal(changed.config.model, 'local/test');
+  assert.equal(changed.config.imageInput, false);
+  update({}, header(command.commandId, 1, 'completedSuccess'));
+  assert.deepEqual(await result, { stopReason: 'end_turn' });
+  assert.deepEqual(commands.map(c => c.type), ['createSession', 'sendText']);
+});
+
+test('cold startup time counts toward discovery even without a host deadline', limit, async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { id, calls } = await open(t, {
+    open: { id: undefined, onDispatch: () => { now = 96_000; } },
+    picker: assert.fail,
+  });
+  assert.equal(id, sessionId);
+  assert.equal(calls.includes('session/resume'), false);
+});
 
 test('only the current catalog can authorize an explicit command, with accurate v4 descriptions', limit, async t => {
   const { driver, config, events, commands, frame, update } = await open(t);

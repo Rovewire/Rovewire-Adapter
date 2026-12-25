@@ -128,6 +128,53 @@ test('a large optional picker fails alone and preserves the following V4 ACK and
 });
 
 const resume = '{"id":1,"result":{"messages":["';
+
+test('returning the open receipt during an oversized picker keeps its drain and the next ACK intact', limit, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { rpc, stdout, stdin } = channel(t);
+  const delivered = [];
+  const wait = rpc.modelPicker({ sessionId: 's' }, { waitMs: 10, onResult: value => delivered.push(value) });
+  stdout.write(resume);
+  imageBytes(stdout);
+  t.mock.timers.tick(10);
+  await wait;
+  assert.equal(stdin.writable, true);
+  const command = rpc.call('v4/command', { type: 'sendText' });
+  stdout.write('"]}}\n' + frame({ id: 2, result: 'accepted' }));
+  assert.equal(await command, 'accepted');
+  assert.deepEqual(delivered, []);
+});
+
+test('ending the open wait cannot exempt an invalid late picker from validation', limit, async t => {
+  const { rpc, stdout, stdin } = channel(t);
+  const request = new AbortController();
+  const wait = rpc.modelPicker({ sessionId: 's' }, { signal: request.signal, waitMs: 1000 });
+  request.abort();
+  await wait;
+  assert.equal(getEventListeners(request.signal, 'abort').length, 0);
+  const next = assert.rejects(rpc.call('v4/command', {}), { code: 'invalid_response' });
+  stdout.write(resume);
+  imageBytes(stdout);
+  assert.equal(stdin.writable, true);
+  stdout.write('"]},"id":2}\n');
+  await next;
+  assert.equal(stdin.writable, false);
+});
+
+test('a detached picker still expires at the original RPC deadline without losing the session', limit, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { rpc, stdout } = channel(t);
+  const delivered = [];
+  const wait = rpc.modelPicker({ sessionId: 's' }, { waitMs: 1000, onResult: value => delivered.push(value) });
+  t.mock.timers.tick(1000);
+  await wait;
+  t.mock.timers.tick(29_000);
+  const command = rpc.call('v4/command', { type: 'sendText' });
+  stdout.write(frame({ id: 1, result: { session: { sessionId: 's' } } }) + frame({ id: 2, result: 'accepted' }));
+  assert.equal(await command, 'accepted');
+  assert.deepEqual(delivered, []);
+});
+
 for (const [name, method, options, prefix, suffix] of [
   ['required resume', 'session/resume', {}, resume],
   ['marked V4 call', 'v4/command', picker, resume],

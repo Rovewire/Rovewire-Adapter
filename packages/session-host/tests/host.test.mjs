@@ -65,7 +65,7 @@ function rig(t, agent = 'opencode', version = '1.0.0') {
         view_id: binding.view_id, digest: alias(op, target, body, request.if_match), ...route };
     } else if (route) request.route = route;
     if (opts.resources) request.resources = opts.resources;
-    const reply = await host.exchange(peer, request, opts.signal);
+    const reply = await host.exchange(peer, request, opts.signal, opts.deadlineMs);
     assert.equal(reply.request_id, request_id);
     assert.equal(reply.op, op);
     assert.doesNotMatch(JSON.stringify(reply), /private native diagnostic/);
@@ -120,6 +120,19 @@ function rig(t, agent = 'opencode', version = '1.0.0') {
     },
   };
 }
+
+test('cold open receives the original transport deadline outside the request digest', async t => {
+  const r = rig(t);
+  const request_id = randomUUID();
+  const deadlineMs = performance.now() + 5000;
+  const match = {profile_epoch:r.host.capabilities.profile_epoch};
+  const first = await r.send('session.create', {profile:{}}, {request_id, deadlineMs, match});
+  assert.equal(first.receipt.state, 'completed');
+  assert.equal(r.native.opens[0].deadlineMs, deadlineMs);
+  const retry = await r.send('session.create', {profile:{}}, {request_id, deadlineMs:deadlineMs+7000, match});
+  assert.equal(retry.session_id, first.session_id);
+  assert.equal(r.native.opens.length, 1);
+});
 
 test('create, release, resume and fork retain the native identity and isolate the branch', async t => {
   const r = rig(t);

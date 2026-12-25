@@ -379,7 +379,7 @@ export class Host {
       this.#inventory.needsReplay(s.id);
   }
 
-  async #attach(s, {fork, initial, readOnly = false, signal} = {}) {
+  async #attach(s, {fork, initial, readOnly = false, signal, deadlineMs} = {}) {
     const refresh = this.#refresh(s);
     const slot = await this.#pool.acquire(s.id, s.root, signal);
     if (slot.session) return slot;
@@ -401,7 +401,7 @@ export class Host {
       if (readOnly && !caps.readOnlyReplay) fault('history_unavailable');
       const creating = !!fork || !s.native;
       const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly,
-        ...(creating && {onDispatch}), signal});
+        ...(creating && {onDispatch}), signal, deadlineMs});
       created = creating;
       if (!creating && signal?.aborted) fault('cancelled');
       if (!identifier(opened.id) || s.native && opened.id !== s.native || opened.id === fork)
@@ -460,7 +460,8 @@ export class Host {
     }
   }
 
-  async #open(peer, x, root, signal, source) {
+  async #open(peer, x, root, context, source) {
+    const {signal} = context;
     const {body, op} = x;
     const workspace = x.target.workspace_id;
     const bind = op === 'session.bind';
@@ -481,7 +482,7 @@ export class Host {
     const probe = mode === 'continue' && s.native && !this.#pool.owns(s.id) &&
       !Object.keys(this.#flags).length;
     if (!bind || s.imported || probe || this.#refresh(s)) {
-      slot = await this.#attach(s, {signal, fork:source?.native, readOnly:mode === 'read',
+      slot = await this.#attach(s, {...context, fork:source?.native, readOnly:mode === 'read',
         initial:body.model_id ? body : undefined});
       if (mode === 'read') await this.#pool.discard(slot);
       else this.#pool.idle(slot);
@@ -496,10 +497,11 @@ export class Host {
     return session;
   }
 
-  async #select(x, s, signal) {
+  async #select(x, s, context) {
+    const {signal} = context;
     const agent = this.install.agent;
     selection(agent, s, x);
-    const slot = await this.#attach(s, {signal});
+    const slot = await this.#attach(s, context);
     try {
       checkDeadline(signal);
       const {kind, field, id} = selection(agent, s, x);
@@ -687,7 +689,8 @@ export class Host {
     }
   }
 
-  async #mutate(peer, x, s, signal) {
+  async #mutate(peer, x, s, context) {
+    const {signal} = context;
     const run = this.#active.get(s.id);
     const {op, body} = x;
     if (s.uncertain) fault('outcome_unknown');
@@ -733,7 +736,7 @@ export class Host {
         // before admitting a prompt so an unseen tail invalidates its head.
         if (x.if_match.head !== head(s)) fault('stale_revision');
         const before = s.config;
-        const slot = await this.#attach(s, {signal});
+        const slot = await this.#attach(s, context);
         this.#pool.idle(slot);
         checkDeadline(signal);
         if (this.#closing) fault('gateway_unavailable');
@@ -741,11 +744,11 @@ export class Host {
       }
       return this.#start(peer, x, s);
     }
-    if (op.endsWith('.select')) return this.#select(x, s, signal);
-    if (op === 'session.fork_latest') return this.#open(peer, x, s.root, signal, s);
+    if (op.endsWith('.select')) return this.#select(x, s, context);
+    if (op === 'session.fork_latest') return this.#open(peer, x, s.root, context, s);
     if (op === 'session.rename') {
       if (!validTitle(body.title)) fault('invalid_request');
-      const slot = await this.#attach(s, {signal});
+      const slot = await this.#attach(s, context);
       try {
         if (!slot.driver.rename || !(slot.driver.capabilities.rename || s.native && s.sequence && slot.config.commandRename))
           fault('unsupported_capability');
@@ -761,7 +764,7 @@ export class Host {
       } finally { this.#pool.idle(slot); }
     }
     if (op === 'session.resume') {
-      const slot = await this.#attach(s, {signal});
+      const slot = await this.#attach(s, context);
       this.#pool.idle(slot);
       return {commit:() => ({receipt:receipt(x), session:this.#entry(s, false)})};
     }
@@ -776,7 +779,8 @@ export class Host {
     fault('unsupported_capability');
   }
 
-  async #route(peer, x, signal) {
+  async #route(peer, x, context) {
+    const {signal} = context;
     if (this.#closing) fault('gateway_unavailable');
     checkDeadline(signal);
     const {op, target, body} = x;
@@ -799,7 +803,7 @@ export class Host {
     };
     if (open) return this.#decide(peer, x, body.native_handle, signal, () => {
       check();
-      return this.#open(peer, x, ws.root, signal);
+      return this.#open(peer, x, ws.root, context);
     });
 
     const b = this.#journal.find('binding', this.install.host, peer, target.session_id);
@@ -820,7 +824,7 @@ export class Host {
       return this.#decide(peer, x, lock, signal, () => {
         check();
         available();
-        return this.#mutate(peer, x, s, signal);
+        return this.#mutate(peer, x, s, context);
       });
     }
     available();
@@ -857,10 +861,10 @@ export class Host {
     fault('unsupported_capability');
   }
 
-  async exchange(peer, value, signal) {
+  async exchange(peer, value, signal, deadlineMs) {
     const x = exchange(value);
     const task = respond(x, async () => {
-      try { return await this.#route(peer, x, signal); }
+      try { return await this.#route(peer, x, {signal, deadlineMs}); }
       catch (err) {
         if (err instanceof Rejection) throw err;
         fault(codeOf(err));

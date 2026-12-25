@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import { selectable } from './controls.mjs';
 import { ZCodeRpc, Subscription, failure, nativeFailure } from './zcode-rpc.mjs';
 import {
@@ -9,6 +10,8 @@ import {
 } from './zcode-projection.mjs';
 
 const clientMode = 'desktop-continuous';
+// Leave time for workspace verification, the durable receipt and framing.
+const receiptReserveMs = 5_000;
 const chunkSize = 512 * 1024;
 const emptyCatalog = () => ({ configOptions: [], slashCommands: [] });
 const validId = id => typeof id === 'string' && id.length > 0;
@@ -119,6 +122,7 @@ async function upload(rpc, workspace, connectionId, sessionId, image, index, sig
 }
 
 export async function connect(options) {
+  const coldDeadlineMs = performance.now() + hostRpcBudgetMs('session.create');
   const { cwd, onEvent, request, signal } = options;
   const workspace = { workspaceKey: cwd, workspacePath: cwd };
   const clientId = randomUUID(), connectionId = randomUUID();
@@ -323,20 +327,25 @@ export async function connect(options) {
     updateConfig();
   }
 
-  async function loadModelChoices() {
+  async function loadModelChoices(deadlineMs = Infinity, signal) {
     if (!native.sessionLifecycleWorkspace || catalog.configOptions.some(v =>
       v.id === 'model' && v.options?.length)) return;
     // 0.18.x omits models from workspace-config. On an already activated
     // session, the compatibility resume endpoint reuses its live record
     // and includes the model picker (session/read limits it to the current
     // entry). The conversation feed still owns the effective selection.
-    const snapshot = await rpc.call('session/resume', { sessionId, workspace }, { optionalModelPicker:true })
-      .catch(error => {
-        if (error.code === 'cancelled' || error.code === 'unavailable') throw error;
-        return null;
+    try {
+      await rpc.modelPicker({ sessionId, workspace }, {
+        waitMs: deadlineMs - performance.now() - receiptReserveMs, signal, onResult: applyModelChoices,
       });
+    } catch (error) {
+      if (error.code === 'cancelled' || error.code === 'unavailable') throw error;
+    }
+  }
+
+  function applyModelChoices(snapshot) {
     const available = snapshot?.settings?.model?.available;
-    if (snapshot?.session?.sessionId !== sessionId || !Array.isArray(available)) return;
+    if (closed || passive || snapshot?.session?.sessionId !== sessionId || !Array.isArray(available)) return;
     const revision = snapshot.runtime?.stateRevision;
     observeInputs(snapshot.settings.model, Number.isSafeInteger(revision) ? revision : -1);
     modelChoices = available.filter(v => validId(v?.ref?.providerId) && validId(v.ref.modelId))
@@ -446,7 +455,8 @@ export async function connect(options) {
     return pages.reverse().flat();
   }
 
-  async function open({ id, replay = false, fork = false, readOnly, signal, onDispatch } = {}) {
+  // An absolute performance.now() deadline also accounts for waits before spawn.
+  async function open({ id, replay = false, fork = false, readOnly, signal, onDispatch, deadlineMs = coldDeadlineMs } = {}) {
     if (signal?.aborted) throw failure('cancelled');
     if (closed) throw failure('unavailable');
     if (opening || sessionId || (fork && !id) || (id !== undefined && !validId(id))) {
@@ -495,7 +505,7 @@ export async function connect(options) {
         await attach(child);
       }
       await subscribe('workspace-config/' + cwd, catalogUpdate);
-      await loadModelChoices();
+      await loadModelChoices(deadlineMs, signal);
       const history = replay ? historyOf(await replayRows()) : undefined;
       return { id: sessionId, config: current, ...(replay && { history }) };
     } catch (error) {
