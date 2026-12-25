@@ -5,6 +5,17 @@ const unsafe = (part:string) => !part || part === '.' || part === '..' ||
   /[\x00-\x1f\x7f<>:"|?*]|[. ]$|^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part);
 const wsl = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)\\/i;
 
+// WSL reports a mutable creation time for directories. Creating a file
+// in a project must not invalidate its grant. Keep the canonical path,
+// device and nonzero file ID. Regular files still include their full stamp.
+export function pathStamp(path:string, directory:boolean,
+  stat:{dev:bigint;ino:bigint;birthtimeNs:bigint;size:bigint;mtimeNs:bigint}) {
+  const sharedDirectory = directory && wsl.test(path);
+  if (sharedDirectory && !stat.ino) return;
+  return [path,stat.dev,stat.ino,sharedDirectory ? '' : stat.birthtimeNs,
+    ...(directory ? [] : [stat.size,stat.mtimeNs])].join('|');
+}
+
 // A share alone is not a project or a CLI entry. Only the explicit picker and
 // grants accept network paths. Native histories cannot initiate SMB lookups.
 export function sharePath(input:unknown):string|undefined {

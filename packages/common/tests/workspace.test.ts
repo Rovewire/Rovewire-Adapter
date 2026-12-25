@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { localHistoryTarget, localPath, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
+import { localHistoryTarget, localPath, pathStamp, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
 
 test('network histories require an existing exact project before any filesystem lookup', () => {
   const root = '\\\\nas\\work\\my project';
@@ -49,4 +49,21 @@ test('native history cannot probe descendants of a junction redirecting to a sha
   assert.equal(localHistoryTarget('D:\\old\\link\\project', current =>
     current.endsWith('\\link') ? '..\\new' : undefined),'D:\\new\\project');
   assert.equal(localHistoryTarget('C:\\cycle\\project', ()=>'C:\\cycle'),undefined);
+});
+
+test('WSL project edits may change reported creation time but may not change directory identity', () => {
+  const before = {dev:5n,ino:9n,birthtimeNs:10n,size:2n,mtimeNs:10n};
+  const touched = {...before,birthtimeNs:11n};
+  for (const root of ['\\\\wsl.localhost\\Ubuntu\\home\\dev\\p','\\\\wsl$\\Ubuntu\\home\\dev\\p']) {
+    const first = pathStamp(root,true,before);
+    assert.ok(first);
+    assert.equal(first,pathStamp(root,true,touched));
+    assert.notEqual(first,pathStamp(root,true,{...before,ino:8n}));
+    assert.notEqual(first,pathStamp(root,true,{...before,dev:6n}));
+    assert.equal(pathStamp(root,true,{...before,ino:0n}),undefined);
+    assert.notEqual(pathStamp(root,false,before),pathStamp(root,false,touched));
+  }
+  for (const path of ['D:\\dev','\\\\server\\share\\dev']) {
+    assert.notEqual(pathStamp(path,true,before),pathStamp(path,true,touched));
+  }
 });

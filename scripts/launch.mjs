@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import {localPath,sameShare,selectedPath,workspaceIdentity} from '@rovewire-labs/common/workspace';
+import {localPath,pathStamp,sameShare,selectedPath,workspaceIdentity} from '@rovewire-labs/common/workspace';
 import { sessionAgents, validHostUpdateGrantsRequest, validLaunchContract } from '@rovewire-labs/common/launch-contract';
 
 const fail = code => { throw new Error(code); };
@@ -43,7 +43,7 @@ function checkPaths(c, grants) {
     const stamp = current => {
       const s = statSync(current,{bigint:true});
       if (directory ? !s.isDirectory() : !s.isFile()) fail('invalid_request');
-      return [current,s.dev,s.ino,s.birthtimeNs,...(directory ? [] : [s.size,s.mtimeNs])].join('|');
+      return pathStamp(current,directory,s) ?? fail('invalid_request');
     };
     const initial = stamp(root);
     checks.push(() => { if (initial !== stamp(native(path))) fail('invalid_request'); });
