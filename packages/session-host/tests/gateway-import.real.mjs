@@ -34,8 +34,8 @@ async function seed(agent, profile, signal, existing) {
   }
 }
 
-test('native discovery, read import and continuation with real ' + agent, {timeout:270000}, async t => {
-  assert.ok(['kimi-code','zcode','copilot','opencode','kilo','minimax-code'].includes(agent));
+test('native discovery, read import and continuation with real ' + agent, {timeout:agent === 'hermes' ? 540000 : 270000}, async t => {
+  assert.ok(['kimi-code','zcode','copilot','opencode','kilo','minimax-code','hermes'].includes(agent));
   assert.ok(Object.values(networkInterfaces()).flat().every(a => a.internal), 'Require loopback-only networking');
   const entry = requiredPath('ROVEWIRE_AGENT_ENTRY');
   const kind = process.env.ROVEWIRE_AGENT_KIND;
@@ -46,7 +46,7 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
   const provider = await startLoopbackProvider({requireAuth:false, reply:info =>
     info.resumed ? 'RW_CONTINUED' : 'RW_IMPORTED'});
   try {
-    const profile = await createProfile({agent,entry,root,provider});
+    const profile = await createProfile({agent,entry,root,provider,compactTest:agent === 'hermes'});
     const native = await seed(agent,profile,t.signal);
     await withManagedGateway(t,{root,entry,profile,agent,installation,startEmpty:true},async gateway => {
       const {call,host_ref} = gateway;
@@ -134,9 +134,21 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
         assert.equal(renamed.title,title);
         assert.equal(provider.requests.length,before);
       }
-      const compact = ['kimi-code','zcode','copilot','minimax-code'].includes(agent);
-      if (compact) await command('context.compact',agent === 'copilot' ? {instructions:'Preserve project details.'} : {});
+      if (agent === 'hermes') {
+        // Keep enough history before Hermes' verbatim tail for a real summary.
+        for (let i = 0; i < 5; i++) {
+          const text = ('Temporary project note ' + i + '. ').repeat(350);
+          await command('message.submit',{mode:'start',client_message_id:randomUUID(),
+            content:[{type:'text',id:'context',text}]});
+        }
+      }
+      const compact = ['kimi-code','zcode','copilot','minimax-code','hermes'].includes(agent);
+      if (compact) await command('context.compact',['copilot','hermes'].includes(agent) ? {instructions:'Preserve project details.'} : {});
       const beforeRefresh = await writer('history.page');
+      if (agent === 'hermes') {
+        const summary = beforeRefresh.records.findLast(r => r.payload.role === 'assistant');
+        assert.match(text([summary]),/Compressed: [0-9]+ → [0-9]+ messages/);
+      }
       const count = provider.requests.length;
       await writer('session.release',{},{profile_epoch:current.profile_epoch});
       await gateway.inventory();

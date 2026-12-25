@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { Journal } from '@rovewire-labs/common/journal';
 import { idle } from '@rovewire-labs/common/live-window';
-import { Inventory, title, appendNativeHistory } from './inventory.mjs';
+import { Inventory, title, appendNativeHistory, recordCompression } from './inventory.mjs';
 import {
   alias, entry, exchange, isWrite, receipt, Rejection, respond, status,
 } from '@rovewire-labs/common/session-exchange';
@@ -507,7 +507,7 @@ export class Host {
     const command = compact || x.op === 'command.invoke';
     const commandId = compact ? this.#compactCommand(s.config) : x.body.command_id;
     const commandArgs = compact ? x.body.instructions ?? '' : x.body.arguments;
-    if (compact && commandArgs && !['kimi-code','minimax-code','copilot'].includes(this.install.agent)) fault('unsupported_semantics');
+    if (compact && commandArgs && this.install.agent === 'zcode') fault('unsupported_semantics');
     if (x.if_match.head !== head(s)) fault('stale_revision');
     if (x.body.acknowledged_queue_revision !== undefined) fault('unsupported_semantics');
     if (this.#active.size >= 2) fault('backpressure');
@@ -550,7 +550,7 @@ export class Host {
 
   async #execute(s, input, run) {
     const before = s.config;
-    let outcome = 'unknown', gap, slot, replay;
+    let outcome = 'unknown', gap, slot, replay, compressed;
     let dispatched = false;
     try {
       slot = await this.#attach(s, {signal:run.abort.signal});
@@ -577,11 +577,13 @@ export class Host {
       }
       // Uploading an attachment or validating a frame cannot start a task.
       // Only the actual prompt write makes a lost response ambiguous.
-      const reply = await slot.driver.prompt({...input, signal:run.abort.signal, onDispatch:() => {
+      const verifyCompression = !!(s.nativeHistory && compact && this.install.agent === 'hermes');
+      const reply = await slot.driver.prompt({...input, verifyCompression, signal:run.abort.signal, onDispatch:() => {
         dispatched = true;
         delete slot.draftId;
       }});
       replay = reply.replay ?? (compact || rename ? 'local' : undefined);
+      if (verifyCompression) compressed = reply.compressed;
       if (reply.stopReason === 'end_turn') outcome = 'completed';
       else if (reply.stopReason === 'cancelled') outcome = 'interrupted';
       else if (['refusal','max_tokens','max_turn_requests','error','failed'].includes(reply.stopReason)) {
@@ -610,7 +612,9 @@ export class Host {
         // Local replies stay visible even when the agent stores no messages.
         const rejected = !dispatched && (outcome === 'failed' || outcome === 'interrupted');
         if (s.nativeHistory && replay === 'compacted' && outcome === 'completed') s.compactedThrough = s.sequence;
-        return run.settle(this.#journal, s, outcome, gap, rejected || replay === 'local' || replay === 'compacted');
+        const changed = run.settle(this.#journal, s, outcome, gap, rejected || replay === 'local' || replay === 'compacted');
+        if (compressed && outcome === 'completed') recordCompression(this.#journal, s, compressed);
+        return changed;
       });
       if (changed) this.#observe({changes:true});
     } catch {

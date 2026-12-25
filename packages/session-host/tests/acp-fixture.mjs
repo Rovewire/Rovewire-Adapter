@@ -70,6 +70,11 @@ function handleResponse({ id, result, error:failure }) {
 
 function handlePrompt(blocks) {
   const text = blocks[0].text;
+  if (scenario.startsWith('hermes-') && text === '/compress') {
+    chunk('Compressed: 8 → 2 messages');
+    done();
+    return;
+  }
   if (scenario.startsWith('compact-')) {
     assert.equal(text,'/compact preserve filenames');
     if (scenario === 'compact-reject') {
@@ -211,6 +216,15 @@ for await (const line of createInterface({ input:process.stdin })) {
       } else update('available_commands_update', {availableCommands:scenario.startsWith('compact-')
         ? [{name:'compact'}] : [{name:'init', description:'Initialize'}]});
       update('available_commands_update', { availableCommands:[{ name:'foreign' }] }, 'foreign');
+      if (method === 'session/load' && scenario.startsWith('hermes-')) {
+        const key = scenario === 'hermes-merged' ? 'containsCompactionSummary' : 'compactionSummary';
+        update('agent_message_chunk',{content:{type:'text',text:'earlier summary'},
+          _meta:{hermes:{[key]:scenario !== 'hermes-unmarked'}}});
+        update('user_message_chunk',{content:{type:'text',text:'kept'}});
+        if (scenario === 'hermes-extra') update('user_message_chunk',{content:{type:'text',text:'a concurrent turn'}});
+        reply(id,{sessionId,configOptions:[picker('plan')]});
+        break;
+      }
       if (method === 'session/load') {
         if (scenario === 'read-import') update('current_mode_update', { currentModeId:'auto' });
         update('user_message_chunk', { content:{ type:'text', text:'request' } });

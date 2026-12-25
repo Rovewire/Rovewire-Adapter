@@ -451,3 +451,23 @@ test('Copilot rename checks the durable ID on both sides of one slash command', 
     await driver.close();
   }
 });
+
+test('Hermes confirms only a marked, bounded replay before the next prompt', timed, async t => {
+  for (const scenario of ['marked','merged','unmarked','extra']) {
+    const events = [];
+    const driver = await client(t,'hermes-' + scenario,{agent:'hermes',onEvent:e => events.push(e)});
+    await driver.open();
+    const result = driver.prompt({text:'/compress',verifyCompression:true});
+    if (['marked','merged'].includes(scenario)) {
+      assert.deepEqual(await result,{stopReason:'end_turn',replay:'local',
+        compressed:[{role:'assistant',text:'earlier summary'},{role:'user',text:'kept'}]});
+      assert.equal(events.at(-1).type,'config');
+      assert.equal(events.at(-1).config.permission,'plan');
+      assert.equal((await driver.prompt({text:'next'})).stopReason,'end_turn');
+    } else {
+      await assert.rejects(result,{code:'outcome_unknown'});
+    }
+    assert.ok(!JSON.stringify(events).includes('earlier summary'));
+    await driver.close();
+  }
+});

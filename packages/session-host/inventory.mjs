@@ -181,6 +181,25 @@ export class Inventory {
 
 const unavailable = () => { throw new Rejection('history_unavailable'); };
 
+// A native compression can replace whole turns with a summary. Save only
+// a digest of the replay confirmed in that operation, never another copy
+// of the user's transcript. Frame each role and text to preserve boundaries.
+function replayDigest(messages, count) {
+  const hash = createHash('sha256');
+  for (let i = 0; i < count; i++) {
+    const {role, text} = messages[i];
+    hash.update(JSON.stringify([role, text]));
+  }
+  return hash.digest('hex');
+}
+
+export function recordCompression(journal, session, messages) {
+  const count = messages.length;
+  if (!count) unavailable();
+  journal.remember({through:session.sequence, count, digest:replayDigest(messages,count)},
+    'compression', session.id);
+}
+
 // A checkpoint counts all events, including tools and turn boundaries. Compare
 // only committed text in order, even across pages. Never use text as a unique
 // identifier: identical requests and answers can legitimately occur twice.
@@ -188,6 +207,12 @@ function prefix(journal, session, messages) {
   let page;
   let turn;
   let index = 0, sequence = 0;
+  const base = journal.find('compression', session.id);
+  if (base) {
+    if (base.through > session.sequence || base.count > messages.length ||
+        replayDigest(messages,base.count) !== base.digest) unavailable();
+    index = base.count;
+  }
 
   function matchAnswer(expected) {
     // Confirmed compaction may omit an earlier assistant reply. Any
@@ -208,6 +233,7 @@ function prefix(journal, session, messages) {
     page = journal.history(session, {view_id:session.id, checkpoint:page?.checkpoint});
     for (const {kind, payload} of page.records) {
       sequence++;
+      if (sequence <= base?.through) continue;
       if (kind === 'turn.changed') {
         if (payload.status === 'running') turn = journal.find('local-turn', session.id, payload.turn_id);
         else {

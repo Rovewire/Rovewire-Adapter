@@ -1548,16 +1548,18 @@ test('an old writer cannot dispatch over an unseen native tail after a managed t
   assert.equal(r.native.prompts.length,2);
 });
 
-for (const [agent,version] of [['kimi-code','2.11.0'],['copilot','1.0.129'],['minimax-code','0.9.2']]) {
+for (const [agent,version] of [['kimi-code','2.11.0'],['copilot','1.0.129'],['minimax-code','0.9.2'],
+  ['hermes','0.22.7+395.g36b29e8']]) {
   test(agent + ' compaction carries instructions without adding a user prompt', async t => {
     const r = rig(t,agent,version);
-    r.native.initial.commands = [{id:'compact'}];
+    const id = agent === 'hermes' ? 'compress' : 'compact';
+    r.native.initial.commands = [{id}];
     const s = await r.create();
     assert.equal(s.manifest.operations['context.compact'].enabled,true);
     const started = r.native.started.promise;
     await s.call('context.compact',{instructions:'Keep filenames.'},{match:{head:s.head}});
     const turn = await started;
-    assert.equal(turn.text,'/compact Keep filenames.');
+    assert.equal(turn.text,'/' + id + ' Keep filenames.');
     assert.equal((await s.state()).controls.can_steer,false);
     turn.finish();
     assert.ok((await s.settled()).records.every(row=>row.payload.role !== 'user'));
@@ -1845,6 +1847,44 @@ for (const [agent,version] of [['copilot','1.0.129'],['minimax-code','0.9.2']]) 
     assert.deepEqual((await reopened.history()).records.slice(0,before.records.length),before.records);
   });
 }
+
+test('Hermes checks the confirmed compressed transcript before admitting any new messages', async t => {
+  const r = rig(t,'hermes','0.22.7+395.g36b29e8');
+  r.native.capabilities.readOnlyReplay = true;
+  const user = text => ({role:'user',text});
+  const reply = text => ({role:'assistant',text});
+  const original = [user('first'),reply('a'),user('second'),reply('b'),user('last'),reply('c')];
+  const external = {cwd:r.root,title:'Local',config:{...config,commands:[{id:'compress'}]},history:[...original]};
+  r.native.sessions.set('local',external);
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const s = await r.bind(item);
+  const base = [user('first'),reply('summary'),user('last'),reply('c')];
+  const {turn} = await s.begin('/compress');
+  assert.equal(turn.verifyCompression,true);
+  turn.emit({type:'text',text:'Compressed: 6 → 4 messages'});
+  turn.finish('end_turn','local',base);
+  const before = await s.settled();
+  await r.restart();
+  const append = [user('last'),reply('c')];
+  external.history = [...base,...append];
+  await r.host.inventory();
+  const reopened = await r.bind(item,'read');
+  const history = await reopened.history();
+  assert.deepEqual(history.records.slice(0,before.records.length),before.records);
+  const delta = await reopened.history(before.checkpoint);
+  assert.deepEqual(delta.records.map(r => r.payload.blocks[0].text),['last','c']);
+  for (const changed of [base, [user('first'),reply('modified'),...base.slice(2),...append],
+    [user('first'),user('summary'),...base.slice(2),...append],
+    [...base,user('last'),reply('changed')], [user('first')]]) {
+    external.history = changed;
+    await r.host.inventory();
+    await r.send('session.bind',{native_handle:item.native_handle,mode:'read'},
+      {peer:reader,error:'history_unavailable'});
+    assert.deepEqual(await reopened.history(),history);
+  }
+  assert.equal(r.native.prompts.length,1);
+});
 
 for (const success of [true,false]) {
   test('Kimi reconciles only confirmed, earlier compaction gaps, success=' + success, async t => {

@@ -54,8 +54,16 @@ function negotiate(result) {
 class Replay {
   items = [];
   #id;
+  #wholeMessages;
   #size = 0;
   overflow = false;
+  summary = false;
+
+  constructor(agent) {
+    // Hermes emits a whole stored message per replay chunk. Adjacent
+    // messages of one role must remain separate, including summaries.
+    this.#wholeMessages = agent === 'hermes';
+  }
 
   append(update) {
     if (this.overflow) return;
@@ -68,8 +76,10 @@ class Replay {
       if (role === 'user' && this.items.at(-1)?.role === 'assistant') this.#id = Symbol();
       return;
     }
+    const meta = update._meta?.hermes;
+    if (meta?.compactionSummary === true || meta?.containsCompactionSummary === true) this.summary = true;
     const last = this.items.at(-1);
-    const same = last?.role === role && this.#id === update.messageId;
+    const same = !this.#wholeMessages && last?.role === role && this.#id === update.messageId;
     this.#size += Buffer.byteLength(text);
     if (this.#size > 16 * 1024 * 1024 || !same && this.items.length >= 8192) {
       this.overflow = true;
@@ -157,7 +167,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     if (reading) {
       if (reading.replay && method === 'session/update' && params.sessionId === reading.id && params.update) {
         if (!reading.loaded) reading.replay.append(params.update);
-        else if (settings.has(params.update.sessionUpdate)) config.apply(params.update);
+        if (settings.has(params.update.sessionUpdate)) config.apply(params.update);
       }
       return;
     }
@@ -190,6 +200,10 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     } else if (!renaming && update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
       onEvent({type:'title', title:update.title});
     } else if (turn) {
+      if (turn.verifyCompression && update.sessionUpdate === 'agent_message_chunk') {
+        const complete = /Compressed: [0-9]+ → ([0-9]+) messages\b/.exec(messageText(update) ?? '');
+        if (complete) turn.compressedCount = Number(complete[1]);
+      }
       // In Kimi 2.11.0 model deltas carry an ID, unlike retry notices.
       const tagged = agent === 'kimi-code' && version === '2.11.0' && stringId(update.messageId);
       turn.events.update(turn.compaction?.receive(update) ?? update, tagged);
@@ -285,16 +299,16 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     return { items, ...(next && { next:result.nextCursor }), ...(partial && {partial:true}) };
   }
 
-  // Read imports have a separate, one-way lifecycle. Never convert an import
-  // into a live session, even when the caller retains the connection. ACP v1
-  // guarantees history delivery on load, not a side-effect-free agent process.
-  async function importHistory(id) {
+  // A read-only import permanently owns its connection. A live Hermes
+  // session may also replay its own newly compressed text before it takes
+  // another turn. Neither path forwards replay frames as new output.
+  async function loadHistory(id, {compressedCount, signal} = {}) {
     if (!capabilities.readOnlyReplay) throw failure('history_unavailable');
-    const replay = new Replay();
+    const replay = new Replay(agent);
     reading = { id, replay };
     try {
       const result = await call('session/load', { sessionId:id, cwd, mcpServers:[] }, {
-        timeoutMs:60000,
+        timeoutMs:60000, signal,
         onResult:state => {
           if (state?.sessionId != null && state.sessionId !== id) return;
           config.apply(state);
@@ -304,14 +318,15 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
       if (reading.interrupted || !result || typeof result !== 'object' || Array.isArray(result) ||
           result.sessionId != null && result.sessionId !== id) throw failure('history_unavailable');
       if (replay.overflow) throw failure('payload_too_large');
+      if (compressedCount !== undefined && (!replay.summary || replay.items.length > compressedCount))
+        throw failure('history_unavailable');
       return { id, history:replay.items, config:snapshot() };
     } catch (error) {
       if (reading.interrupted) throw failure('history_unavailable');
       throw error;
     } finally {
-      // Ignore late frames without retaining the imported transcript. No
-      // sessionId is installed, so close() only tears down the transport.
-      reading.replay = undefined;
+      if (compressedCount !== undefined) reading = undefined;
+      else reading.replay = undefined; // Imported connections never become writable.
     }
   }
 
@@ -321,7 +336,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     if ((fork || id !== undefined) && !stringId(id)) throw failure('invalid_request');
     if (readOnly) {
       if (!stringId(id) || !replay || fork) throw failure('invalid_request');
-      return importHistory(id);
+      return loadHistory(id);
     }
     const method = fork ? 'fork' : !id ? 'new' : replay || !capabilities.resume ? 'load' : 'resume';
     if (method !== 'new' && !capabilities[method]) throw failure('unsupported_capability');
@@ -329,7 +344,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     try {
       const setup = async (name, target) => {
         opening.loaded = false;
-        if (name === 'load' && replay) opening.replay = new Replay();
+        if (name === 'load' && replay) opening.replay = new Replay(agent);
         const onResult = result => {
           if (!result || typeof result !== 'object' || Array.isArray(result)) return;
           const creating = name === 'new' || name === 'fork';
@@ -450,12 +465,13 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     }
   }
 
-  async function prompt({ text, images = [], signal:cancel, onDispatch, compact }) {
+  async function prompt({ text, images = [], signal:cancel, onDispatch, compact, verifyCompression }) {
     requireIdle();
     if (cancel?.aborted) throw failure('cancelled');
     if (images.length && !capabilities.images) throw failure('unsupported_capability');
     const blocks = [textBlock(text), ...images.map(({ data, mimeType }) => ({ type:'image', data, mimeType }))];
     const active = { events:new TurnEvents(onEvent), controller:new AbortController() };
+    active.verifyCompression = agent === 'hermes' && verifyCompression;
     const builtin = kimiBuiltin(agent, version, config.snapshot, text);
     if (builtin === 'compact') active.compaction = kimiCompaction();
     else if (agent === 'kimi-code' && compact) throw failure('stale_revision');
@@ -478,6 +494,15 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     try {
       const result = await call('session/prompt', { sessionId, prompt:blocks }, { timeoutMs:0, onDispatch });
       if (!stringId(result?.stopReason)) throw failure('outcome_unknown');
+      if (active.compressedCount && result.stopReason === 'end_turn') {
+        // Capture exactly the newly summarized transcript on the same live
+        // connection. A later external append must not become part of it.
+        try {
+          const loaded = await loadHistory(sessionId,{compressedCount:active.compressedCount, signal:cancel});
+          onEvent({type:'config',config:loaded.config});
+          return {stopReason:'end_turn',replay:'local',compressed:loaded.history};
+        } catch { throw failure('outcome_unknown'); }
+      }
       if (active.compaction && result.stopReason === 'end_turn') {
         const {stopReason} = await active.compaction.finish();
         return {stopReason, replay:stopReason === 'end_turn' ? 'compacted' : 'local'};
