@@ -1,0 +1,913 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { registry, responses } from '@rovewire-labs/common/contract-data';
+import { valid, validReply } from '@rovewire-labs/common/manifest';
+import { alias } from '@rovewire-labs/common/session-exchange';
+import { Host } from '../host.mjs';
+import { config, failure, FixtureDriver } from './fixture-driver.mjs';
+
+const owner = 'a'.repeat(64);
+const reader = 'b'.repeat(64);
+const editor = 'c'.repeat(64);
+const host_ref = 'opencode:fixture';
+const workspace_id = 'project';
+const textPart = text => ({ id: 'prompt', type: 'text', text });
+const permission = preset_id => ({ scope: 'session', selection: { preset_id } });
+const matchTurn = ({ attempt_id, turn_id }) => ({ attempt_id, turn_id });
+
+// Gateway imports return a private checkpoint. Validate the durable payloads
+// against the public event definitions before Gateway adds its view metadata.
+function validateImport({ records, checkpoint }) {
+  assert.ok(checkpoint);
+  for (const { kind, payload } of records) {
+    const event = responses.$defs.Event.oneOf.find(e => e.properties.kind.const === kind);
+    assert.ok(event && valid(event.properties.payload, payload, responses), 'Invalid payload for ' + kind);
+  }
+}
+
+function rig(t) {
+  const native = new FixtureDriver();
+  const state = mkdtempSync(join(tmpdir(), 'rw-session-host-'));
+  const root = join(state, 'project');
+  const other = join(state, 'other');
+  mkdirSync(root);
+  mkdirSync(other);
+  const install = {
+    agent: 'opencode', host: host_ref, installationId: randomUUID(), version: '1.0.0',
+    adapterVersion: '0.0.1', state, command: join(state, 'synthetic'), args: ['prefix', 'acp'], env: {},
+    workspaces: {
+      project: { root, read: [owner, editor, reader], write: [owner, editor], create: [owner] },
+      other: { root: other, read: [owner], write: [owner], create: [owner] },
+    },
+  };
+  // Keep cooling deterministic. Tests release or disconnect connections explicitly.
+  const startHost = () => new Host(install, native.connect, { idleMs: 2 ** 30 });
+  let host = startHost();
+  t.after(async () => {
+    try { await host.close(); }
+    finally { rmSync(state, { recursive: true, force: true }); }
+  });
+
+  async function send(op, body = {}, opts = {}) {
+    const { binding, peer = owner, match, route, request_id = randomUUID() } = opts;
+    const rule = registry[op];
+    const target = rule.target === 'G' ? {} : rule.target === 'H' ? { host_ref } :
+      rule.target === 'W' ? { host_ref, workspace_id } :
+        { session_id: binding.session_id, binding_id: binding.binding_id };
+    const request = { method: 'host_exchange', revision: 3, request_id, op, target, body };
+    if (rule.match.length) request.if_match = { profile_epoch: host.capabilities.profile_epoch, ...match };
+    if (binding) {
+      request.route = { workspace_id, mode: binding.mode, session: binding.binding_id,
+        view_id: binding.view_id, digest: alias(op, target, body, request.if_match), ...route };
+    } else if (route) request.route = route;
+    if (opts.resources) request.resources = opts.resources;
+    const reply = await host.exchange(peer, request);
+    assert.equal(reply.request_id, request_id);
+    assert.equal(reply.op, op);
+    assert.doesNotMatch(JSON.stringify(reply), /private native diagnostic/);
+    if (route?.import && reply.result?.records) validateImport(reply.result);
+    else assert.ok(validReply(reply), 'Invalid R3 reply for ' + op);
+    if (opts.error) {
+      assert.equal(reply.error?.code, opts.error, op);
+      return reply.error;
+    }
+    assert.ok(reply.result, op + ' failed with ' + reply.error?.code);
+    return reply.result;
+  }
+
+  function session(binding, peer = owner) {
+    const call = (op, body, opts) => send(op, body, { binding, peer, ...opts });
+    const state = () => call('state.read');
+    const history = checkpoint => call('history.page', {}, { route: { import: true, checkpoint } });
+    const submit = (text, opts = {}) => call('message.submit', {
+      mode: 'start', client_message_id: opts.request_id ?? randomUUID(), content: [textPart(text)],
+    }, { ...opts, match: { head: binding.head, ...opts.match } });
+    async function begin(text, opts) {
+      const started = native.started.promise;
+      const { receipt } = await submit(text, opts);
+      assert.equal(receipt.state, 'accepted');
+      return { receipt, turn: await started };
+    }
+    async function settled(status = 'completed') {
+      let view = await state();
+      while (view.state === 'busy') {
+        assert.equal(view.pending_interactions_summary.blocking, false);
+        view = await call('state.wait', { after: view.revision, timeout_ms: 25000 });
+        assert.notEqual(view.reason, 'timeout');
+      }
+      const page = await history();
+      assert.equal(page.records.at(-1).kind, 'turn.changed');
+      assert.equal(page.records.at(-1).payload.status, status);
+      return { ...page, view };
+    }
+    return { ...binding, call, state, history, submit, begin, settled };
+  }
+
+  const create = async fields => session(await send('session.create', { profile: {}, ...fields }));
+  const bind = async (entry, mode = 'continue', peer = owner) => session(await send('session.bind',
+    { native_handle: entry.native_handle, mode }, { peer }), peer);
+  return {
+    native, install, root, send, create, bind, session,
+    get host() { return host; },
+    async restart() {
+      await host.close();
+      host = startHost();
+    },
+  };
+}
+
+test('create, release, resume and fork retain the native identity and isolate the branch', async t => {
+  const r = rig(t);
+  const [before] = (await r.send('host.describe')).hosts;
+  assert.equal(before.operations['session.fork_latest'].enabled, false);
+  assert.deepEqual(before.operations['message.submit'].modes, ['start']);
+  assert.deepEqual(before.content, ['text']);
+  const s = await r.create({ provider_id: 'remote', model_id: 'lab/large' });
+  assert.equal(s.persisted, true);
+  assert.equal(s.receipt.state, 'completed');
+  assert.equal(s.session.read_only, false);
+  assert.notEqual(s.manifest.profile_epoch, before.profile_epoch);
+  assert.equal(s.manifest.operations['session.fork_latest'].enabled, true);
+  assert.deepEqual(s.manifest.content, ['text', 'image']);
+  assert.deepEqual(s.manifest.operations['message.submit'].modes, ['start', 'steer']);
+  const [connection] = r.native.connections;
+  assert.equal(connection.cwd, r.root);
+  assert.equal(connection.command, r.install.command);
+  assert.deepEqual(connection.args, r.install.args);
+  const [nativeId] = r.native.sessions.keys();
+  const { turn } = await s.begin('first');
+  assert.equal(turn.config.model, 'remote/lab/large');
+  turn.emit({ type: 'text', text: 'original' });
+  turn.finish();
+  const { checkpoint, view } = await s.settled();
+  assert.equal(view.controls.can_release, true);
+  const release = await s.call('session.release');
+  assert.equal(release.occupancy, 'detached_idle');
+  assert.equal(release.receipt.evidence.kind, 'process_exit');
+  await connection.exited;
+  assert.equal(r.host.processCount, 0);
+  assert.equal((await s.state()).model.source, 'cached');
+
+  await r.restart();
+  const catalog = await r.send('catalog.search', { query: 'FIRST' });
+  assert.deepEqual(catalog.sessions.map(item => item.native_handle), [s.session.native_handle]);
+  const rebound = await r.bind(catalog.sessions[0]);
+  assert.equal(rebound.session_id, s.session_id);
+  assert.equal(rebound.head, view.head);
+  await rebound.call('session.resume');
+  assert.equal(r.native.opens.at(-1).id, nativeId);
+  assert.equal((await rebound.state()).model.source, 'effective');
+  assert.deepEqual((await rebound.history(checkpoint)).records, []);
+  assert.equal(r.native.prompts.length, 1);
+
+  const branch = r.session(await rebound.call('session.fork_latest'));
+  assert.equal(branch.parent_session_id, s.session_id);
+  assert.notEqual(branch.session_id, s.session_id);
+  assert.notEqual(branch.binding_id, s.binding_id);
+  assert.deepEqual(r.native.opens.at(-1), { id: nativeId, replay: true, fork: true, cwd: r.root });
+  assert.deepEqual((await branch.history()).records.map(e => e.payload.blocks[0].text), ['first', 'original']);
+  const follow = await branch.begin('only in the fork');
+  follow.turn.finish();
+  await branch.settled();
+  assert.deepEqual((await rebound.history(checkpoint)).records, []);
+  assert.equal((await rebound.state()).head, view.head);
+});
+
+test('paged discovery imports only exact workspace matches and replays them once on bind', async t => {
+  const r = rig(t);
+  const child = join(r.root, 'nested');
+  mkdirSync(child);
+  const known = { cwd: r.root, title: 'Existing', config, history: [
+    { role: 'user', text: 'past' }, { role: 'assistant', text: 'answer' },
+  ] };
+  r.native.sessions.set('nested', { ...known, cwd: child, title: 'Outside grants' });
+  r.native.sessions.set('native-session', known);
+  r.native.sessions.set('other-session', { ...known, cwd: r.install.workspaces.other.root, title: 'Other' });
+  await r.host.inventory();
+  await r.host.inventory();
+  assert.equal(r.native.opens.length, 0);
+  const catalog = await r.send('catalog.list', {}, { peer: reader });
+  assert.deepEqual(catalog.workspaces.map(w => w.workspace_id), [workspace_id]);
+  assert.deepEqual(catalog.sessions.map(s => s.title), ['Existing']);
+  assert.equal(catalog.sessions[0].read_only, true);
+  const s = await r.bind(catalog.sessions[0]);
+  assert.deepEqual(r.native.opens, [{ id: 'native-session', cwd: r.root, replay: true, fork: false }]);
+  assert.deepEqual((await s.history()).records.map(e => ({
+    role: e.payload.role, text: e.payload.blocks[0].text,
+  })), known.history);
+  await s.call('session.release');
+  await s.call('session.resume');
+  assert.equal(r.native.opens.at(-1).id, 'native-session');
+  assert.equal((await s.history()).records.length, 2);
+  assert.equal(r.native.prompts.length, 0);
+});
+
+test('model, reasoning, permission and collaboration mode commit only native session choices', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const { models } = await s.call('model.list');
+  assert.deepEqual(models.map(m => [m.provider_id, m.model_id]), [['local', 'small'], ['remote', 'lab/large']]);
+  assert.deepEqual(models[0].efforts, ['low', 'high']);
+  const presets = await s.call('permission.list');
+  assert.deepEqual(presets.items, config.permissions.map(p => ({ ...p, selectable: true })));
+  const modes = await s.call('mode.list');
+  assert.deepEqual(modes.items.map(m => m.id), ['plan', 'build']);
+  assert.equal(modes.current.mode_id, 'plan');
+  assert.equal(presets.current.preset_id, 'ask');
+  const first = await s.state();
+  assert.deepEqual(first.permissions, presets.current);
+  assert.deepEqual(first.mode, modes.current);
+  const match = { entity_revision: first.permissions.revision };
+  await s.call('permission.select', { ...permission('all'), scope: 'session_and_host_default' },
+    { match, error: 'unsupported_semantics' });
+  await s.call('permission.select', permission('build'), { match, error: 'unsupported_semantics' });
+  await s.call('model.select', { scope: 'session', provider_id: 'local', model_id: 'lab/large' },
+    { match: { entity_revision: first.model.revision }, error: 'model_unavailable' });
+  assert.deepEqual(r.native.selections, []);
+
+  async function choose(kind, field, body, expected) {
+    const previous = (await s.state())[field];
+    const match = { entity_revision: previous.revision };
+    const selection = { scope: 'session', ...body };
+    const result = await s.call(kind + '.select', selection, { match });
+    assert.equal(result.receipt.state, 'completed');
+    assert.equal(result.scope_effect, 'session');
+    assert.equal(result.revision, result.current.revision);
+    assert.notEqual(result.revision, previous.revision);
+    assert.deepEqual((await s.state())[field], result.current);
+    assert.partialDeepStrictEqual(result.current, { ...expected, source: 'effective' });
+    await s.call(kind + '.select', selection, { match, error: 'stale_revision' });
+  }
+
+  const model = { provider_id: 'remote', model_id: 'lab/large' };
+  await choose('model', 'model', model, model);
+  await choose('reasoning', 'model', { ...model, reasoning_effort: 'high' }, { ...model, reasoning_effort: 'high' });
+  await choose('permission', 'permissions', permission('all'), { preset_id: 'all', live: true });
+  await choose('mode', 'mode', { mode_id: 'build' }, { mode_id: 'build' });
+  assert.equal((await s.call('permission.list')).current.preset_id, 'all');
+  await choose('permission', 'permissions', permission('custom:team'), { preset_id: 'custom:team' });
+  assert.deepEqual(r.native.selections, [
+    ['model', 'remote/lab/large'], ['reasoning', 'high'], ['permission', 'all'],
+    ['mode', 'build'], ['permission', 'custom:team'],
+  ]);
+  const { turn } = await s.begin('use the settings');
+  assert.partialDeepStrictEqual(turn.config, {
+    model: 'remote/lab/large', reasoning: 'high', permission: 'custom:team', mode: 'build',
+  });
+  turn.finish();
+  await s.settled();
+  const fresh = await r.create();
+  assert.equal((await fresh.state()).permissions.preset_id, 'ask');
+  assert.equal((await fresh.state()).mode.mode_id, 'plan');
+});
+
+test('a native config event enables only observed controls and invalidates stale choices', async t => {
+  const r = rig(t);
+  r.native.initial = { models: [], reasoningOptions: [], permissions: [], modes: config.modes, mode: 'plan' };
+  r.native.capabilities = { list: false, load: false, resume: false, fork: false, steer: false, images: false };
+  const s = await r.create();
+  assert.equal(s.manifest.operations['mode.select'].enabled, true);
+  for (const op of ['permission.list', 'model.select', 'reasoning.select', 'session.resume', 'session.fork_latest']) {
+    assert.equal(s.manifest.operations[op].enabled, false, op);
+  }
+  assert.deepEqual(s.manifest.content, ['text']);
+  await s.call('permission.list', {}, { error: 'unsupported_capability' });
+  const { turn } = await s.begin('observe');
+  turn.emit({ type: 'config', config });
+  const fresh = await s.state();
+  assert.notEqual(fresh.profile_epoch, s.manifest.profile_epoch);
+  assert.equal(fresh.capabilities.operations['permission.select'].enabled, true);
+  assert.equal(fresh.controls.can_steer, false);
+  assert.equal(fresh.permissions.preset_id, 'ask');
+  const match = { entity_revision: fresh.permissions.revision };
+  await s.call('permission.select', permission('all'), { match, error: 'session_busy' });
+  turn.emit({ type: 'config', config: { ...config, permission: 'custom:team' } });
+  turn.finish();
+  const { view } = await s.settled();
+  assert.equal(view.permissions.preset_id, 'custom:team');
+  assert.notEqual(view.permissions.revision, match.entity_revision);
+  await s.call('permission.select', permission('all'), { match, error: 'stale_revision' });
+  await s.call('permission.select', permission('all'), { error: 'stale_revision',
+    match: { profile_epoch: s.manifest.profile_epoch, entity_revision: view.permissions.revision } });
+  assert.equal(r.native.selections.length, 0);
+});
+
+test('a refused model or unconfirmed permission never appears as an applied choice', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const before = await s.state();
+  r.native.confirm = () => { throw failure('model_unavailable'); };
+  await s.call('model.select', { scope: 'session', provider_id: 'remote', model_id: 'lab/large' },
+    { match: { entity_revision: before.model.revision }, error: 'model_unavailable' });
+  assert.deepEqual((await s.state()).model, before.model);
+  r.native.confirm = (kind, id, current) => current;
+  const opts = { match: { entity_revision: before.permissions.revision }, request_id: randomUUID(),
+    error: 'outcome_unknown' };
+  const error = await s.call('permission.select', permission('all'), opts);
+  assert.equal(error.effect, 'unknown');
+  await s.call('permission.select', permission('all'), opts);
+  const after = await s.state();
+  assert.equal(after.permissions.preset_id, null);
+  assert.equal(after.permissions.source, 'unknown');
+  assert.equal(after.permissions.live, false);
+  assert.notEqual(after.permissions.revision, before.permissions.revision);
+  assert.deepEqual((await s.call('permission.list')).current, after.permissions);
+  await s.call('permission.select', permission('all'), {match:opts.match, error:'stale_revision'});
+  assert.deepEqual(r.native.selections, [['model', 'remote/lab/large'], ['permission', 'all']]);
+  await s.call('session.release');
+  await s.call('session.resume');
+  assert.equal((await s.state()).permissions.preset_id, 'ask');
+  assert.equal((await s.state()).permissions.live, true);
+});
+
+const approval = {
+  kind: 'approval', title: 'Apply this edit?', description: 'src/notes.txt',
+  options: [
+    { id: 'no:project', label: 'Always reject in project', kind: 'reject_always' },
+    { id: 'yes:one', label: 'Allow this time', kind: 'allow_once' },
+    { id: 'yes:path', label: 'Always allow for path', kind: 'allow_always' },
+    { id: 'no:one', label: 'Reject this time', kind: 'reject_once' },
+    { id: 'yes:project', label: 'Always allow in project', kind: 'allow_always' },
+  ],
+};
+
+function respond(s, card, answer, opts = {}) {
+  const { interaction_id, revision } = card;
+  return s.call('interaction.respond', { interaction_id, revision, answer },
+    { match: { interaction_revision: revision }, ...opts });
+}
+
+test('every native approval is forwarded, including repeated always and explicit reject choices', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const { turn, receipt } = await s.begin('edit');
+  const observer = await r.bind(s.session, 'read', reader);
+  const otherWriter = await r.bind(s.session, 'continue', editor);
+  const ids = new Set();
+  for (const [answer, expected] of [
+    [{ value: 'yes:project' }, 'yes:project'],
+    [{ value: 'yes:path' }, 'yes:path'],
+    [{ value: 'no:project' }, 'no:project'],
+    [{ decision: 'decline' }, 'no:one'],
+    [{ decision: 'allow_once' }, 'yes:one'],
+    [{ decision: 'cancel' }, null],
+  ]) {
+    let resolved = false;
+    const response = turn.ask(approval).then(value => { resolved = true; return value; });
+    const { pending } = await s.call('interaction.read');
+    assert.equal(pending.length, 1);
+    const [card] = pending;
+    assert.equal(ids.has(card.interaction_id), false);
+    ids.add(card.interaction_id);
+    assert.deepEqual(matchTurn(card), matchTurn(receipt));
+    assert.equal(card.prompt, approval.title + '\n' + approval.description);
+    assert.deepEqual(card.choices, approval.options.map(({ id, label }) => ({ id, label })));
+    assert.equal(card.is_blocking, true);
+    if (ids.size === 1) {
+      const state = await s.state();
+      assert.equal(state.controls.can_respond, true);
+      assert.equal((await s.call('state.wait', { after: state.revision, timeout_ms: 25000 })).reason, 'input_required');
+      assert.deepEqual((await s.call('live.baseline')).pending_ids, [card.interaction_id]);
+      for (const joiner of [observer, otherWriter]) {
+        const live = await joiner.call('live.baseline');
+        assert.equal(live.pending_interactions_summary.blocking, true);
+        assert.deepEqual(live.pending_ids, []);
+        assert.equal((await joiner.state()).controls.can_respond, false);
+        await joiner.call('interaction.read', {}, { error: 'grant_denied' });
+      }
+      await respond(observer, card, answer, { error: 'grant_denied' });
+      await respond(otherWriter, card, answer, { error: 'stale_revision' });
+      await respond(s, card, answer, { match: { interaction_revision: 'old' }, error: 'stale_revision' });
+      await respond(s, card, { value: 'not-offered' }, { error: 'unsupported_semantics' });
+      await respond(s, card, { decision: 'allow_session' }, { error: 'unsupported_semantics' });
+      assert.deepEqual((await s.call('interaction.read')).pending, [card]);
+    }
+    assert.equal(resolved, false);
+    const request_id = randomUUID();
+    const result = await respond(s, card, answer, { request_id });
+    assert.equal(result.receipt.entity_id, card.interaction_id);
+    assert.equal(await response, expected);
+    assert.deepEqual(await respond(s, card, answer, { request_id }), result);
+    await respond(s, card, answer, { error: 'stale_revision' });
+    assert.deepEqual((await s.call('interaction.read')).pending, []);
+  }
+  turn.finish();
+  await s.settled();
+  assert.equal(r.native.selections.length, 0);
+});
+
+test('question responses preserve choice order, question identity and free text', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const { turn } = await s.begin('ask');
+  const options = [{ id: 'b', label: 'Blue' }, { id: 'g', label: 'Green' }];
+  const response = turn.ask({ kind: 'question', title: 'Preferences', questions: [
+    { id: 'colors', label: 'Choose colors', multiple: true, options },
+    { id: 'comment', label: 'Any notes?' },
+  ] });
+  const [card] = (await s.call('interaction.read')).pending;
+  assert.deepEqual(card.questions.map(q => q.id), ['colors', 'comment']);
+  assert.deepEqual(card.questions[0].options, options);
+  assert.equal(card.questions[0].multiple, true);
+  assert.equal(card.questions[1].allow_custom, true);
+  const comment = { id: 'comment', selected_ids: [], custom: '  原样\nkeep spaces  ' };
+  for (const answers of [
+    [comment], [comment, comment], [comment, { id: 'colors', selected_ids: ['red'] }],
+  ]) await respond(s, card, { answers }, { error: 'unsupported_semantics' });
+  await respond(s, card, { answers: [comment, { id: 'colors', selected_ids: ['g', 'b'] }] });
+  assert.deepEqual(await response, { answers: [['g', 'b'], [comment.custom]] });
+  turn.finish();
+  await s.settled();
+});
+
+test('a late reader joins a running tool, sees live deltas and finds the same final blocks and diff', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const { turn, receipt } = await s.begin('edit notes');
+  const { turn_id } = receipt;
+  const tool = { type: 'tool', id: 'edit-1', name: 'edit' };
+  turn.emit({ type: 'reasoning', text: 'Inspect' });
+  turn.emit({ ...tool, status: 'pending', input: 'src/notes.txt' });
+  turn.emit({ ...tool, status: 'running' });
+  const items = [{ text: 'Revise notes', state: 'in_progress' }];
+  turn.emit({ type: 'plan', items });
+  const observer = await r.bind(s.session, 'read', reader);
+  const live = await observer.call('live.baseline');
+  assert.deepEqual(matchTurn(live), matchTurn(receipt));
+  assert.equal(live.active, true);
+  assert.deepEqual(live.blocks.map(b => b.kind), ['reasoning', 'tool_execution']);
+  const running = live.blocks[1];
+  assert.equal(running.tool.status, 'running');
+  assert.equal(running.tool.arguments, 'src/notes.txt');
+  assert.deepEqual((await observer.state()).plan.items, items);
+  assert.equal((await observer.state()).controls.can_cancel, false);
+  const cursor = { epoch: live.epoch, after: live.after };
+  const waiting = observer.call('live.pull', { ...cursor, wait_ms: 25000 });
+  turn.emit({ ...tool, status: 'completed', output: 'edited' });
+  const update = await waiting;
+  assert.equal(update.frames.length, 1);
+  assert.equal(update.frames[0].kind, 'tool.execution');
+  const finalTool = update.frames[0].payload;
+  assert.equal(finalTool.block_id, running.block_id);
+  assert.equal(finalTool.tool.call_id, running.tool.call_id);
+  assert.equal(finalTool.tool.status, 'completed');
+  assert.equal(finalTool.tool.output, 'edited');
+
+  const diff = { type: 'diff', path: 'src/notes.txt' };
+  turn.emit({ ...diff, oldText: 'old\n', newText: 'intermediate\n' });
+  turn.emit({ ...diff, oldText: 'intermediate\n', newText: '更新\n' });
+  turn.emit({ ...diff, path: '../other/outside.txt', oldText: null, newText: 'outside\n' });
+  turn.emit({ type: 'text', text: 'done' });
+  turn.emit({ type: 'text', text: ' ✓' });
+  turn.emit({ type: 'usage', used: 54, total: 1024 });
+  const more = await observer.call('live.pull', { ...cursor, after: update.next });
+  assert.deepEqual(more.frames.map(f => f.kind), ['content.started', 'content.delta', 'usage.updated']);
+  assert.equal(more.frames[1].payload.text, ' ✓');
+  assert.equal(more.frames[2].payload.tokens.total, '54');
+  turn.finish();
+  const { records } = await s.settled();
+  const blocks = records.find(e => e.payload.role === 'assistant').payload.blocks;
+  assert.deepEqual(blocks.map(b => b.block_id), [live.blocks[0].block_id, running.block_id, more.frames[0].entity_id]);
+  assert.deepEqual(blocks.map(b => b.text ?? b.tool.output), ['Inspect', 'edited', 'done ✓']);
+  assert.deepEqual(blocks[1].tool, finalTool.tool);
+  assert.equal(records.find(e => e.kind === 'usage.updated').payload.model_context_window, '1024');
+  assert.equal((await observer.call('live.baseline')).active, false);
+  assert.deepEqual(await observer.call('live.pull', cursor), { rebaseline_required: true, reason: 'turn_ended' });
+
+  await r.restart();
+  const summary = await observer.call('changes.summary', { turn_id });
+  assert.equal(summary.change_id, records.find(e => e.kind === 'changes.updated').payload.change_id);
+  assert.deepEqual(summary.files.map(f => f.path), [diff.path]);
+  const key = { turn_id, change_id: summary.change_id, file_id: summary.files[0].file_id };
+  const full = await observer.call('changes.diff', key);
+  assert.match(full.diff, /-old\n\+更新\n/u);
+  assert.doesNotMatch(full.diff, /intermediate|outside/);
+  const inside = Buffer.from(full.diff).indexOf('更') + 1;
+  const first = await observer.call('changes.diff', { ...key, max_bytes: inside });
+  assert.equal(first.truncated, true);
+  assert.equal(first.next_offset, String(Buffer.byteLength(first.diff)));
+  const last = await observer.call('changes.diff', { ...key, offset: first.next_offset });
+  assert.equal(first.diff + last.diff, full.diff);
+  await s.call('changes.diff', { ...key, offset: String(inside) }, { error: 'stale_cursor' });
+  await s.call('changes.diff', { ...key, change_id: 'old' }, { error: 'stale_revision' });
+});
+
+test('only the current attempt accepts steering and cancellation withdraws pending approvals', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const { receipt, turn } = await s.begin('start');
+  const active = await s.state();
+  assert.equal(active.controls.can_steer, true);
+  assert.equal(active.controls.can_cancel, true);
+  assert.equal(active.controls.can_submit, false);
+  const match = matchTurn(receipt);
+  const stale = { ...match, turn_id: randomUUID() };
+  const steer = { mode: 'steer', client_message_id: randomUUID(), content: [textPart('adjust')] };
+  await s.submit('competing turn', { match: { head: active.head }, error: 'session_busy' });
+  await s.call('session.release', {}, { error: 'session_busy' });
+  await s.call('message.submit', steer, { match: { ...stale, head: active.head }, error: 'stale_revision' });
+  const accepted = await s.call('message.submit', steer, { match: { ...match, head: active.head } });
+  assert.deepEqual(matchTurn(accepted.receipt), match);
+  assert.equal(accepted.persistence, 'ephemeral');
+  assert.deepEqual(r.native.steers, ['adjust']);
+  const response = turn.ask(approval);
+  const [card] = (await s.call('interaction.read')).pending;
+  const cancel = { attempt_id: receipt.attempt_id };
+  await s.call('attempt.cancel', cancel, { match: stale, error: 'stale_revision' });
+  await s.call('attempt.cancel', { attempt_id: randomUUID() }, { match, error: 'stale_revision' });
+  await s.call('attempt.cancel', cancel, { match, route: { mode: 'read' }, error: 'grant_denied' });
+  assert.equal(turn.signal.aborted, false);
+  const stopped = await s.call('attempt.cancel', cancel, { match });
+  assert.deepEqual(matchTurn(stopped.receipt), match);
+  assert.equal(turn.signal.aborted, true);
+  assert.equal(await response, null);
+  const { records, view } = await s.settled('interrupted');
+  assert.equal(view.controls.can_submit, true);
+  assert.deepEqual(records.filter(e => e.kind === 'turn.changed').map(e => e.payload.status), ['running', 'interrupted']);
+  await respond(s, card, { value: 'yes:one' }, { error: 'stale_revision' });
+  const next = await s.begin('new attempt', { match: { head: view.head } });
+  await s.call('attempt.cancel', cancel, { match, error: 'stale_revision' });
+  assert.equal(next.turn.signal.aborted, false);
+  next.turn.finish();
+  await s.settled();
+  assert.equal(r.native.prompts.length, 2);
+});
+
+test('peer, workspace, grant, binding and route must all authorize a write', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const read = await r.bind(s.session, 'read');
+  const edit = await r.bind(s.session, 'continue', editor);
+  assert.equal((await read.state()).controls.can_submit, false);
+  await r.send('session.create', { profile: {} }, { peer: editor, error: 'grant_denied' });
+  await r.send('session.bind', { native_handle: s.session.native_handle, mode: 'continue' },
+    { peer: reader, error: 'grant_denied' });
+  await edit.call('session.fork_latest', {}, { error: 'grant_denied' });
+  await s.call('state.read', {}, { peer: editor, error: 'grant_denied' });
+  await s.call('state.read', {}, { route: { workspace_id: 'other' }, error: 'grant_denied' });
+  await read.submit('upgrade read binding', { route: { mode: 'continue' }, error: 'grant_denied' });
+  for (const route of [{ mode: 'read' }, { mode: undefined }, { workspace_id: 'other' }, { session: edit.binding_id }]) {
+    await s.submit('denied', { route, error: 'grant_denied' });
+  }
+  await read.call('permission.select', permission('all'), { route: { mode: 'continue' },
+    match: { entity_revision: (await s.state()).permissions.revision }, error: 'grant_denied' });
+  assert.equal(r.native.opens.length, 1);
+  assert.deepEqual(r.native.selections, []);
+  assert.deepEqual(r.native.prompts, []);
+  assert.deepEqual((await s.history()).records, []);
+});
+
+test('grant revocation retires cooling connections and prevents replay through an old binding', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const request_id = randomUUID();
+  const { turn } = await s.begin('once', { request_id });
+  const grants = structuredClone(r.install.workspaces);
+  grants.project.write = [editor];
+  grants.project.create = [];
+  await assert.rejects(r.host.update(grants), { message: 'session_busy' });
+  assert.equal(turn.signal.aborted, false);
+  turn.finish();
+  await s.settled();
+  await r.host.update(grants);
+  await turn.connection.exited;
+  assert.equal(r.host.processCount, 0);
+  assert.equal((await s.state()).controls.can_submit, false);
+  await s.submit('once', { request_id, error: 'grant_denied' });
+  await s.call('session.resume', {}, { error: 'grant_denied' });
+  await s.call('request.lookup', { original_request_id: request_id }, { error: 'grant_denied' });
+  const revoked = structuredClone(grants);
+  revoked.project.read = [reader, editor];
+  await r.host.update(revoked);
+  await s.call('state.read', {}, { error: 'grant_denied' });
+  await s.call('history.page', {}, { route: { import: true }, error: 'grant_denied' });
+  assert.deepEqual((await r.send('catalog.list')).sessions, []);
+  assert.equal(r.native.connections.length, 1);
+  assert.equal(r.native.prompts.length, 1);
+});
+
+test('malformed exchanges, stale heads and inconsistent media never reach the driver', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const request = {
+    method: 'host_exchange', revision: 3, request_id: randomUUID(), op: 'message.submit',
+    target: { session_id: s.session_id, binding_id: s.binding_id },
+    route: { workspace_id, session: s.binding_id, mode: 'continue' },
+    if_match: { profile_epoch: s.manifest.profile_epoch, head: s.head },
+    body: { mode: 'start', client_message_id: 'client', content: [textPart('valid')] },
+  };
+  for (const invalid of [
+    { route: [] }, { resources: 'invalid' }, { body: { ...request.body, content: [] } },
+    { body: { ...request.body, content: [{ ...textPart('invalid'), extra: true }] } },
+  ]) await assert.rejects(r.host.exchange(owner, { ...request, ...invalid }), /Malformed local exchange/);
+  await s.submit('stale', { match: { head: 'old' }, error: 'stale_revision' });
+  await s.submit(' \n ', { error: 'unsupported_semantics' });
+  await s.submit('字'.repeat(22000), { error: 'payload_too_large' });
+  const image = { type: 'image', id: 'asset', resource_id: 'gateway-resource' };
+  const media = {
+    media_type: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  };
+  const submit = (parts, resources, error = 'unsupported_semantics') => s.call('message.submit',
+    { ...request.body, content: parts }, { resources, match: { head: s.head }, error });
+  await submit([textPart('inspect'), image], {});
+  await submit([textPart('inspect'), image], { asset: { ...media, data: 'bad!' } });
+  await submit([textPart('inspect'), image, image], { asset: media });
+  await submit([textPart('inspect')], { asset: media }, 'invalid_request');
+  assert.equal(r.native.prompts.length, 0);
+  assert.equal((await s.state()).head, s.head);
+  const started = r.native.started.promise;
+  await s.call('message.submit', { ...request.body, content: [textPart('inspect'), image] },
+    { match: { head: s.head }, resources: { asset: media } });
+  const turn = await started;
+  assert.equal(turn.text, 'inspect');
+  assert.deepEqual(turn.images, [{ mimeType: media.media_type, data: media.data }]);
+  turn.finish();
+  assert.doesNotMatch(JSON.stringify((await s.settled()).records), /iVBORw0KGgo/);
+});
+
+for (const cause of ['disconnect', 'outcome_unknown']) {
+  test(cause + ' after dispatch preserves one admission and fences further writes across restart', async t => {
+    const r = rig(t);
+    const s = await r.create();
+    const request_id = randomUUID();
+    const route = { digest: alias('send once', request_id) };
+    const opts = { request_id, route };
+    const { receipt, turn } = await s.begin('send once', opts);
+    assert.deepEqual((await s.submit('send once', opts)).receipt, receipt);
+    await s.submit('changed', { request_id, error: 'conflict' });
+    turn.emit({ type: 'text', text: 'partial' });
+    const unanswered = turn.ask(approval);
+    if (cause === 'disconnect') turn.connection.disconnect();
+    else turn.fail(cause);
+    assert.equal(await unanswered, null);
+    const { view, checkpoint } = await s.settled('unknown');
+    assert.equal(view.controls.can_submit, false);
+    await r.restart();
+    const recovered = await s.state();
+    assert.equal(recovered.state, 'unknown');
+    assert.equal(recovered.controls.can_submit, false);
+    assert.equal(recovered.head, view.head);
+    const lookup = { original_request_id: request_id };
+    const found = await s.call('request.lookup', lookup, { route });
+    assert.equal(found.found, true);
+    assert.deepEqual(found.receipt, receipt);
+    assert.deepEqual(found.result, await s.submit('send once', opts));
+    await s.call('request.lookup', lookup, { route: { digest: 'different' }, error: 'conflict' });
+    assert.deepEqual(await s.call('request.lookup', lookup, { peer: editor, route }), { found: false });
+    const error = await s.submit('new turn', { match: { head: recovered.head }, error: 'outcome_unknown' });
+    assert.equal(error.effect, 'unknown');
+    await s.call('session.resume', {}, { error: 'outcome_unknown' });
+    await r.send('session.bind', { native_handle: s.session.native_handle, mode: 'continue' }, { error: 'outcome_unknown' });
+    const read = await r.bind(s.session, 'read', reader);
+    assert.deepEqual((await read.history()).records.map(e => e.payload.status ?? e.payload.role),
+      ['running', 'user', 'assistant', 'unknown']);
+    assert.deepEqual((await s.history(checkpoint)).records, []);
+    assert.equal(r.native.prompts.length, 1);
+    assert.equal(r.native.connections.length, 1);
+  });
+}
+
+for (const code of ['authentication_required', 'execution_failed']) {
+  test(code + ' is a definite failure and leaves the session usable', async t => {
+    const r = rig(t);
+    const s = await r.create();
+    const { turn } = await s.begin('try');
+    turn.fail(code);
+    const { view, records } = await s.settled('failed');
+    assert.equal(view.controls.can_submit, true);
+    assert.equal(records.filter(e => e.kind === 'turn.changed').length, 2);
+    const retry = await s.begin('explicit retry', { match: { head: view.head } });
+    retry.turn.finish();
+    await s.settled();
+    assert.equal(r.native.prompts.length, 2);
+  });
+}
+
+test('loss of a non-resumable connection keeps history readable without silently starting over', async t => {
+  const r = rig(t);
+  r.native.capabilities.load = false;
+  r.native.capabilities.resume = false;
+  const s = await r.create();
+  const { turn } = await s.begin('keep this message');
+  turn.finish();
+  const { view, records } = await s.settled();
+  turn.connection.disconnect();
+  await turn.connection.exited;
+  assert.deepEqual((await s.history()).records, records);
+  assert.equal((await s.state()).controls.can_submit, false);
+  await s.submit('do not start over', { match: { head: view.head }, error: 'history_unavailable' });
+  assert.equal(r.native.opens.length, 1);
+  assert.equal(r.native.prompts.length, 1);
+});
+
+test('callbacks from a lost connection cannot inject output or approvals into a resumed turn', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const [old] = r.native.connections;
+  old.disconnect();
+  await old.exited;
+  const { turn } = await s.begin('resume');
+  assert.notEqual(turn.connection, old);
+  old.onEvent({ type: 'text', text: 'stale output' });
+  const stale = old.request(approval);
+  turn.emit({ type: 'text', text: 'current output' });
+  assert.deepEqual((await s.call('interaction.read')).pending, []);
+  assert.deepEqual((await s.call('live.baseline')).blocks.map(b => b.text), ['current output']);
+  turn.finish();
+  const { records } = await s.settled();
+  assert.equal(await stale, null);
+  assert.doesNotMatch(JSON.stringify(records), /stale output/);
+});
+
+test('command output on either side of a tool retains stream order in the live and durable views', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const { items } = await s.call('input.candidates', { kind: 'command', query: '/rev' });
+  assert.deepEqual(items.map(item => item.id), ['review']);
+  const match = { head: s.head };
+  await s.call('command.invoke', { command_id: 'unknown', arguments: '' }, { match, error: 'unsupported_capability' });
+  const started = r.native.started.promise;
+  await s.call('command.invoke', { command_id: 'review', arguments: 'src' }, { match });
+  const turn = await started;
+  assert.equal(turn.text, '/review src');
+  const tool = { type: 'tool', id: 'search', name: 'search' };
+  turn.emit({ type: 'text', text: 'Looking up references.' });
+  turn.emit({ ...tool, status: 'running' });
+  turn.emit({ ...tool, status: 'failed', output: 'No match.' });
+  turn.emit({ type: 'text', text: 'None found.' });
+  const live = await s.call('live.baseline');
+  turn.finish();
+  const { records } = await s.settled();
+  const message = records.find(e => e.payload.role === 'assistant');
+  for (const blocks of [live.blocks, message.payload.blocks]) {
+    assert.deepEqual(blocks.map(b => b.text ?? b.tool.status), ['Looking up references.', 'failed', 'None found.']);
+  }
+  assert.equal(r.native.prompts.length, 1);
+});
+
+test('inventory before a picker grant stays private and imports on the first exact grant', async t => {
+  const r = rig(t);
+  r.native.capabilities.readOnlyReplay = true;
+  const known = { cwd:r.root, title:'Native thread', config, history:[
+    {role:'user', text:'prompt'}, {role:'assistant', text:'reply'},
+  ] };
+  r.native.sessions.set('outside', known);
+  const grants = r.install.workspaces;
+  await r.host.update({});
+  const roots = await r.host.inventory();
+  assert.deepEqual(roots, [{path:r.root, count:1}]);
+  assert.deepEqual((await r.send('catalog.list')).sessions, []);
+  assert.equal(r.native.opens.length, 0);
+  await r.host.update(grants);
+  const {sessions} = await r.send('catalog.list', {}, {peer:reader});
+  assert.equal(sessions.length, 1);
+  const view = await r.bind(sessions[0], 'read', reader);
+  assert.equal(r.host.processCount, 0);
+  assert.deepEqual((await view.history()).records.map(r => r.payload.blocks[0].text), ['prompt','reply']);
+  assert.equal(r.native.prompts.length, 0);
+  assert.equal(r.native.selections.length, 0);
+  await r.host.update(grants);
+  assert.equal((await r.send('catalog.list')).sessions.length, 1);
+  const same = await r.bind(sessions[0]);
+  assert.equal(same.session_id, view.session_id);
+  assert.equal((await same.history()).records.length, 2);
+});
+
+test('a read binding never opens a writable session when the driver cannot replay passively', async t => {
+  const r = rig(t);
+  r.native.sessions.set('private', {cwd:r.root, title:'No passive replay', config, history:[]});
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list', {}, {peer:reader})).sessions;
+  await r.send('session.bind', { native_handle:item.native_handle, mode:'read' },
+    {peer:reader, error:'history_unavailable'});
+  assert.equal(r.native.opens.length, 0);
+  assert.equal(r.host.processCount, 0);
+});
+
+test('closing the host cancels an in-flight native inventory without importing incomplete pages', async t => {
+  const r = rig(t);
+  const entered = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {
+      ...driver,
+      list:() => new Promise((_, reject) => {
+        options.signal.addEventListener('abort', () => reject(failure('cancelled')), {once:true});
+        entered.resolve();
+      }),
+    };
+  };
+  const scan = assert.rejects(r.host.inventory(), {code:'cancelled'});
+  await entered.promise;
+  await r.restart();
+  await scan;
+  assert.equal((await r.send('catalog.list')).sessions.length, 0);
+});
+
+test('only one recoverable agent stays warm after switching idle sessions', async t => {
+  const r = rig(t);
+  const first = await r.create();
+  const connection = r.native.connections[0];
+  const second = await r.create();
+  await connection.exited;
+  assert.equal(r.host.processCount, 1);
+  assert.equal((await first.state()).occupancy, 'detached_idle');
+  assert.equal((await second.state()).occupancy, 'managed_cooling');
+  await first.call('session.resume');
+  await r.native.connections[1].exited;
+  assert.equal(r.host.processCount, 1);
+  assert.equal(r.native.opens.at(-1).id, r.native.opens[0].id ?? [...r.native.sessions.keys()][0]);
+});
+
+test('a native session listing shares the process budget with active sessions', async t => {
+  const r = rig(t);
+  const entered = Promise.withResolvers(), ready = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, list:async () => {
+      entered.resolve();
+      await ready.promise;
+      return {items:[]};
+    }};
+  };
+  const listing = r.host.inventory();
+  try {
+    await entered.promise;
+    const s = await r.create();
+    const {turn} = await s.begin('one active native process');
+    await r.send('session.create', {profile:{}}, {error:'backpressure'});
+    assert.equal(r.native.connections.length,2);
+    assert.equal(r.host.processCount,2);
+    turn.finish();
+    await s.settled();
+  } finally {
+    ready.resolve();
+    await listing;
+  }
+  assert.equal(r.host.processCount,1);
+});
+
+test('all native permission pages, including choices beyond 1,024, are selectable', async t => {
+  const r = rig(t);
+  const permissions = Array.from({length:1031}, (_, i) => ({id:'team-' + i, label:'Team ' + i}));
+  r.native.initial = {...config, permissions, permission:permissions[0].id};
+  const s = await r.create();
+  assert.ok(s.manifest.operations['interaction.respond'].kinds.includes('request_user_input'));
+  const items = [];
+  let page, current;
+  do {
+    const directory = await s.call('permission.list', {limit:64, ...(page && {page})});
+    current = directory.current;
+    items.push(...directory.items);
+    page = directory.next;
+  } while (page);
+  assert.deepEqual(items.map(i => i.id), permissions.map(i => i.id));
+  const last = items.at(-1).id;
+  const result = await s.call('permission.select', permission(last), {match:{entity_revision:current.revision}});
+  assert.equal(result.current.preset_id,last);
+});
+
+test('a restricted argument replacement clears previous details in both live and committed output', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const {turn} = await s.begin('revised tool');
+  const tool = {type:'tool', id:'task', name:'Read'};
+  turn.emit({...tool,status:'pending',input:'obsolete.txt'});
+  turn.emit({...tool,status:'running',inputRestricted:true});
+  turn.emit({...tool,status:'cancelled'});
+  const live = await s.call('live.baseline');
+  turn.finish();
+  const {records} = await s.settled();
+  for (const blocks of [live.blocks,records.find(row => row.payload.role === 'assistant').payload.blocks]) {
+    const result = blocks.find(block => block.tool).tool;
+    assert.equal(result.status,'cancelled');
+    assert.equal(result.arguments_state,'restricted');
+    assert.ok(!Object.hasOwn(result,'arguments'));
+  }
+});
+
+test('native session rename stores the returned title and never replays the operation', async t => {
+  const r = rig(t);
+  r.native.capabilities.rename = true;
+  const s = await r.create();
+  const opts = {request_id:randomUUID()};
+  const renamed = await s.call('session.rename', {title:'  Native title  '},opts);
+  assert.equal(renamed.title,'Native title');
+  assert.deepEqual(await s.call('session.rename', {title:'  Native title  '},opts),renamed);
+  assert.equal((await r.send('catalog.list')).sessions[0].title,renamed.title);
+  const {turn} = await s.begin('first turn');
+  await s.call('session.rename',{title:'while busy'},{error:'session_busy'});
+  turn.finish();
+  await s.settled();
+  await s.call('session.release');
+  await r.restart();
+  assert.equal((await r.send('catalog.list')).sessions[0].title,renamed.title);
+  assert.deepEqual(r.native.titles,['  Native title  ']);
+});

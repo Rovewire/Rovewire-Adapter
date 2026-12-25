@@ -1,0 +1,370 @@
+import { StdioRpc } from './rpc.mjs';
+import { SessionConfig, failure } from './acp-config.mjs';
+import { messageText, TurnEvents } from './acp-events.mjs';
+import { invalidParams, respond } from './acp-interactions.mjs';
+
+const supported = flag => flag === true || !!flag && typeof flag === 'object' && !Array.isArray(flag);
+const stringId = value => typeof value === 'string' && value.length > 0;
+const settings = new Set(['config_option_update','current_mode_update','current_model_update','available_commands_update']);
+const textBlock = text => ({ type:'text', text });
+
+function translate(error, method, kind) {
+  const code = error?.code;
+  if (['cancelled','invalid_host_binary','payload_too_large','backpressure'].includes(code)) return failure(code);
+  const rpcCode = error?.rpcCode;
+  if (rpcCode === -32601) return failure('unsupported_capability');
+  if (rpcCode === -32800) return failure('cancelled');
+  // Error text is native diagnostics, possibly including a provider response.
+  // Use it for classification only, never as a message, cause, or log field.
+  const detail = [error?.data?.code, error?.data?.message, error?.rpcMessage]
+    .filter(s => typeof s === 'string').map(s => s.slice(0, 1024)).join(' ');
+  if (rpcCode === -32000 || /auth(?:entication)?[_ ]required|unauthenticated|not logged in|unauthorized|\b401\b/i.test(detail)) {
+    return failure('authentication_required');
+  }
+  if (/rate[_ ]limit|\b429\b/i.test(detail)) return failure('rate_limited');
+  if (/provider_denied|forbidden|\b403\b/i.test(detail)) return failure('provider_denied');
+  if (/unknown model|model[_ ](?:not found|unavailable|not configured)|invalid model/i.test(detail) ||
+      kind === 'model' && rpcCode === -32602) return failure('model_unavailable');
+  if (rpcCode === -32002 || /unknown session|session not found/i.test(detail)) return failure('not_found');
+  if (rpcCode === -32602) return failure('unsupported_semantics');
+  if (Number.isInteger(rpcCode)) return failure('execution_failed');
+  if (['initialize','session/list','session/load','session/resume'].includes(method)) return failure('unavailable');
+  return failure('outcome_unknown');
+}
+
+function negotiate(result) {
+  if (result?.protocolVersion !== 1) throw failure('unsupported_version');
+  const caps = result.agentCapabilities ?? {};
+  const session = caps.sessionCapabilities ?? {};
+  const steering = result._meta?.steering ?? caps._meta?.steering;
+  return {
+    list:supported(session.list), load:caps.loadSession === true, resume:supported(session.resume),
+    readOnlyReplay:caps.loadSession === true,
+    fork:supported(session.fork), close:supported(session.close), rename:supported(session.title),
+    images:caps.promptCapabilities?.image === true,
+    steer:steering?.supported === true || steering === true,
+  };
+}
+
+// Collect only user-visible messages while session/load owns the stream.
+// Some agents omit messageId and split a single message across many chunks.
+class Replay {
+  items = [];
+  #id;
+  #size = 0;
+  overflow = false;
+
+  append(update) {
+    if (this.overflow) return;
+    const role = ['user_message_chunk','user_message_delta'].includes(update.sessionUpdate) ? 'user' :
+      ['agent_message_chunk','agent_message_delta'].includes(update.sessionUpdate) ? 'assistant' : undefined;
+    if (!role) return;
+    const text = messageText(update);
+    if (!text) return;
+    const last = this.items.at(-1);
+    const same = last?.role === role && this.#id === update.messageId;
+    this.#size += Buffer.byteLength(text);
+    if (this.#size > 16 * 1024 * 1024 || !same && this.items.length >= 8192) {
+      this.overflow = true;
+      return;
+    }
+    if (same) last.text += text;
+    else this.items.push({ role, text });
+    this.#id = update.messageId;
+  }
+}
+
+export async function connect({ agent, command, args, env, cwd, signal, onEvent = () => {}, request }) {
+  const config = new SessionConfig(agent);
+  let sessionId, opening, reading, turn, closing, selecting;
+  let rpc, renaming = false;
+
+  function onNotification(method, params) {
+    if (closing || !params) return;
+    if (reading) {
+      if (reading.replay && method === 'session/update' && params.sessionId === reading.id && params.update) {
+        if (!reading.loaded) reading.replay.append(params.update);
+        else if (settings.has(params.update.sessionUpdate)) config.apply(params.update);
+      }
+      return;
+    }
+    if (agent === 'cursor' && method === 'cursor/update_todos' && (!params.sessionId || params.sessionId === sessionId)) {
+      turn?.events.todos(params);
+      return;
+    }
+    if (method !== 'session/update' || !stringId(params.sessionId) || !params.update) return;
+    const { update } = params;
+    if (opening) {
+      if (opening.id && params.sessionId !== opening.id) return;
+      if (settings.has(update.sessionUpdate)) {
+        if (opening.loaded) return config.apply(update);
+        // Copilot can announce slash commands before session/new returns its ID.
+        const early = opening.settings;
+        if (!early.has(params.sessionId) && early.size < 16) early.set(params.sessionId, new Map());
+        const pending = early.get(params.sessionId);
+        // A replacement must also move to its new position relative to e.g.
+        // a full config snapshot and a sparse current_mode_update.
+        pending?.delete(update.sessionUpdate);
+        pending?.set(update.sessionUpdate, update);
+      } else if (!opening.loaded && params.sessionId === opening.id) opening.replay?.append(update);
+      return;
+    }
+    if (params.sessionId !== sessionId) return;
+    if (settings.has(update.sessionUpdate)) {
+      config.apply(update);
+      if (selecting) selecting.published = config.control(selecting.kind);
+      onEvent({ type:'config', config:config.snapshot });
+    } else if (update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
+      onEvent({type:'title', title:update.title});
+    } else turn?.events.update(update);
+  }
+
+  async function onRequest(method, params, { signal:requestSignal }) {
+    if (reading) {
+      // A read import has no interactive owner. End this dedicated connection
+      // without answering a permission, a question, or any client RPC.
+      reading.interrupted = true;
+      void rpc.close();
+      return;
+    }
+    const cursor = agent === 'cursor' && ['cursor/ask_question','cursor/create_plan'].includes(method);
+    if (!cursor && method !== 'session/request_permission' && method !== 'elicitation/create') return;
+    const active = turn;
+    // Cursor's connection-scoped extensions may omit the session ID. There
+    // is only one active turn on this channel. Never accept a conflicting ID.
+    const scoped = cursor && params?.sessionId == null || params?.sessionId === sessionId;
+    if (!active || !params || !scoped) invalidParams();
+    const scope = AbortSignal.any([requestSignal, active.controller.signal]);
+    return respond(method, params, active.events, async input => {
+      if (scope.aborted) return null;
+      // The interaction layer withdraws the card on abort. Also unblock the
+      // protocol reply if a caller's pending promise ignores cancellation.
+      // Detach answered cards before the turn ends.
+      const card = new AbortController();
+      const pending = Promise.withResolvers();
+      const withdraw = () => {
+        card.abort();
+        pending.resolve(null);
+      };
+      scope.addEventListener('abort', withdraw, { once:true });
+      try {
+        const reply = await Promise.race([request({ ...input, signal:card.signal }), pending.promise]);
+        return card.signal.aborted ? null : reply;
+      } finally {
+        scope.removeEventListener('abort', withdraw);
+      }
+    });
+  }
+
+  async function call(method, params, options, kind) {
+    try { return await rpc.call(method, params, options); }
+    catch (err) { throw translate(err, method, kind); }
+  }
+
+  let initialized, capabilities;
+  try {
+    rpc = new StdioRpc({ command, args, env, cwd, signal, onNotification, onRequest });
+    initialized = await call('initialize', {
+      protocolVersion:1, clientInfo:{ name:'rovewire', version:'1.0.0' },
+      clientCapabilities:{ elicitation:{ form:{} }, session:{ configOptions:{ boolean:{} } }, plan:{} },
+    }, { timeoutMs:30000 });
+    capabilities = Object.freeze(negotiate(initialized));
+  } catch (err) {
+    await rpc?.close();
+    if (!rpc) throw translate(err, 'initialize');
+    throw err;
+  }
+
+  async function list({ cursor, cwd:root } = {}) {
+    if (closing) throw failure('unavailable');
+    if (reading) throw failure('unsupported_semantics');
+    if (!capabilities.list) throw failure('unsupported_capability');
+    const result = await call('session/list', { cursor, cwd:root });
+    if (!Array.isArray(result?.sessions)) throw failure('unavailable');
+    const items = result.sessions.filter(s => stringId(s?.sessionId) && stringId(s.cwd)).map(s => ({
+      id:s.sessionId, cwd:s.cwd, title:typeof s.title === 'string' ? s.title : '',
+      ...(stringId(s.updatedAt) && { updatedAt:s.updatedAt }),
+    }));
+    return { items, ...(stringId(result.nextCursor) && { next:result.nextCursor }) };
+  }
+
+  // Read imports have a separate, one-way lifecycle. Never convert an import
+  // into a live session, even when the caller retains the connection. ACP v1
+  // guarantees history delivery on load, not a side-effect-free agent process.
+  async function importHistory(id) {
+    if (!capabilities.readOnlyReplay) throw failure('history_unavailable');
+    const replay = new Replay();
+    reading = { id, replay };
+    try {
+      const result = await call('session/load', { sessionId:id, cwd, mcpServers:[] }, {
+        timeoutMs:60000,
+        onResult:state => {
+          if (state?.sessionId != null && state.sessionId !== id) return;
+          config.apply(state);
+          reading.loaded = true;
+        },
+      });
+      if (reading.interrupted || !result || typeof result !== 'object' || Array.isArray(result) ||
+          result.sessionId != null && result.sessionId !== id) throw failure('history_unavailable');
+      if (replay.overflow) throw failure('payload_too_large');
+      return { id, history:replay.items, config:config.snapshot };
+    } catch (error) {
+      if (reading.interrupted) throw failure('history_unavailable');
+      throw error;
+    } finally {
+      // Ignore late frames without retaining the imported transcript. No
+      // sessionId is installed, so close() only tears down the transport.
+      reading.replay = undefined;
+    }
+  }
+
+  async function open({ id, readOnly = false, replay = readOnly, fork = false } = {}) {
+    if (opening || sessionId || reading) throw failure('session_busy');
+    if (closing) throw failure('unavailable');
+    if ((fork || id !== undefined) && !stringId(id)) throw failure('invalid_request');
+    if (readOnly) {
+      if (!stringId(id) || !replay || fork) throw failure('invalid_request');
+      return importHistory(id);
+    }
+    const method = fork ? 'fork' : !id ? 'new' : replay || !capabilities.resume ? 'load' : 'resume';
+    if (method !== 'new' && !capabilities[method]) throw failure('unsupported_capability');
+    opening = { id:fork ? undefined : id, settings:new Map() };
+    try {
+      const setup = async (name, target) => {
+        opening.loaded = false;
+        if (name === 'load' && replay) opening.replay = new Replay();
+        const onResult = result => {
+          if (!result || typeof result !== 'object' || Array.isArray(result)) return;
+          const creating = name === 'new' || name === 'fork';
+          const actual = creating ? result.sessionId : result.sessionId ?? target;
+          if (!stringId(actual) || name === 'fork' && actual === target || !creating && actual !== target) return;
+          for (const update of opening.settings.get(actual)?.values() ?? []) config.apply(update);
+          opening.settings.clear();
+          config.apply(result);
+          opening.id = actual;
+          opening.loaded = true;
+        };
+        await call('session/' + name, { cwd, mcpServers:[], sessionId:target }, { timeoutMs:60000, onResult });
+        if (!opening.loaded) throw failure('outcome_unknown');
+        if (opening.replay?.overflow) throw failure('payload_too_large');
+        return opening.id;
+      };
+      let actual;
+      try {
+        actual = await setup(method, id);
+      } catch (error) {
+        // An explicit method-not-found means resume was never run. A timeout
+        // or lost reply is ambiguous and must not cause a second operation.
+        if (method !== 'resume' || !capabilities.load || error.code !== 'unsupported_capability') throw error;
+        opening.settings.clear();
+        actual = await setup('load', id);
+      }
+      if (fork && replay && capabilities.load) {
+        // session/fork activates the child but does not carry its history.
+        opening.id = actual;
+        try { await setup('load', actual); }
+        catch {
+          // The child already exists. Never retry the fork as if it had failed.
+          await close();
+          throw failure('outcome_unknown');
+        }
+      }
+      sessionId = actual;
+      return { id:sessionId, config:config.snapshot, ...(opening.replay && { history:opening.replay.items }) };
+    } finally {
+      opening = undefined;
+    }
+  }
+
+  function requireIdle() {
+    if (reading) throw failure('unsupported_semantics');
+    if (!sessionId || closing) throw failure('unavailable');
+    if (turn || selecting || renaming) throw failure('session_busy');
+  }
+
+  async function rename(title) {
+    requireIdle();
+    renaming = true;
+    try {
+      const stored = await call('session/set_title', {sessionId, title});
+      if (!stringId(stored?.title)) throw failure('outcome_unknown');
+      return stored.title;
+    } finally { renaming = false; }
+  }
+
+  async function select(kind, id) {
+    requireIdle();
+    selecting = { kind, published:config.control(kind) };
+    try {
+      return await config.select(kind, id, (method, params, onResult) =>
+        call(method, { sessionId, ...params }, { onResult }, kind));
+    } catch (error) {
+      // A rejected choice can still come back with a different active model,
+      // preset or picker list. Keep the host in sync with that native state.
+      if (config.control(kind) !== selecting.published) onEvent({ type:'config', config:config.snapshot });
+      throw error;
+    } finally {
+      selecting = undefined;
+    }
+  }
+
+  async function prompt({ text, images = [], signal:cancel }) {
+    requireIdle();
+    if (cancel?.aborted) throw failure('cancelled');
+    if (images.length && !capabilities.images) throw failure('unsupported_capability');
+    const blocks = [textBlock(text), ...images.map(({ data, mimeType }) => ({ type:'image', data, mimeType }))];
+    const active = { events:new TurnEvents(onEvent), controller:new AbortController() };
+    turn = active;
+    let timer, uncertain = false;
+    const abandon = () => {
+      if (turn !== active) return;
+      uncertain = true;
+      void rpc.close();
+    };
+    const abort = () => {
+      active.controller.abort();
+      void rpc.notify('session/cancel', { sessionId }).catch(abandon);
+      // Keep the prompt RPC live until the agent confirms its stop reason.
+      // A non-responsive agent cannot safely take a subsequent prompt.
+      timer = setTimeout(abandon, 5000);
+      timer.unref();
+    };
+    cancel?.addEventListener('abort', abort, { once:true });
+    try {
+      const result = await call('session/prompt', { sessionId, prompt:blocks }, { timeoutMs:0 });
+      if (!stringId(result?.stopReason)) throw failure('outcome_unknown');
+      return { stopReason:result.stopReason };
+    } catch (err) {
+      if (uncertain) throw failure('outcome_unknown');
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      cancel?.removeEventListener('abort', abort);
+      active.controller.abort();
+      turn = undefined;
+    }
+  }
+
+  async function steer(text) {
+    if (!turn || turn.controller.signal.aborted || closing) throw failure('unsupported_semantics');
+    const reply = await call('_session/steering', {
+      sessionId, prompt:[textBlock(text)], _meta:{ steering:{ idleBehavior:'promptRequired' } },
+    });
+    if (reply?.outcome === 'promptRequired') throw failure('unsupported_semantics');
+    if (reply?.outcome !== 'injected') throw failure('outcome_unknown');
+  }
+
+  function close() {
+    return closing ??= (async () => {
+      if (turn) turn.controller.abort();
+      else if (sessionId && capabilities.close) {
+        await rpc.call('session/close', { sessionId }, { timeoutMs:2000 }).catch(() => {});
+      }
+      await rpc.close();
+    })();
+  }
+
+  const version = initialized.agentInfo?.version;
+  return { version:stringId(version) ? version : '', capabilities, list, open, select, prompt,
+    ...(capabilities.steer && { steer }), ...(capabilities.rename && { rename }), close, exited:rpc.exited };
+}

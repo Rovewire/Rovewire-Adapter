@@ -1,0 +1,623 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { Journal } from '@rovewire-labs/common/journal';
+import { idle } from '@rovewire-labs/common/live-window';
+import { Inventory, title } from './inventory.mjs';
+import {
+  alias, entry, exchange, isWrite, receipt, Rejection, respond, status,
+} from '@rovewire-labs/common/session-exchange';
+import { choices, directory, identifier, normalize, page, profile, selection } from './controls.mjs';
+import { readChanges } from './changes.mjs';
+import { SessionPool } from './pool.mjs';
+import { prompt, Turn } from './turn.mjs';
+
+const head = s => alias(s.id, s.sequence);
+const validTitle = value => typeof value === 'string' && !!value.trim() && value.length <= 256 &&
+  !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+const fault = (code, extra) => { throw new Rejection(code, extra); };
+const failures = new Set(['session_busy','unsupported_capability','unsupported_semantics',
+  'model_unavailable','invalid_request','authentication_required','provider_denied','rate_limited',
+  'outcome_unknown','execution_failed','backpressure','history_unavailable','not_found','external_locked','stale_revision',
+  'unsupported_version','invalid_host_binary','incompatible_kernel','payload_too_large','cancelled']);
+const codeOf = err => err instanceof Rejection ? err.message :
+  failures.has(err?.code) ? err.code : 'host_unavailable';
+
+export class Host {
+  #journal;
+  #pool;
+  #flags = {};
+  #writes = new Map();
+  #active = new Map();
+  #signals = new Map();
+  #operations = new Set();
+  #closing = false;
+  #scanning;
+  #inventory = new Inventory();
+
+  constructor(install, connect, {idleMs} = {}) {
+    this.install = install;
+    this.connect = connect;
+    // Installation identity is stable across Gateway generations. An old
+    // binding, in contrast, must not be able to address a replacement host.
+    const key = alias(install.agent, install.installationId);
+    this.#journal = new Journal(join(install.state, key + '.sqlite'));
+    this.#pool = new SessionPool(slot => this.#connect(slot), slot => {
+      this.#notify(slot.id);
+    }, idleMs);
+    this.#flags = this.#journal.find('features', install.version) ?? {};
+    this.capabilities = profile(install, this.#flags);
+  }
+
+  get busy() { return !!(this.#active.size || this.#writes.size || this.#scanning); }
+  get processCount() { return this.#pool.size; }
+
+  #observe(features, config) {
+    const updates = { ...this.#flags };
+    for (const key of ['load','resume','fork','rename','steer','images','changes']) {
+      if (features?.[key] === true) updates[key] = true;
+    }
+    if (config) {
+      if (config.models.length) updates.model = true;
+      if (config.reasoningOptions.length && config.models.length) updates.reasoning = true;
+      if (config.permissions.length) updates.permission = true;
+      if (config.modes.length) updates.mode = true;
+      if (config.commands.length) updates.commands = true;
+    }
+    if (Object.keys(updates).length === Object.keys(this.#flags).length) return;
+    this.#flags = updates;
+    this.capabilities = profile(this.install, updates);
+    this.#journal.remember(updates, 'features', this.install.version);
+  }
+
+  #options(cwd) {
+    const {agent, command, args, env, verify} = this.install;
+    verify?.();
+    return { agent, command, args, env, cwd };
+  }
+
+  async #connect(slot) {
+    const current = () => !slot.lifetime.signal.aborted && this.#pool.get(slot.id) === slot;
+    const driver = await this.connect({
+      ...this.#options(slot.cwd), signal:slot.lifetime.signal,
+      onEvent:event => {
+        if (!current()) return;
+        if (event.type === 'title' && slot.session && validTitle(event.title)) {
+          slot.session.title = event.title;
+          slot.session.nativeTitle = true;
+          this.#journal.save(slot.session);
+          this.#notify(slot.id);
+        } else if (event.type === 'config') {
+          slot.config = normalize(event.config);
+          if (slot.session) {
+            slot.session.config = slot.config;
+            this.#observe(null, slot.config);
+            this.#journal.save(slot.session);
+            this.#notify(slot.id);
+          }
+        } else this.#active.get(slot.id)?.event(event);
+      },
+      request:input => {
+        const run = this.#active.get(slot.id);
+        if (!current() || !run || run.abort.signal.aborted || this.#closing) return Promise.resolve(null);
+        return run.interactions.offer(input);
+      },
+    });
+    return driver;
+  }
+
+  #workspace(peer, key, write, create = false) {
+    const {workspaces} = this.install;
+    const ws = Object.hasOwn(workspaces, key) && workspaces[key];
+    if (!ws || !ws.read.includes(peer) || write && !ws.write.includes(peer) ||
+        create && !ws.create.includes(peer)) fault('grant_denied');
+    return ws;
+  }
+
+  #notify(id) {
+    for (const resolve of this.#signals.get(id) ?? []) resolve();
+  }
+
+  #wait(id, signal, ms) {
+    if (signal?.aborted || this.#closing || !ms) return;
+    const listeners = this.#signals.get(id) ?? new Set();
+    if (listeners.size >= 16) fault('backpressure');
+    this.#signals.set(id, listeners);
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        listeners.delete(done);
+        if (!listeners.size) this.#signals.delete(id);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.min(ms, 25000));
+      listeners.add(done);
+      signal?.addEventListener('abort', done, {once:true});
+    });
+  }
+
+  // Discovery lists native handles without opening a session or sending a
+  // prompt. Only an exact, authorized workspace can import a native record.
+  async inventory() {
+    if (this.#scanning) return this.#scanning;
+    const scan = async () => {
+      if (this.#closing || this.#active.size) fault('session_busy');
+      const features = await this.#pool.inventory(() => this.#inventory.scan(this.install.state, options =>
+        this.connect({...this.#options(options.cwd), ...options}), this.install.workspaces));
+      if (this.#closing) fault('gateway_unavailable');
+      this.#observe(features);
+      return this.#inventory.reconcile(this.#journal, this.install.workspaces);
+    };
+    this.#scanning = scan().finally(() => { this.#scanning = undefined; });
+    return this.#scanning;
+  }
+
+  async update(workspaces) {
+    if (this.#closing) fault('gateway_unavailable');
+    const revoked = Object.entries(this.install.workspaces).some(([id, ws]) => {
+      const next = workspaces[id];
+      return !next || ws.root !== next.root ||
+        ['read', 'write', 'create'].some(key => ws[key].some(peer => !next[key].includes(peer)));
+    });
+    if (revoked) {
+      if (this.busy) fault('session_busy');
+      await this.#pool.prune(() => false);
+    }
+    this.#inventory.reconcile(this.#journal, workspaces);
+    this.install.workspaces = workspaces;
+  }
+
+  #occupancy(s) {
+    if (s.uncertain) return 'external_unknown';
+    if (s.active || this.#active.has(s.id)) return 'managed_active';
+    if (this.#pool.get(s.id)) return 'managed_cooling';
+    return s.imported ? 'external_unknown' : 'detached_idle';
+  }
+
+  #entry(s, readOnly) {
+    const result = entry(s.id, s.workspace, s.title, readOnly || !!s.uncertain, this.#occupancy(s));
+    if (s.origin) result.forked_from = s.origin;
+    const run = this.#active.get(s.id);
+    if (run) result.pending_interactions_summary = run.interactions.summary;
+    return result;
+  }
+
+  #catalog(peer, body) {
+    const workspaces = [];
+    const sessions = [];
+    const query = (body.query ?? '').toLowerCase();
+    for (const [id, ws] of Object.entries(this.install.workspaces)) {
+      if (!ws.read.includes(peer) || body.workspace_ids && !body.workspace_ids.includes(id)) continue;
+      workspaces.push({workspace_id:id, label:id});
+      for (const s of this.#journal.sessions(ws.root)) {
+        if (s.workspace === id && s.title.toLowerCase().includes(query)) {
+          sessions.push(this.#entry(s, !ws.write.includes(peer)));
+        }
+      }
+    }
+    const {items, ...rest} = page(sessions, body, alias(peer, workspaces, query, sessions.map(s => s.native_handle)));
+    return {workspaces, sessions:items, ...rest};
+  }
+
+  #state(s, writable, peer) {
+    const run = this.#active.get(s.id);
+    const slot = this.#pool.get(s.id);
+    const own = writable && run?.peer === peer;
+    const waiting = run?.interactions;
+    const supported = !!(slot || !s.native || this.#flags.load || this.#flags.resume);
+    const ready = writable && !s.uncertain && supported && !this.#locks.has(s.id);
+    return status(this.capabilities, head(s), this.#occupancy(s), ready, {
+      ...choices(this.install.agent, s, !!slot),
+      ...(s.origin && {forked_from:s.origin}),
+      ...(waiting && {pending_interactions_summary:waiting.summary}),
+      ...((run?.plan ?? s.plan) && {plan:run?.plan ?? s.plan}),
+    }, {
+      ...(own && {active_attempt_id:run.window.attempt, turn_id:run.window.turn,
+        can_cancel:!run.abort.signal.aborted, can_respond:!!waiting.summary.count,
+        can_steer:!!slot?.driver.capabilities.steer && !waiting.summary.blocking && !run.abort.signal.aborted}),
+      can_release:!!(writable && slot?.recoverable && !slot.busy && !run),
+    });
+  }
+
+  #locks = new Set();
+
+  #lookup(peer, x) {
+    const item = this.#journal.find('receipt', peer, x.body.original_request_id);
+    if (!item) return {found:false};
+    this.#workspace(peer, item.workspace, true);
+    if (!item.binding || item.binding !== x.route?.session || item.digest !== x.route?.digest)
+      fault('conflict');
+    if (!item.result) fault('outcome_unknown');
+    return {found:true, receipt:item.result.receipt, result:item.result};
+  }
+
+  // Reserve the operation ID before native I/O. Commit admission, local
+  // changes and the response together. Replays return the original decision.
+  async #decide(peer, x, sessionId, action) {
+    const key = alias(peer, x.request_id);
+    const fact = {workspace:x.target.workspace_id, binding:x.route?.session,
+      digest:x.route?.digest ?? alias(x)};
+    const prior = this.#journal.find('receipt', peer, x.request_id);
+    if (prior) {
+      if (prior.digest !== fact.digest || prior.workspace !== fact.workspace || prior.binding !== fact.binding)
+        fault('conflict');
+      if (prior.result) return prior.result;
+      if (prior.error) fault(prior.error);
+      fault('outcome_unknown');
+    }
+    if (this.#writes.has(key) || (sessionId && this.#locks.has(sessionId))) fault('session_busy');
+    if (this.#writes.size >= 16) fault('backpressure');
+    this.#writes.set(key, fact);
+    if (sessionId) this.#locks.add(sessionId);
+    const remember = data => this.#journal.remember({...fact, ...data}, 'receipt', peer, x.request_id);
+    try {
+      remember({});
+      const decision = await action();
+      const result = this.#journal.atomic(() => {
+        const result = decision.commit();
+        remember({result});
+        return result;
+      });
+      decision.after?.();
+      return result;
+    } catch (error) {
+      const code = codeOf(error);
+      remember({error:code});
+      fault(code);
+    } finally {
+      this.#writes.delete(key);
+      if (sessionId) {
+        this.#locks.delete(sessionId);
+        this.#notify(sessionId);
+      }
+    }
+  }
+
+  #result(peer, x, s, mode, parent) {
+    const binding_id = alias(this.install.host, peer, s.id, mode, s.workspace);
+    this.#journal.remember({id:s.id, workspace:s.workspace, mode}, 'binding', this.install.host, peer, binding_id);
+    return { receipt:receipt(x), session_id:s.id, binding_id, mode,
+      session:this.#entry(s, mode === 'read'), manifest:this.capabilities, persisted:true,
+      view_id:alias(this.install.host, s.id, peer), head:head(s),
+      ...(parent && {parent_session_id:parent}) };
+  }
+
+  async #attach(s, {fork, initial, readOnly = false} = {}) {
+    const slot = await this.#pool.acquire(s.id, s.root);
+    if (slot.session) return slot;
+    try {
+      const {driver} = slot;
+      const caps = driver.capabilities;
+      const replay = !!(s.imported || fork);
+      if (fork && !caps.fork || replay && !fork && !caps.load ||
+          s.native && !caps.load && !caps.resume) fault('unsupported_capability');
+      if (readOnly && !caps.readOnlyReplay) fault('history_unavailable');
+      const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly});
+      if (!identifier(opened.id) || s.native && opened.id !== s.native || opened.id === fork)
+        fault('outcome_unknown');
+      s.native = opened.id;
+      slot.recoverable = !!(caps.resume || caps.load);
+      slot.config = normalize(opened.config ?? slot.config);
+      if (initial) {
+        const proposed = selection(this.install.agent, {...s, config:slot.config}, {
+          op:'model.select', body:{...initial, scope:'session'},
+          if_match:{entity_revision:choices(this.install.agent, {...s, config:slot.config}, true).model?.revision},
+        });
+        if (slot.config.model !== proposed.id) {
+          slot.config = normalize(await driver.select('model', proposed.id));
+          if (slot.config.model !== proposed.id) fault('outcome_unknown');
+        }
+      }
+      if (this.#closing || this.#pool.get(s.id) !== slot) fault('outcome_unknown');
+      this.install.verify?.();
+      s.config = slot.config;
+      this.#observe(caps, s.config);
+      this.#journal.atomic(() => {
+        if (replay && !s.sequence) {
+          if (!Array.isArray(opened.history) && s.imported) fault('history_unavailable');
+          for (const item of opened.history ?? []) {
+            if (!['user','assistant'].includes(item.role) || typeof item.text !== 'string') continue;
+            if (Buffer.byteLength(item.text) > 384 * 1024) fault('payload_too_large');
+            this.#journal.message(s, item.role, item.text);
+          }
+          delete s.imported;
+        }
+        this.#journal.save(s);
+      });
+      slot.session = s;
+      return slot;
+    } catch (err) {
+      await this.#pool.discard(slot);
+      throw err;
+    }
+  }
+
+  async #open(peer, x, root, source) {
+    const {body, op} = x;
+    const workspace = x.target.workspace_id;
+    const bind = op === 'session.bind';
+    const mode = bind ? body.mode : 'continue';
+    if (op === 'session.create' && (Object.keys(body.profile).length ||
+        !!body.provider_id !== !!body.model_id)) fault('unsupported_semantics');
+    const s = bind ? this.#session(body.native_handle, root) :
+      {id:randomUUID(), workspace, root, title:source?.title ?? 'New conversation',
+        sequence:0, config:normalize(), ...(source && {origin:{title:source.title}})};
+    if (s.workspace !== workspace) fault('grant_denied');
+    if (s.uncertain && mode === 'continue') fault('outcome_unknown');
+    if (source && (!source.native || source.uncertain)) fault('unsupported_semantics');
+    if (source?.active) fault('session_busy');
+    let slot;
+    if (!bind || s.imported) {
+      slot = await this.#attach(s, {fork:source?.native, readOnly:mode === 'read',
+        initial:body.model_id ? body : undefined});
+      if (mode === 'read') await this.#pool.discard(slot);
+      else this.#pool.idle(slot);
+    }
+    return { commit:() => this.#result(peer, x, s, mode, source?.id) };
+  }
+
+  #session(id, root) {
+    const session = this.#pool.get(id)?.session ?? this.#journal.session(id, root);
+    if (session.root !== root) fault('grant_denied');
+    return session;
+  }
+
+  async #select(x, s) {
+    const agent = this.install.agent;
+    selection(agent, s, x);
+    const slot = await this.#attach(s);
+    try {
+      const {kind, field, id} = selection(agent, s, x);
+      let config;
+      try {
+        config = normalize(await slot.driver.select(kind, id));
+        if (this.#pool.get(s.id) !== slot || config[kind] !== id) fault('outcome_unknown');
+      } catch (err) {
+        if (!['outcome_unknown','host_unavailable'].includes(codeOf(err))) throw err;
+        // The request may already have reached the native session. Keep its
+        // offered options, but do not report an unconfirmed value as current.
+        const unknown = {...slot.config};
+        delete unknown[kind];
+        if (kind === 'model') delete unknown.reasoning;
+        slot.config = s.config = unknown;
+        s.settingsRevision = x.request_id;
+        this.#journal.save(s);
+        fault('outcome_unknown');
+      }
+      s.config = slot.config = config;
+      s.settingsRevision = x.request_id;
+      this.#observe(null, config);
+      const current = choices(agent, s, true)[field];
+      return { commit:() => {
+        this.#journal.save(s);
+        return {receipt:receipt(x), scope_effect:'session', current, revision:current.revision};
+      }};
+    } finally {
+      this.#pool.idle(slot);
+    }
+  }
+
+  #start(peer, x, s) {
+    const command = x.op === 'command.invoke';
+    if (x.if_match.head !== head(s)) fault('stale_revision');
+    if (x.body.acknowledged_queue_revision !== undefined) fault('unsupported_semantics');
+    if (this.#active.size >= 2) fault('backpressure');
+    if (command && !s.config.commands.some(item => item.id === x.body.command_id))
+      fault('unsupported_capability');
+    const input = command
+      ? {text:('/' + x.body.command_id.replace(/^\//,'') + ' ' + x.body.arguments).trimEnd(), images:[]}
+      : prompt(x, this.#flags.images);
+    if (!this.#pool.get(s.id) && s.native && !this.#flags.resume && !this.#flags.load)
+      fault('history_unavailable');
+    const attempt = randomUUID(), turn = randomUUID();
+    const run = new Turn({peer, attempt, turn, root:s.root, changed:() => this.#notify(s.id)});
+    const ids = {attempt_id:attempt, turn_id:turn, client_message_id:x.body.client_message_id};
+    if (command) delete ids.client_message_id;
+    return {
+      commit:() => {
+        if (!s.sequence && !s.origin && !s.nativeTitle) s.title = title(input.text || 'Image');
+        s.active = turn;
+        this.#journal.event(s, 'turn.changed', turn, { turn_id:turn, status:'running' });
+        this.#journal.message(s, 'user', input.text, x.body.client_message_id);
+        this.#journal.save(s);
+        return { receipt:receipt(x,'accepted',ids), ...(command && {command_id:x.body.command_id}) };
+      },
+      after:() => {
+        this.#active.set(s.id, run);
+        run.done = this.#execute(s, input, run);
+      },
+    };
+  }
+
+  async #execute(s, input, run) {
+    let outcome = 'unknown', gap, slot;
+    let dispatched = false;
+    try {
+      slot = await this.#attach(s);
+      if (run.abort.signal.aborted) fault('cancelled');
+      if (input.images.length && !slot.driver.capabilities.images) fault('unsupported_semantics');
+      this.#workspace(run.peer, s.workspace, true);
+      this.install.verify?.();
+      dispatched = true;
+      const reply = await slot.driver.prompt({...input, signal:run.abort.signal});
+      if (reply.stopReason === 'end_turn') outcome = 'completed';
+      else if (reply.stopReason === 'cancelled') outcome = 'interrupted';
+      else if (['refusal','max_tokens','max_turn_requests','error','failed'].includes(reply.stopReason)) {
+        gap = reply.stopReason === 'refusal' ? 'provider_denied' : 'execution_incomplete';
+        outcome = 'failed';
+      }
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'cancelled') outcome = 'interrupted';
+      else if (!dispatched || ['authentication_required','model_unavailable','provider_denied',
+          'rate_limited','execution_failed','unsupported_semantics'].includes(code)) {
+        gap = code === 'authentication_required' ? 'authentication' : code;
+        outcome = 'failed';
+      }
+    }
+    try {
+      const changed = this.#journal.atomic(() => run.settle(this.#journal, s, outcome, gap));
+      if (changed) this.#observe({changes:true});
+    } catch {
+      // Preserve the active marker for recovery. Never resubmit to reconstruct an answer.
+      this.#closing = true;
+    } finally {
+      run.close();
+      this.#active.delete(s.id);
+      if (outcome === 'unknown') await this.#pool.discard(slot)?.catch(() => {});
+      else this.#pool.idle(slot);
+      this.#notify(s.id);
+    }
+  }
+
+  async #mutate(peer, x, s) {
+    const run = this.#active.get(s.id);
+    const {op, body} = x;
+    if (s.uncertain) fault('outcome_unknown');
+    if (op === 'attempt.cancel') {
+      if (!run?.matches(x, peer) || body.attempt_id !== run.window.attempt) fault('stale_revision');
+      return {commit:() => ({receipt:receipt(x, 'accepted', {
+        attempt_id:run.window.attempt, turn_id:run.window.turn,
+      })}), after:() => run.cancel()};
+    }
+    if (op === 'interaction.respond') {
+      if (!run || run.peer !== peer) fault('stale_revision');
+      const after = run.interactions.prepare(x);
+      return {commit:() => ({receipt:receipt(x, 'accepted', {
+        entity_id:body.interaction_id, attempt_id:run.window.attempt, turn_id:run.window.turn,
+      })}), after};
+    }
+    if (op === 'message.submit' && body.mode !== 'start') {
+      if (body.mode !== 'steer' || body.content.length !== 1 || body.acknowledged_queue_revision !== undefined)
+        fault('unsupported_semantics');
+      if (!run?.matches(x, peer) || x.if_match.head !== head(s)) fault('stale_revision');
+      const driver = this.#pool.get(s.id)?.driver;
+      if (!driver?.capabilities.steer || !driver.steer) fault('unsupported_capability');
+      const {text} = prompt(x, false);
+      await driver.steer(text);
+      return {commit:() => ({
+        receipt:receipt(x, 'accepted', {client_message_id:body.client_message_id,
+          attempt_id:run.window.attempt, turn_id:run.window.turn}),
+        placement:'next_step', persistence:'ephemeral',
+      })};
+    }
+    if (run || s.active) fault('session_busy');
+    if (op === 'message.submit' || op === 'command.invoke') return this.#start(peer, x, s);
+    if (op.endsWith('.select')) return this.#select(x, s);
+    if (op === 'session.fork_latest') return this.#open(peer, x, s.root, s);
+    if (op === 'session.rename') {
+      if (!validTitle(body.title)) fault('invalid_request');
+      const slot = await this.#attach(s);
+      try {
+        if (!slot.driver.capabilities.rename || !slot.driver.rename) fault('unsupported_capability');
+        const stored = await slot.driver.rename(body.title);
+        if (this.#pool.get(s.id) !== slot || !validTitle(stored)) fault('outcome_unknown');
+        return {commit:() => {
+          s.title = stored;
+          s.nativeTitle = true;
+          this.#journal.save(s);
+          return {receipt:receipt(x), title:stored};
+        }};
+      } finally { this.#pool.idle(slot); }
+    }
+    if (op === 'session.resume') {
+      const slot = await this.#attach(s);
+      this.#pool.idle(slot);
+      return {commit:() => ({receipt:receipt(x), session:this.#entry(s, false)})};
+    }
+    if (op === 'session.release') {
+      if (!await this.#pool.release(s.id)) fault('not_found');
+      return {commit:() => ({receipt:receipt(x,'completed',{evidence:{
+        kind:'process_exit', entity_id:s.id, revision:alias(s.id,x.request_id),
+      }}), occupancy:'detached_idle'})};
+    }
+    fault('unsupported_capability');
+  }
+
+  async #route(peer, x, signal) {
+    if (this.#closing || signal?.aborted) fault('gateway_unavailable');
+    const {op, target, body} = x;
+    const manifest = this.capabilities;
+    if (!manifest.operations[op]?.enabled) fault('unsupported_capability');
+    if (op !== 'message.submit' && Object.keys(x.resources ?? {}).length) fault('unsupported_semantics');
+    if (op === 'host.describe') return {hosts:[manifest], failures:[]};
+    if (target.host_ref && target.host_ref !== this.install.host) fault('grant_denied');
+    if (op === 'request.lookup') return this.#lookup(peer, x);
+    if (op === 'catalog.list' || op === 'catalog.search') return this.#catalog(peer, body);
+    const open = op === 'session.create' || op === 'session.bind';
+    const write = open ? op === 'session.create' || body.mode === 'continue' : isWrite(op);
+    const ws = this.#workspace(peer, target.workspace_id, write, op === 'session.create' || op === 'session.fork_latest');
+    const check = () => {
+      if (x.if_match && x.if_match.profile_epoch !== manifest.profile_epoch) fault('stale_revision');
+    };
+    if (open) return this.#decide(peer, x, body.native_handle, () => {
+      check();
+      return this.#open(peer, x, ws.root);
+    });
+
+    const b = this.#journal.find('binding', this.install.host, peer, target.session_id);
+    if (!b || b.workspace !== target.workspace_id) fault('grant_denied');
+    const s = this.#session(b.id, ws.root);
+    if (s.workspace !== b.workspace) fault('grant_denied');
+    const writable = ws.write.includes(peer) && b.mode === 'continue' && x.route?.mode === 'continue';
+    if (write) {
+      if (!writable) fault('grant_denied');
+      return this.#decide(peer, x, s.id, () => {
+        check();
+        return this.#mutate(peer, x, s);
+      });
+    }
+    if (x.route?.import === true && ['history.page','sync.snapshot','sync.pull'].includes(op))
+      return this.#journal.history(s, x.route);
+    const run = this.#active.get(s.id);
+    if (op === 'live.baseline') return run
+      ? run.window.baseline(run.interactions.summary, writable && run.peer === peer ? run.interactions.ids : [])
+      : idle();
+    if (op === 'live.pull') return run ? run.window.wait(body, signal) :
+      {rebaseline_required:true, reason:'turn_ended'};
+    if (op === 'state.read' || op === 'state.wait') {
+      if (body.keys?.some(k => !manifest.operations[op].kinds.includes(k))) fault('unsupported_capability');
+      const state = this.#state(s, writable, peer);
+      if (op !== 'state.wait' || state.revision !== body.after || state.state !== 'busy' ||
+          state.pending_interactions_summary.blocking) return state;
+      await this.#wait(s.id, signal, body.timeout_ms);
+      this.#workspace(peer, s.workspace, writable);
+      return this.#state(this.#session(s.id, ws.root), writable, peer);
+    }
+    if (op === 'interaction.read') {
+      if (!writable || (run && run.peer !== peer)) fault('grant_denied');
+      return {pending:(run?.interactions.cards ?? []).filter(c =>
+        !body.interaction_id || c.interaction_id === body.interaction_id)};
+    }
+    if (op === 'changes.summary' || op === 'changes.diff') return readChanges(this.#journal, s, x);
+    if (['model.list','permission.list','mode.list','input.candidates'].includes(op))
+      return directory(this.install.agent, s, !!this.#pool.get(s.id), op, body);
+    fault('unsupported_capability');
+  }
+
+  async exchange(peer, value, signal) {
+    const x = exchange(value);
+    const task = respond(x, async () => {
+      try { return await this.#route(peer, x, signal); }
+      catch (err) {
+        if (err instanceof Rejection) throw err;
+        fault(codeOf(err));
+      }
+    });
+    this.#operations.add(task);
+    try { return await task; }
+    finally { this.#operations.delete(task); }
+  }
+
+  async close() {
+    this.#closing = true;
+    for (const id of this.#signals.keys()) this.#notify(id);
+    for (const run of this.#active.values()) run.cancel();
+    this.#inventory.abort();
+    this.#pool.abort();
+    await Promise.allSettled([...this.#operations, this.#scanning]);
+    await Promise.allSettled([...this.#active.values()].map(run => run.done));
+    await this.#pool.close();
+    this.#journal.close();
+  }
+}

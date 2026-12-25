@@ -1,0 +1,94 @@
+// A native conversation exists before Rovewire sees this installation. Only
+// a later explicit project grant can attach its session to the Gateway.
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { networkInterfaces, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { connect as acp } from '../acp.mjs';
+import { connect as zcode } from '../zcode.mjs';
+import { requiredPath, withManagedGateway } from './gateway-support.mjs';
+import { createProfile } from './native-profile.mjs';
+import { startLoopbackProvider } from './loopback-provider.mjs';
+
+const agent = process.env.ROVEWIRE_AGENT;
+const original = 'Reply RW_IMPORTED to this existing project session.';
+const text = records => records.flatMap(r => r.payload.blocks ?? [])
+  .filter(b => b.kind === 'text').map(b => b.text).join('\n');
+
+async function seed(agent, profile, signal) {
+  const connect = agent === 'zcode' ? zcode : acp;
+  const native = await connect({...profile, agent, signal, onEvent:() => {},
+    request:async () => assert.fail('A simple reply did not require tools')});
+  try {
+    assert.ok(native.capabilities.list && native.capabilities.readOnlyReplay, 'No native listing and replay');
+    const {id} = await native.open();
+    const {stopReason} = await native.prompt({text:original, signal});
+    assert.equal(stopReason,'end_turn');
+    return id;
+  } finally {
+    await native.close();
+  }
+}
+
+test('native discovery, read import and continuation with real ' + agent, {timeout:270000}, async t => {
+  assert.ok(['kimi-code','zcode'].includes(agent));
+  assert.ok(Object.values(networkInterfaces()).flat().every(a => a.internal), 'Require loopback-only networking');
+  const entry = requiredPath('ROVEWIRE_AGENT_ENTRY');
+  const installation = {entry_path:entry, kind:process.env.ROVEWIRE_AGENT_KIND,
+    package_root:requiredPath('ROVEWIRE_AGENT_ROOT')};
+  const root = mkdtempSync(join(tmpdir(),'rw-'));
+  t.after(() => rmSync(root, {recursive:true, force:true, maxRetries:3}));
+  const provider = await startLoopbackProvider({requireAuth:false, reply:info =>
+    info.resumed ? 'RW_CONTINUED' : 'RW_IMPORTED'});
+  try {
+    const profile = await createProfile({agent,entry,root,provider});
+    const native = await seed(agent,profile,t.signal);
+    await withManagedGateway(t,{root,entry,profile,agent,installation,startEmpty:true},async gateway => {
+      const {call,host_ref} = gateway;
+      const {roots} = await gateway.inventory();
+      assert.ok(roots.some(row => row.path === profile.cwd && row.count > 0));
+      const requests = provider.requests.length;
+      await gateway.readOnly();
+      const catalog = await call('catalog.list',{host_ref});
+      assert.equal(catalog.sessions.length,1);
+      const [{native_handle,read_only}] = catalog.sessions;
+      assert.notEqual(native_handle,native);
+      assert.equal(read_only,true);
+      async function bind(mode) {
+        const {hosts} = await call('host.describe');
+        const opened = await call('session.bind',{host_ref,workspace_id:'ws'},
+          {native_handle,mode},{profile_epoch:hosts[0].profile_epoch});
+        return (op,body,match) => call(op,{session_id:opened.session_id,binding_id:opened.binding_id},body,match);
+      }
+      const reader = await bind('read');
+      assert.equal((await reader('state.read')).controls.can_submit,false);
+      const history = await reader('history.page');
+      assert.ok(text(history.records).includes(original));
+      assert.ok(history.records.some(e => e.payload.role === 'assistant' && text([e]).includes('RW_IMPORTED')));
+      assert.equal(provider.requests.length,requests);
+      await gateway.writable();
+      const writer = await bind('continue');
+      const state = await writer('state.read');
+      assert.ok(state.controls.can_submit);
+      const {receipt} = await writer('message.submit',{mode:'start',client_message_id:randomUUID(),
+        content:[{id:'followup',type:'text',text:'Continue this session.'}]},
+        {profile_epoch:state.profile_epoch,head:state.head});
+      let current = await writer('state.read');
+      while (current.state === 'busy') {
+        assert.equal(current.pending_interactions_summary.blocking,false);
+        current = await writer('state.wait',{after:current.revision,timeout_ms:15000});
+      }
+      const {records} = await writer('history.page');
+      assert.equal(records.at(-1).payload.turn_id,receipt.turn_id);
+      assert.equal(records.at(-1).payload.status,'completed');
+      assert.equal(records.filter(row => row.payload.role === 'user').length,2);
+      assert.match(text(records),/RW_CONTINUED/);
+      assert.ok(provider.requests.slice(requests).some(r => r.resumed));
+      t.diagnostic('The read-only import made no model request. The next native prompt included prior context.');
+    });
+  } finally {
+    await provider.close();
+  }
+});

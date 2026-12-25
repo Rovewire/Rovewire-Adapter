@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+
+// Single-pixel PNG. The real Gateway decodes the image before dispatching it.
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC';
+
+export function scriptTurns(read) {
+  const started = Promise.withResolvers();
+  let action = 'read';
+  return {
+    set phase(value) { action = value; },
+    started:started.promise,
+    reply(info) {
+      if (action === 'read') return read(info);
+      if (action === 'hold' && (info.stream || info.toolCount)) {
+        started.resolve();
+        return {hold:true};
+      }
+      if (action === 'image') return info.hasImage ? 'RW_IMAGE' : 'RW_MISSING';
+      return 'RW_AGAIN';
+    },
+  };
+}
+
+async function send(session, text, image) {
+  const {head, profile_epoch} = await session('state.read');
+  const content = [{id:'prompt', type:'text', text}];
+  if (image) content.push({id:'pixel', type:'image', resource_id:image});
+  const {receipt} = await session('message.submit',
+    {mode:'start', client_message_id:randomUUID(), content}, {profile_epoch, head});
+  assert.equal(receipt.state,'accepted');
+  return receipt;
+}
+
+async function finish(session, receipt, status) {
+  let state = await session('state.read');
+  const signal = AbortSignal.timeout(50000);
+  while (state.state === 'busy') {
+    signal.throwIfAborted();
+    assert.equal(state.pending_interactions_summary.blocking,false);
+    state = await session('state.wait',{after:state.revision, timeout_ms:10000});
+  }
+  const {records} = await session('history.page');
+  assert.equal(records.at(-1).kind,'turn.changed');
+  assert.equal(records.at(-1).payload.turn_id,receipt.turn_id);
+  assert.equal(records.at(-1).payload.status,status);
+  assert.equal(state.state,'idle');
+  return records;
+}
+
+async function upload(session, profile_epoch) {
+  const pixel = Buffer.from(png,'base64');
+  const bytes = String(pixel.length);
+  const sha256 = createHash('sha256').update(pixel).digest('hex');
+  const match = {profile_epoch};
+  const {upload_id, offset} = await session('resource.begin',
+    {kind:'image', media_type:'image/png', name:'pixel.png', bytes, sha256}, match);
+  assert.equal(offset,'0');
+  const written = await session('resource.write', {upload_id, offset, data:png, chunk_sha256:sha256}, match);
+  assert.equal(written.next_offset,bytes);
+  const ready = await session('resource.finish', {upload_id}, match);
+  assert.equal(ready.sha256,sha256);
+  assert.equal(ready.bytes,bytes);
+  return ready.resource_id;
+}
+
+export async function exerciseTurns(session, script) {
+  const before = await session('state.read');
+  const {operations, content} = before.capabilities;
+  const result = {};
+  if (operations['attempt.cancel']?.enabled) {
+    script.phase = 'hold';
+    const {attempt_id, turn_id} = await send(session,'Wait until interrupted.');
+    await Promise.race([script.started, once(AbortSignal.timeout(40000), 'abort')
+      .then(() => assert.fail('No model request received for cancellation'))]);
+    const active = await session('state.read');
+    assert.equal(active.controls.can_cancel,true);
+    assert.equal(active.controls.active_attempt_id,attempt_id);
+    const match = {profile_epoch:active.profile_epoch, attempt_id, turn_id};
+    const stopped = await session('attempt.cancel', {attempt_id}, match);
+    assert.equal(stopped.receipt.state,'accepted');
+    await finish(session,{turn_id},'interrupted');
+    result.cancel = true;
+  }
+  if (operations['session.release']?.enabled && operations['session.resume']?.enabled) {
+    const {profile_epoch} = await session('state.read');
+    const {receipt} = await session('session.release', {}, {profile_epoch});
+    assert.equal(receipt.evidence.kind,'process_exit');
+    const resumed = await session('session.resume', {}, {profile_epoch});
+    assert.equal(resumed.receipt.state,'completed');
+    result.reopened = true;
+  }
+  const image = content.includes('image') && await upload(session, (await session('state.read')).profile_epoch);
+  script.phase = image ? 'image' : 'again';
+  const now = await send(session,'Reply to the resumed conversation.',image);
+  const records = await finish(session,now,'completed');
+  const assistant = records.findLast(row => row.payload.role === 'assistant');
+  assert.ok(assistant.payload.blocks.some(block => block.text?.includes(image ? 'RW_IMAGE' : 'RW_AGAIN')),
+    'The local provider did not receive the expected input');
+  result.afterCancel = true;
+  if (image) result.image = true;
+  return result;
+}
+
+export async function forkConversation(session, target, call) {
+  const {profile_epoch} = await session('state.read');
+  const fork = await session('session.fork_latest', {}, {profile_epoch});
+  assert.notEqual(fork.session_id,target.session_id);
+  assert.equal(fork.parent_session_id,target.session_id);
+  const child = {binding_id:fork.binding_id,session_id:fork.session_id};
+  const {records} = await call('history.page',child);
+  assert.ok(records.some(row => row.payload.role === 'assistant' &&
+    row.payload.blocks.some(block => block.text?.includes('RW_OK'))), 'Fork lost the prior answer');
+  const state = await call('state.read',child);
+  if (state.controls.can_release)
+    await call('session.release',child,{}, {profile_epoch:state.profile_epoch});
+  return records.filter(row => row.payload.role).length;
+}

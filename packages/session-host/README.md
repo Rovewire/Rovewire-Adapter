@@ -1,0 +1,99 @@
+# Managed session adapters
+
+These adapters connect an installed agent to the Rovewire desktop gateway.
+Select the installation and project in the desktop service. The agent must be
+configured for the same operating system account. The desktop supplies its
+own Node.js runtime. An agent may have additional installation requirements.
+
+| Adapter | Native interface | Connection notes |
+| --- | --- | --- |
+| [ZCode](../zcode/) | v4 app server over stdio | The desktop bundle includes the CLI. Select the desktop executable or the native CLI. |
+| [Kimi Code](../kimi-code/) | ACP | Use the native CLI or its installed JavaScript package. |
+| [OpenCode](../opencode/) | ACP | The CLI can come from the desktop install or a standalone package. |
+| [GitHub Copilot CLI](../copilot/) | ACP | Select the CLI installation, with its own configured authentication or provider. |
+| [Hermes Agent](../hermes/) | ACP | Install the ACP component in the Hermes environment. |
+| [MiniMax Code](../minimax-code/) | ACP | Use the active installed version and its provider profile. |
+| [Cline CLI](../cline/) | ACP | Choose a CLI release with ACP support. |
+| [Kilo](../kilo/) | ACP | Keep the platform package and parser files together. |
+| [Qoder](../qoder/) | ACP | Qoder and Qoder CN use the same adapter. Select the signed-in edition. |
+| [Cursor Agent](../cursor/) | ACP | Select Cursor Agent CLI. Authentication takes place in the CLI. |
+
+## Connection lifecycle
+
+Each adapter ZIP includes the launch script, the shared session modules and
+the compiled common package. The desktop service selects the installation
+and release. The gateway starts a private adapter process, checks the
+handshake and owns the connection for that generation. The adapter
+revalidates the selected paths and runs native executables directly.
+For supported JavaScript entries it uses the same runtime that launched
+the adapter. No package installation occurs at connection time.
+
+A native process starts when a session needs it or the user requests history
+discovery. Each adapter allows up to two native processes, including an
+in-flight listing. It keeps at most one idle resumable session warm for a
+minute. An explicit release waits for process exit. Reopening reads the
+native state again. A connection loss with an uncertain outcome never
+causes an automatic prompt or selection retry.
+
+A Windows installation or project can be selected on a reachable network
+share. Select a folder below the share root. The state database and connection
+token stay on a local disk. Historical path strings alone cannot authorize
+new shares. If a folder moves, select it again to establish its identity.
+
+## Native controls and history
+
+- Read the capabilities returned on open and refresh them from `state.read`.
+  Some agents announce their first choices only after opening a session.
+  Read effort choices from the current model in `model.list`.
+- `mode.list` and `mode.select` carry execution modes when the agent exposes
+  them separately. Permission profiles use `permission.list` and
+  `permission.select`. Keep opaque identifiers intact, including slashes.
+- Respond to an approval with the original option ID. A preset is interpreted
+  by the agent. Rovewire never evaluates the tool against a local policy.
+  Expired or changed questions invalidate their previous revision.
+- Session rename is available when the ACP agent advertises
+  [session titles](https://agentclientprotocol.com/announcements/session-titles-stabilized).
+  The stored response determines the resulting title.
+- History discovery uses native session listings. An authorized project must
+  match before a session can be imported. A read-only import uses a separate
+  process when replay is supported. Imported history carries user and
+  assistant text. Live sessions can also show reasoning, tools, approvals,
+  plans, changes and usage when the agent reports them.
+
+## Development checks
+
+Run `node scripts/build-common.mjs` in the repository root. From this
+directory, use `npm ci --ignore-scripts` to link that local package.
+Run a single fixture suite with the desktop-compatible Node.js version.
+
+```sh
+node --test --test-concurrency=1 tests/host.test.mjs
+```
+
+Explicit acceptance uses an installed CLI and a disposable provider on
+127.0.0.1. The fixture supplies synthetic model replies and test credentials
+only. It creates its own profile and scratch project. Use a short local
+temporary path so the native CLI can bind its sockets. Run one CLI at a
+time in an isolated environment with loopback networking only.
+
+```sh
+node tests/native.real.mjs kimi-code "$KIMI_ENTRY"
+```
+
+For the end-to-end test, set `ROVEWIRE_GATEWAY_BIN` to the native gateway,
+`ROVEWIRE_AGENT` to the adapter ID and `ROVEWIRE_AGENT_ENTRY` to the
+absolute CLI entry. Set `ROVEWIRE_AGENT_KIND` to `native`, `npm` or
+`managed_package`. For the latter two, set `ROVEWIRE_AGENT_ROOT` to the
+installation's package root. Set `ROVEWIRE_AGENT_ZIP` to check a built
+archive. Without it the test packs the checkout's runtime files in memory.
+
+```sh
+node --test --test-concurrency=1 tests/gateway-agent.real.mjs
+```
+
+Set `ROVEWIRE_AGENT_EXTENDED=1` for additional cancellation, recovery,
+image and fork checks on supported agents. Cursor and Qoder use the
+unauthenticated boundary test. For the Kimi-specific read and write test,
+set `ROVEWIRE_KIMI_ENTRY` and optionally `ROVEWIRE_KIMI_ZIP`, then run
+`tests/gateway.real.mjs` separately. These runs only validate the simulated
+provider or signed-out behavior. They cannot qualify a live account.

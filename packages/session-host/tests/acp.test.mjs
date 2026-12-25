@@ -1,0 +1,314 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { connect } from '../acp.mjs';
+
+const fixture = fileURLToPath(new URL('acp-fixture.mjs', import.meta.url));
+const timed = { timeout:15000 };
+
+async function client(t, scenario = 'normal', options = {}) {
+  const driver = await connect({
+    command:process.execPath, args:[fixture, scenario], cwd:process.cwd(), env:{},
+    agent:'kimi-code', request:async () => { throw new Error('unexpected interaction'); },
+    ...options,
+  });
+  t.after(() => driver.close());
+  return driver;
+}
+
+test('negotiates v1, lists opaque cursors and preserves commands sent before session/new returns', timed, async t => {
+  const driver = await client(t);
+  assert.equal(driver.version, '2.11.0');
+  assert.equal(driver.capabilities.list, true);
+  assert.equal(driver.capabilities.images, true);
+  assert.equal(driver.capabilities.steer, false);
+  assert.equal(driver.steer, undefined);
+  assert.deepEqual(await driver.list({ cwd:process.cwd(), cursor:'opaque/1==' }), {
+    items:[{ id:'source', title:'Example', cwd:process.cwd(), updatedAt:'2026-01-02T00:00:00Z' }],
+    next:'opaque/2==',
+  });
+  const { id, config } = await driver.open();
+  assert.equal(id, 'new');
+  assert.deepEqual(config.commands, [{ id:'init', label:'init', description:'Initialize' }]);
+  assert.deepEqual(config.permissions.map(o => o.id), ['default','plan','auto','yolo']);
+  assert.deepEqual(config.modes, []);
+  await assert.rejects(driver.open(), { code:'session_busy' });
+  assert.deepEqual(await driver.prompt({ text:'image', images:[{ data:'YWJj', mimeType:'image/png' }] }),
+    { stopReason:'end_turn' });
+  await Promise.all([driver.close(), driver.close(), driver.exited]);
+});
+
+for (const scenario of ['load','fork','resume','limited','fallback']) {
+  test('opens an existing session via ' + scenario + ' without live replay leakage', timed, async t => {
+    const events = [];
+    const driver = await client(t, scenario, { onEvent:e => events.push(e) });
+    const replay = scenario === 'load' || scenario === 'fork';
+    if (scenario === 'limited') {
+      await assert.rejects(driver.list(), { code:'unsupported_capability' });
+      await assert.rejects(driver.open({ id:'source', fork:true }), { code:'unsupported_capability' });
+    }
+    const opened = await driver.open({ id:'source', fork:scenario === 'fork', replay });
+    assert.equal(opened.id, scenario === 'fork' ? 'child' : 'source');
+    assert.equal(opened.config.permission, scenario === 'resume' ? 'auto' : 'plan');
+    assert.deepEqual(opened.history, replay ? [
+      { role:'user', text:'request' }, { role:'assistant', text:'one!' }, { role:'assistant', text:'two' },
+    ] : undefined);
+    assert.deepEqual(events, []);
+    if (scenario === 'limited') {
+      await assert.rejects(driver.prompt({ text:'image', images:[{ data:'YWJj', mimeType:'image/png' }] }),
+        { code:'unsupported_capability' });
+    }
+    await driver.prompt({ text:'next' });
+    assert.deepEqual(events, [{ type:'text', text:'next' }]);
+  });
+}
+
+test('failed child replay closes the channel without issuing another fork', timed, async t => {
+  const driver = await client(t, 'fork-error');
+  const options = { id:'source', fork:true, replay:true };
+  await assert.rejects(driver.open(options), { code:'outcome_unknown' });
+  await driver.exited;
+  await assert.rejects(driver.open(options), { code:'unavailable' });
+});
+
+test('read import loads exactly one existing session and never enables a live turn or control change', timed, async t => {
+  const received = [];
+  const driver = await client(t, 'read-import', {
+    onEvent:event => received.push(event), request:input => received.push(input),
+  });
+  assert.equal(driver.capabilities.readOnlyReplay, true);
+  await assert.rejects(driver.open({ readOnly:true }), { code:'invalid_request' });
+  await assert.rejects(driver.open({ id:'source', readOnly:true, fork:true }), { code:'invalid_request' });
+  await assert.rejects(driver.open({ id:'source', readOnly:true, replay:false }), { code:'invalid_request' });
+  const result = await driver.open({ id:'source', readOnly:true, replay:true });
+  assert.equal(result.id, 'source');
+  assert.deepEqual(result.history, [
+    { role:'user', text:'request' }, { role:'assistant', text:'one!' }, { role:'assistant', text:'two' },
+  ]);
+  await assert.rejects(driver.select('permission','yolo'), { code:'unsupported_semantics' });
+  await assert.rejects(driver.prompt({ text:'next' }), { code:'unsupported_semantics' });
+  await assert.rejects(driver.list(), { code:'unsupported_semantics' });
+  await assert.rejects(driver.open(), { code:'session_busy' });
+  assert.deepEqual(received, []);
+  await driver.close();
+});
+
+for (const scenario of ['read-interactive','read-mismatch','resume-only']) {
+  test('read import cannot be completed via ' + scenario, timed, async t => {
+    const received = [];
+    const driver = await client(t, scenario, {
+      onEvent:event => received.push(event), request:input => received.push(input),
+    });
+    assert.equal(driver.capabilities.readOnlyReplay, scenario !== 'resume-only');
+    await assert.rejects(driver.open({ id:'source', readOnly:true }), { code:'history_unavailable' });
+    assert.deepEqual(received, []);
+  });
+}
+
+test('reports only a confirmed selection and consumes unsolicited config and slash command changes', timed, async t => {
+  const changes = [];
+  const driver = await client(t, 'normal', { onEvent:e => changes.push(e) });
+  await driver.open();
+  await assert.rejects(driver.select('permission', 'invented'), { code:'unsupported_capability' });
+  await assert.rejects(driver.select('permission', 'auto'), { code:'outcome_unknown' });
+  await assert.rejects(driver.select('permission', 'yolo'), { code:'execution_failed' });
+  assert.equal(changes.at(-1).config.permission, 'default');
+  assert.equal((await driver.select('permission', 'plan')).permission, 'plan');
+  await driver.prompt({ text:'change' });
+  assert.equal(changes.at(-1).type, 'config');
+  assert.equal(changes.at(-1).config.permission, 'plan');
+  assert.equal(changes.at(-1).config.commands[0].id, 'review');
+});
+
+test('round trips distinct native approvals and typed answers during a streaming turn', timed, async t => {
+  const events = [], requests = [];
+  const driver = await client(t, 'normal', {
+    onEvent:event => events.push(event),
+    request:async input => {
+      requests.push(input);
+      return input.kind === 'approval' ? 'allow-session' : { answers:[['alpha'],['b','a'],['  user text  ']] };
+    },
+  });
+  await driver.open();
+  assert.deepEqual(await driver.prompt({ text:'interact' }), { stopReason:'end_turn' });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].title, 'Read file');
+  assert.match(requests[0].description, /sample/);
+  assert.deepEqual(requests[0].options.map(o => [o.id, o.kind]), [
+    ['read:once','allow_once'], ['allow-project','allow_always'], ['allow-session','allow_always'],
+    ['reject','reject_once'], ['never','reject_always'],
+  ]);
+  assert.deepEqual(requests[1].questions.map(q => [q.id, q.multiple]), [
+    ['target',false], ['features',true], ['reason',false],
+  ]);
+  assert.deepEqual(requests[1].questions[0].options, [{ id:'alpha', label:'First' }]);
+  assert.deepEqual(events.slice(0,3).map(e => [e.id,e.name,e.status]), [
+    ['read','Read file','pending'], ['read','Read file','running'], ['read','Read file','completed'],
+  ]);
+  assert.deepEqual(JSON.parse(events[2].input), { path:'sample' });
+  assert.equal(events[2].output, 'read result');
+  assert.deepEqual(events.slice(3), [
+    { type:'reasoning', text:'thinking' }, { type:'text', text:'answer' }, { type:'text', text:'!' },
+    { type:'plan', items:[{ text:'Read', state:'completed' }] }, { type:'usage', used:36, total:8192 },
+  ]);
+});
+
+test('never exposes unrelated sessions or acts as a filesystem or terminal client', timed, async t => {
+  const events = [];
+  const driver = await client(t, 'normal', { onEvent:e => events.push(e) });
+  await driver.open();
+  assert.deepEqual(await driver.prompt({ text:'isolation' }), { stopReason:'end_turn' });
+  assert.deepEqual(events, []);
+});
+
+test('prompt cancellation withdraws pending approvals, waits for the native stop and allows reuse', timed, async t => {
+  const cancel = new AbortController();
+  const offered = Promise.withResolvers(), late = Promise.withResolvers();
+  const driver = await client(t, 'normal', { request:input => { offered.resolve(input); return late.promise; } });
+  await driver.open();
+  const prompt = driver.prompt({ text:'cancel', signal:cancel.signal });
+  const card = await offered.promise;
+  assert.equal(card.kind, 'approval');
+  assert.equal(card.signal.aborted, false);
+  await assert.rejects(driver.prompt({ text:'overlap' }), { code:'session_busy' });
+  cancel.abort();
+  assert.equal(card.signal.aborted, true);
+  assert.deepEqual(await prompt, { stopReason:'cancelled' });
+  late.resolve('allow-project');
+  await assert.rejects(driver.prompt({ text:'never dispatch', signal:cancel.signal }), { code:'cancelled' });
+  assert.equal((await driver.prompt({ text:'next' })).stopReason, 'end_turn');
+});
+
+test('steering requires advertised support and injected confirmation on a live turn', timed, async t => {
+  const ready = Promise.withResolvers();
+  const driver = await client(t, 'steer', { onEvent:e => ready.resolve(e) });
+  assert.equal(driver.capabilities.steer, true);
+  await driver.open();
+  await assert.rejects(driver.steer('idle'), { code:'unsupported_semantics' });
+  const prompt = driver.prompt({ text:'steer' });
+  await ready.promise;
+  await assert.rejects(driver.steer('late'), { code:'unsupported_semantics' });
+  await driver.steer('more');
+  assert.equal((await prompt).stopReason, 'end_turn');
+});
+
+test('lifetime abort closes the owned channel even when the prompt has no deadline', timed, async t => {
+  const lifetime = new AbortController();
+  const driver = await client(t, 'normal', { signal:lifetime.signal, onEvent:() => lifetime.abort() });
+  await driver.open();
+  await assert.rejects(driver.prompt({ text:'hang' }), { code:'cancelled' });
+  await driver.exited;
+});
+
+test('classifies auth and incompatible protocol failures without carrying diagnostic data', timed, async t => {
+  await assert.rejects(client(t, 'version'), { code:'unsupported_version' });
+  const driver = await client(t, 'auth');
+  await assert.rejects(driver.open(), err => {
+    assert.equal(err.code, 'authentication_required');
+    assert.equal(err.message, err.code);
+    assert.equal(err.rpcMessage, undefined);
+    assert.equal(err.data, undefined);
+    assert.doesNotMatch(JSON.stringify(err), /private|diagnostic|token/);
+    return true;
+  });
+});
+
+test('does not retry a dispatched prompt after losing the agent', timed, async t => {
+  const driver = await client(t);
+  await driver.open();
+  await assert.rejects(driver.prompt({ text:'break' }), { code:'outcome_unknown' });
+  await driver.exited;
+});
+
+// Write complete bursts to one pipe. No timers separate the setter response,
+// the following native updates, or two concurrent requests from the agent.
+const bursts = String.raw`
+  const {createInterface} = require('node:readline');
+  const send = (...frames) => process.stdout.write(frames.map(f =>
+    JSON.stringify({jsonrpc:'2.0', ...f}) + '\n').join(''));
+  const modes = currentValue => ({configOptions:[{
+    id:'mode', category:'mode', type:'select', currentValue,
+    options:['default','plan','auto'].map(value => ({value,name:value})),
+  }]});
+  const update = (sessionUpdate, fields) => ({method:'session/update',
+    params:{sessionId:'active',update:{sessionUpdate,...fields}}});
+  const mode = currentModeId => update('current_mode_update',{currentModeId});
+  const question = id => ({id,method:'elicitation/create',params:{
+    sessionId:'active', mode:'form', message:typeof id, requestedSchema:{
+      type:'object', properties:{value:{type:'string'}}, required:['value'],
+    },
+  }});
+  const cancel = requestId => ({method:'$/cancel_request',params:{requestId}});
+  let prompt;
+  createInterface({input:process.stdin}).on('line', line => {
+    const {id,method,params,result} = JSON.parse(line);
+    if (method === 'initialize') send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}});
+    else if (method === 'session/new' || method === 'session/load') {
+      send(update('available_commands_update',{availableCommands:[{name:'help'}]}),
+        update('config_option_update',modes('auto')),
+        {id,result:{sessionId:'active',...modes('default')}},
+        mode('default'), update('config_option_update',modes('auto')), mode('plan'));
+    } else if (method === 'session/set_config_option') {
+      send({id,result:modes(params.value)}, update('config_option_update',modes('default')));
+    } else if (method === 'session/prompt') {
+      prompt=id;
+      send(question(id), question(String(id)), cancel('absent'), cancel(id), cancel(id));
+    } else if (!method && id === prompt && result?.action === 'cancel') {
+      send(update('agent_message_chunk',{content:{type:'text',text:'continue'}}));
+    } else if (!method && id === String(prompt) && result?.action === 'accept' &&
+               result.content.value === 'user reply') {
+      send({id:prompt,result:{stopReason:'end_turn'}});
+    } else process.exit(9);
+  });
+`;
+
+test('setup and selection use the last applicable frame in a single stdout write', timed, async t => {
+  const changes = [];
+  const driver = await client(t, 'ordered', { args:['-e',bursts], onEvent:e => changes.push(e) });
+  const { config } = await driver.open();
+  assert.equal(config.permission, 'plan');
+  assert.equal(config.commands[0].id, 'help');
+  await assert.rejects(driver.select('permission','auto'), {code:'execution_failed'});
+  assert.deepEqual(changes.map(e => e.config.permission), ['default']);
+});
+
+test('read replay observes post-response settings without creating a live interaction', timed, async t => {
+  const driver = await client(t, 'read-order', { args:['-e',bursts], onEvent:assert.fail, request:assert.fail });
+  const { config, history } = await driver.open({ id:'active', readOnly:true });
+  assert.equal(config.permission, 'plan');
+  assert.deepEqual(history, []);
+});
+
+test('agent cancellation withdraws only its matching question and leaves the prompt running', timed, async t => {
+  const signals = new Map(), live = Promise.withResolvers();
+  const events = [];
+  const driver = await client(t, 'withdraw', {
+    args:['-e',bursts],
+    request:({title, signal}) => {
+      signals.set(title, signal);
+      if (title === 'string') return live.promise;
+      return new Promise(resolve => signal.addEventListener('abort', () => resolve(null), {once:true}));
+    },
+    onEvent:event => {
+      if (event.type !== 'text') return;
+      events.push([event.text, signals.get('number').aborted, signals.get('string').aborted]);
+      live.resolve({ answers:[['user reply']] });
+    },
+  });
+  await driver.open();
+  assert.equal((await driver.prompt({ text:'questions' })).stopReason, 'end_turn');
+  assert.equal(signals.size, 2);
+  assert.deepEqual(events, [['continue',true,false]]);
+  assert.equal(signals.get('string').aborted, false);
+});
+
+test('session titles require the negotiated ACP capability and a stored value', timed, async t => {
+  const driver = await client(t, 'titles');
+  assert.equal(driver.capabilities.rename,true);
+  await driver.open();
+  assert.equal(await driver.rename(' Project notes '), 'Project notes');
+  await assert.rejects(driver.rename('unconfirmed'), {code:'outcome_unknown'});
+  await driver.close();
+  const older = await client(t);
+  assert.equal(older.rename,undefined);
+});
