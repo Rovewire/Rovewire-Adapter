@@ -378,3 +378,61 @@ test('a drain that never exits is bounded and keeps the original release_pending
   assert.equal(world.pool.members.get(id),first);
   assert.equal(first.closed,false);
 });
+
+for(const chooseEffort of [true,false]){
+  test('pending Codex model choices replace prior effort, with new effort='+chooseEffort,async t=>{
+    const world=new FakeService('');
+    const env=setup(world);
+    t.after(()=>{
+      for(const w of world.pool.members.values())w.closed=true;
+      disposeLockProbes();closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true});
+    });
+    const read=world.readerCall.bind(world);
+    world.readerCall=async(method,params)=>{
+      if(method==='modelProvider/list')return {data:[{id:'loop'}]};
+      if(method==='model/list')return {data:[
+        {id:'gpt-5-codex',supportedReasoningEfforts:[{reasoningEffort:'high'}]},
+        {id:'next',supportedReasoningEfforts:[{reasoningEffort:'low'}]},
+      ]};
+      if(method==='permissionProfile/list')return {data:[{id:':read-only',allowed:true}]};
+      return read(method,params);
+    };
+    const created=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+    const target={session_id:'s',binding_id:'b'};
+    const route={session:created.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'};
+    const state={target,route};
+    const before=(await call(env,state,'state.read')).result;
+    const match={entity_revision:before.model.revision};
+    const model={scope:'session',provider_id:'loop',model_id:'next'};
+    const prior={...model,model_id:'gpt-5-codex',reasoning_effort:'high'};
+    assert.equal((await call(env,state,'reasoning.select',prior,match)).result.receipt.state,'accepted');
+    assert.equal((await call(env,state,'model.select',model,match)).result.receipt.state,'accepted');
+    assert.equal((await call(env,state,'reasoning.select',prior,match)).error.code,'unsupported_semantics');
+    if(chooseEffort){
+      const low=await call(env,state,'reasoning.select',{...model,reasoning_effort:'low'},match);
+      assert.equal(low.result.receipt.state,'accepted');
+    }
+    const preset=await call(env,state,'permission.select',{scope:'session',selection:{preset_id:':read-only'}},
+      {entity_revision:before.permissions.revision});
+    assert.equal(preset.result.receipt.state,'accepted');
+    const viewer='b'.repeat(64);
+    env.host.config.workspaces.ws!.read.push(viewer);
+    const opened:Native=await env.host.exchange(viewer,{method:'host_exchange',revision:3,request_id:randomUUID(),
+      op:'session.bind',target:{host_ref:'codex:test',workspace_id:'ws'},
+      body:{native_handle:created.result.session.native_handle,mode:'read'},if_match:{profile_epoch:env.host.capabilities.profile_epoch}});
+    assert.ok(opened.result);
+    const check:Native=await env.host.exchange(viewer,{method:'host_exchange',revision:3,request_id:randomUUID(),
+      op:'state.read',target,body:{},route:{...route,mode:'read',session:opened.result.binding_id}});
+    assert.equal(check.result.controls.can_submit,false);
+    assert.deepEqual((await call(env,state,'state.read')).result.model,before.model);
+    const sent=await call(env,state,'message.submit',{mode:'start',client_message_id:randomUUID(),
+      content:[{id:'p',type:'text',text:'one turn'}]},{head:before.head});
+    assert.ok(sent.result.receipt.turn_id);
+    const calls=world.channelCalls.filter(([method])=>method==='turn/start');
+    assert.equal(calls.length,1);
+    const params=calls[0]![1];
+    assert.equal(params.model,'next');
+    assert.equal(params.effort,chooseEffort?'low':undefined);
+    assert.equal(params.permissions,':read-only');
+  });
+}

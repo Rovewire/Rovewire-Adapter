@@ -207,6 +207,15 @@ test('thread settings updates keep permission profile and sandbox snapshot consi
   assert.equal(next.approval_policy,'on-request');
   assert.equal(next.approvals_reviewer,'user');
   assert.equal(next.live,true);
+  feed.push('thread/settings/updated',{threadId:'thread-a',threadSettings:{
+    model:'chosen',modelProvider:'local',effort:'high',activePermissionProfile:null}});
+  assert.equal(policy(writer.info).preset_id,null);
+  assert.equal(policy(writer.info).sandbox,'workspaceWrite');
+  assert.equal(writer.info.model,'chosen');
+  assert.equal(writer.info.modelProvider,'local');
+  assert.equal(writer.info.reasoningEffort,'high');
+  feed.push('thread/settings/updated',{threadId:'thread-a',threadSettings:{effort:null}});
+  assert.equal(writer.info.reasoningEffort,null);
   writer.closed=true;
   feed.close();
 });

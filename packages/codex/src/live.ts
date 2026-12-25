@@ -36,11 +36,15 @@ export class Feed{
     if(method==='thread/settings/updated'&&id===undefined&&p.threadSettings&&typeof p.threadSettings==='object'){
       const s=p.threadSettings as Native;
       w.info={...w.info,
-        ...(s.activePermissionProfile?{activePermissionProfile:s.activePermissionProfile}:{}),
+        ...(Object.hasOwn(s,'activePermissionProfile')?{activePermissionProfile:s.activePermissionProfile}:{}),
+        ...(typeof s.model==='string'?{model:s.model}:{}),
+        ...(typeof s.modelProvider==='string'?{modelProvider:s.modelProvider}:{}),
+        ...(Object.hasOwn(s,'effort')?{reasoningEffort:s.effort}:{}),
         ...(s.sandboxPolicy?{sandbox:s.sandboxPolicy}:{}),
         ...(s.approvalPolicy?{approvalPolicy:s.approvalPolicy}:{}),
         ...(s.approvalsReviewer?{approvalsReviewer:s.approvalsReviewer}:{}),
       };
+      this.changed();
       return;
     }
     if(id!==undefined){

@@ -362,8 +362,9 @@ export class Host{
     // active attempt. Starting a new turn still requires the exact history.
     if(!duringTurn&&x.if_match?.head&&current!==x.if_match.head)throw new Rejection('stale_revision');
     const settings=this.journal.get(...key);
-    if(settings?.peer&&(settings.peer!==peer||settings.head!==current||settings.epoch!==this.capabilities.profile_epoch)){
-      this.journal.put({},...key);if(write)throw new Rejection('stale_revision');
+    // A read from another binding cannot discard the writer's pending choices.
+    if(write&&settings?.peer&&(settings.peer!==peer||settings.head!==current||settings.epoch!==this.capabilities.profile_epoch)){
+      this.journal.put({},...key);throw new Rejection('stale_revision');
     }
     const observed=model({...w?.info,...t});
     const permissions=policy(w?.info??{});
@@ -391,9 +392,14 @@ export class Host{
       if(shared||w&&!owner||w?.active)throw new Rejection('session_busy');
       const value=op==='permission.select'?permissions:observed;
       if(value.revision!==x.if_match?.entity_revision)throw new Rejection('stale_revision');
-      if(body.scope!=='session'||op==='reasoning.select'&&body.model_id!==observed.model_id)throw new Rejection('unsupported_semantics');
-      const params=op==='permission.select'?await namedProfile(reader,body.selection as Native):await models(reader,x,t.modelProvider);
-      this.journal.put({peer,head:current,epoch:this.capabilities.profile_epoch,params:{...settings?.params,...params}},...key);
+      // Codex applies these together on turn/start. Effort belongs to the
+      // pending model even while state.read still reports the active model.
+      const intended=settings?.params?.model??observed.model_id;
+      if(body.scope!=='session'||op==='reasoning.select'&&body.model_id!==intended)throw new Rejection('unsupported_semantics');
+      const selected=op==='permission.select'?await namedProfile(reader,body.selection as Native):await models(reader,x,t.modelProvider);
+      const params:Native={...settings?.params,...selected};
+      if(op==='model.select'&&params.model!==intended)delete params.effort;
+      this.journal.put({peer,head:current,epoch:this.capabilities.profile_epoch,params},...key);
       return {receipt:receipt(x,'accepted'),scope_effect:'session',current:value,revision:value.revision};
     }
     if(op==='queue.update'){
@@ -465,7 +471,6 @@ export class Host{
       writer.attempt=x.request_id;writer.active=true;
       try{
         const {turn}=await writer.rpc.call('turn/start',{threadId:id,input,clientUserMessageId:body.client_message_id,...settings?.params});
-        if (settings?.params?.model) writer.info.model = settings.params.model;
         if(writer.active)writer.turn=window.turn=turn.id;
         this.journal.put({},...key);
         return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:x.request_id,turn_id:turn.id})};

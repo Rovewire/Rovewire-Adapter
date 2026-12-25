@@ -32,7 +32,7 @@ await once(proxy,'listening');
 const h={host_ref:'codex:local'};
 const transport=new GatewayTransport({gatewayCommand:bridge,gatewayArgs:[fixture,join(state,'gateway.json'),join(state,'requester.json')],
   env:{ROVEWIRE_TEST_HOST_REF:h.host_ref,ROVEWIRE_TEST_DSH_ADDRESS:'127.0.0.1:'+proxy.address().port,
-    ROVEWIRE_R3_CONTROL_GRANTS:JSON.stringify([{peer:identity,host:h.host_ref,workspace:'ws',operations:['session.release','model.list','permission.list','interaction.read','attempt.cancel']}])},
+    ROVEWIRE_R3_CONTROL_GRANTS:JSON.stringify([{peer:identity,host:h.host_ref,workspace:'ws',operations:['session.release','model.list','model.select','reasoning.select','permission.list','permission.select','interaction.read','attempt.cancel']}])},
   identity,requestTimeoutMs:30000,connectTimeoutMs:30000});
 async function call(op,target,body={},if_match,request_id=randomUUID()){
   const r=await transport.hostExchange({op,target,body,request_id,...(if_match?{if_match}:{})});
@@ -100,11 +100,33 @@ try{
     const info=await call('state.read',b);
     assert.equal(info.occupancy,'detached_idle');
     assert.equal((await call('live.baseline',b)).active,false);
+    const catalog=await call('model.list',b,{});
+    const pick=catalog.models.find(m=>m.available&&m.model_id!==info.model.model_id&&
+      m.provider_id===info.model.provider_id&&m.efforts.includes('low'));
+    assert.ok(pick,'Expected a second selectable native model with effort choices');
+    const model={provider_id:pick.provider_id,model_id:pick.model_id,scope:'session'};
+    const match={profile_epoch:info.profile_epoch,entity_revision:info.model.revision};
+    assert.equal((await call('model.select',b,model,match)).receipt.state,'accepted');
+    assert.equal((await call('reasoning.select',b,{...model,reasoning_effort:'low'},match)).receipt.state,'accepted');
+    const presets=await call('permission.list',b);
+    const chosen=presets.items.find(p=>p.id===':read-only'&&p.selectable);
+    assert.ok(chosen,'Missing native read-only profile');
+    const selection=await call('permission.select',b,{scope:'session',selection:{preset_id:chosen.id}},
+      {profile_epoch:info.profile_epoch,entity_revision:presets.current.revision});
+    assert.equal(selection.receipt.state,'accepted');
+    assert.deepEqual(selection.current,presets.current);
     const result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'gateway-fourth'}]},
       {profile_epoch:info.profile_epoch,head:info.head});
     assert.ok(result.receipt.turn_id);
     const until=Date.now()+30000;
     while((await call('state.read',b)).occupancy!=='managed_cooling')assert.ok(Date.now()<until);
+    const {current}=await call('permission.list',b);
+    assert.equal(current.live,true);
+    assert.equal(current.preset_id,chosen.id);
+    const confirmed=await call('state.read',b);
+    assert.equal(confirmed.permissions.preset_id,current.preset_id);
+    assert.equal(confirmed.model.model_id,pick.model_id);
+    assert.equal(confirmed.model.reasoning_effort,'low');
     const release=await call('session.release',b,{}, {profile_epoch:info.profile_epoch});
     assert.equal(release.receipt.evidence.kind,'process_exit');
     const history=await call('history.page',b);
