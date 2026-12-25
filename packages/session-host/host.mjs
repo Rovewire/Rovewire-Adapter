@@ -42,6 +42,7 @@ export class Host {
     const key = alias(install.agent, install.installationId);
     this.#journal = new Journal(join(install.state, key + '.sqlite'));
     this.#pool = new SessionPool(slot => this.#connect(slot), slot => {
+      slot.pending?.interactions.close();
       this.#notify(slot.id);
     }, idleMs);
     this.#flags = this.#journal.find('features', install.version) ?? {};
@@ -122,6 +123,11 @@ export class Host {
   }
 
   #notify(id) {
+    const slot = this.#pool.get(id);
+    if (slot?.pending && !slot.pending.interactions.summary.count) {
+      delete slot.pending;
+      if (!slot.busy) this.#pool.idle(slot);
+    }
     for (const resolve of this.#signals.get(id) ?? []) resolve();
   }
 
@@ -197,8 +203,8 @@ export class Host {
   #entry(s, readOnly) {
     const result = entry(s.id, s.workspace, s.title, readOnly || !!s.uncertain, this.#occupancy(s));
     if (s.origin) result.forked_from = s.origin;
-    const run = this.#active.get(s.id);
-    if (run) result.pending_interactions_summary = run.interactions.summary;
+    const owner = this.#active.get(s.id) ?? this.#pool.get(s.id)?.pending;
+    if (owner) result.pending_interactions_summary = owner.interactions.summary;
     return result;
   }
 
@@ -224,9 +230,11 @@ export class Host {
     const slot = this.#pool.get(s.id);
     const own = writable && run?.peer === peer;
     const plan = run?.plan === undefined ? s.plan : run.plan;
-    const waiting = run?.interactions;
+    const owner = run ?? slot?.pending;
+    const waiting = owner?.interactions;
     const supported = !!slot || (!this.#pool.owns(s.id) && (!s.native || !!this.#flags.load || !!this.#flags.resume));
-    const ready = writable && !s.uncertain && supported && !this.#locks.has(s.id);
+    const ready = writable && !s.uncertain && supported && !this.#locks.has(s.id) &&
+      (!slot?.pending || slot.pending.peer === peer);
     return status(this.capabilities, head(s), this.#occupancy(s), ready, {
       ...choices(this.install.agent, s, !!slot?.session),
       ...(s.origin && {forked_from:s.origin}),
@@ -234,10 +242,12 @@ export class Host {
       ...(plan && {plan}),
     }, {
       ...(own && {active_attempt_id:run.window.attempt, turn_id:run.window.turn,
-        can_cancel:!run.abort.signal.aborted, can_respond:!!waiting.summary.count,
+        can_cancel:!run.abort.signal.aborted,
         can_steer:!!slot?.session && !!slot.driver.capabilities.steer && !this.#locks.has(s.id) &&
           !waiting.summary.blocking && !run.abort.signal.aborted}),
-      can_release:!!(writable && slot?.recoverable && !slot.busy && !run),
+      can_respond:!!(writable && owner?.peer === peer && waiting?.summary.count),
+      can_release:!!(writable && slot?.recoverable && !slot.busy && !run &&
+        (!slot.pending || slot.pending.peer === peer)),
     });
   }
 
@@ -445,6 +455,8 @@ export class Host {
   }
 
   #start(peer, x, s) {
+    const warm = this.#pool.get(s.id);
+    if (warm?.pending && warm.pending.peer !== peer) fault('session_busy');
     const command = x.op === 'command.invoke';
     if (x.if_match.head !== head(s)) fault('stale_revision');
     if (x.body.acknowledged_queue_revision !== undefined) fault('unsupported_semantics');
@@ -470,6 +482,11 @@ export class Host {
         return { receipt:receipt(x,'accepted',ids), ...(command && {command_id:x.body.command_id}) };
       },
       after:() => {
+        if (warm?.pending) {
+          run.interactions = warm.pending.interactions;
+          run.interactions.window = run.window;
+          delete warm.pending;
+        }
         this.#active.set(s.id, run);
         run.done = this.#execute(s, input, run, command ? x.body.command_id : undefined);
       },
@@ -530,8 +547,13 @@ export class Host {
       // Preserve the active marker for recovery. Never resubmit to reconstruct an answer.
       this.#closing = true;
     } finally {
-      run.close();
+      run.close(outcome === 'completed');
       this.#active.delete(s.id);
+      if (run.interactions.summary.count) {
+        if (slot && this.#pool.get(s.id) === slot && outcome !== 'unknown')
+          slot.pending = {peer:run.peer, interactions:run.interactions};
+        else run.interactions.close();
+      }
       if (outcome === 'unknown') await this.#pool.discard(slot)?.catch(() => {});
       else this.#pool.idle(slot);
       this.#notify(s.id);
@@ -549,10 +571,12 @@ export class Host {
       })}), after:() => run.cancel()};
     }
     if (op === 'interaction.respond') {
-      if (!run || run.peer !== peer) fault('stale_revision');
-      const after = run.interactions.prepare(x);
+      const owner = run ?? this.#pool.get(s.id)?.pending;
+      if (!owner || owner.peer !== peer) fault('stale_revision');
+      const after = owner.interactions.prepare(x);
+      const card = owner.interactions.cards.find(c => c.interaction_id === body.interaction_id);
       return {commit:() => ({receipt:receipt(x, 'accepted', {
-        entity_id:body.interaction_id, attempt_id:run.window.attempt, turn_id:run.window.turn,
+        entity_id:body.interaction_id, attempt_id:card.attempt_id, turn_id:card.turn_id,
       })}), after};
     }
     if (op === 'message.submit' && body.mode !== 'start') {
@@ -594,6 +618,8 @@ export class Host {
       return {commit:() => ({receipt:receipt(x), session:this.#entry(s, false)})};
     }
     if (op === 'session.release') {
+      const pending = this.#pool.get(s.id)?.pending;
+      if (pending && pending.peer !== peer) fault('session_busy');
       if (!await this.#pool.release(s.id)) fault('not_found');
       return {commit:() => ({receipt:receipt(x,'completed',{evidence:{
         kind:'process_exit', entity_id:s.id, revision:alias(s.id,x.request_id),
@@ -656,8 +682,9 @@ export class Host {
       return this.#state(this.#session(s.id, ws.root), writable, peer);
     }
     if (op === 'interaction.read') {
-      if (!writable || (run && run.peer !== peer)) fault('grant_denied');
-      return {pending:(run?.interactions.cards ?? []).filter(c =>
+      const owner = run ?? this.#pool.get(s.id)?.pending;
+      if (!writable || (owner && owner.peer !== peer)) fault('grant_denied');
+      return {pending:(owner?.interactions.cards ?? []).filter(c =>
         !body.interaction_id || c.interaction_id === body.interaction_id)};
     }
     if (op === 'changes.summary' || op === 'changes.diff') return readChanges(this.#journal, s, x);

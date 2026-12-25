@@ -121,10 +121,17 @@ export class TurnEvents {
     return { title, ...(description && { description }) };
   }
 
+  isBackgroundQuestion(id) {
+    return this.#tools.get(id)?.backgroundQuestion === true;
+  }
+
   #tool(update) {
     const id = update.toolCallId;
     if (!nonempty(id)) return;
-    const item = toolSnapshot(update, this.#tools.get(id));
+    const previous = this.#tools.get(id);
+    const item = toolSnapshot(update, previous);
+    if (item.name === 'AskUserQuestion') item.backgroundQuestion = update.rawInput == null
+      ? previous?.backgroundQuestion : update.rawInput.background === true;
     const { name, status, args, output } = item;
     this.emit({ type:'tool', id, name, status, ...args, ...(output !== undefined && {output}) });
     if (status === 'completed' || status === 'failed' || status === 'cancelled') {

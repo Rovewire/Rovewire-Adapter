@@ -49,7 +49,7 @@ export class SessionPool {
       if (this.size < maxChildren) break;
       // Join an existing eviction before retiring another warm session.
       const slots = [...this.#slots.values()];
-      const idle = slots.find(s => s.closing) ?? slots.find(s => !s.busy && s.recoverable);
+      const idle = slots.find(s => s.closing) ?? slots.find(s => !s.busy && s.recoverable && !s.pending);
       if (!idle) throw new Rejection('backpressure');
       await this.#waitForClose(idle, signal);
     }
@@ -124,15 +124,17 @@ export class SessionPool {
     if (!slot || this.#slots.get(slot.id) !== slot || slot.closing) return;
     slot.busy = false;
     clearTimeout(slot.timer);
-    if (!slot.recoverable) return;
+    // A detached question is a live native request. It occupies a normal
+    // pool slot but must never be answered implicitly by idle eviction.
+    if (!slot.recoverable || slot.pending) return;
     // A cold start on Windows can outlast a brief pause between messages.
     // Keep the latest resumable session warm, without retaining two idle CLIs.
     for (const older of this.#slots.values()) {
-      if (older !== slot && !older.busy && older.recoverable && !older.closing)
+      if (older !== slot && !older.busy && older.recoverable && !older.pending && !older.closing)
         void this.#close(older).catch(() => {});
     }
     slot.timer = setTimeout(() => {
-      if (this.#slots.get(slot.id) !== slot || slot.busy || slot.closing) return;
+      if (this.#slots.get(slot.id) !== slot || slot.busy || slot.pending || slot.closing) return;
       void this.#close(slot).catch(() => {});
     }, this.idleMs);
     slot.timer.unref();

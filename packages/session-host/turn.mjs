@@ -162,12 +162,12 @@ export class Turn {
 
   cancel() {
     this.abort.abort();
-    this.interactions.close();
+    this.interactions.endTurn(false);
   }
 
-  close() {
+  close(completed = false) {
     this.#closed = true;
-    this.interactions.close();
+    this.interactions.endTurn(completed);
     this.window.close();
     this.#parts.length = 0;
     this.#tools.clear();

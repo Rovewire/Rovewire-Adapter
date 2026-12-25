@@ -151,7 +151,11 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     // is only one active turn on this channel. Never accept a conflicting ID.
     const scoped = cursor && params?.sessionId == null || params?.sessionId === sessionId;
     if (!active || !params || !scoped) invalidParams();
-    const scope = AbortSignal.any([requestSignal, active.controller.signal]);
+    // Kimi detaches only explicit background forms. Their native RPC
+    // remains live after end_turn, until answered, withdrawn or disconnected.
+    const background = agent === 'kimi-code' && method === 'elicitation/create' &&
+      active.events.isBackgroundQuestion(params.toolCallId);
+    const scope = background ? requestSignal : AbortSignal.any([requestSignal, active.controller.signal]);
     return respond(method, params, active.events, async input => {
       if (scope.aborted) return null;
       // The interaction layer withdraws the card on abort. Also unblock the
@@ -165,7 +169,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
       };
       scope.addEventListener('abort', withdraw, { once:true });
       try {
-        const reply = await Promise.race([request({ ...input, signal:card.signal }), pending.promise]);
+        const reply = await Promise.race([request({ ...input, ...(background && {background:true}), signal:card.signal }), pending.promise]);
         return card.signal.aborted ? null : reply;
       } finally {
         scope.removeEventListener('abort', withdraw);

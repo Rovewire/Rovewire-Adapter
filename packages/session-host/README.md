@@ -31,7 +31,8 @@ the adapter. No package installation occurs at connection time.
 A native process starts when a session needs it or the user requests history
 discovery. Each adapter allows up to two native processes, including an
 in-flight listing. It keeps at most one idle resumable session warm for a
-minute. An explicit release waits for process exit. Reopening reads the
+minute. A native process with an unanswered background question keeps its
+slot until the question closes or the session is released. An explicit release waits for process exit. Reopening reads the
 native state again. A connection loss with an uncertain outcome never
 causes an automatic prompt or selection retry.
 
@@ -96,5 +97,6 @@ Set `ROVEWIRE_AGENT_EXTENDED=1` for additional cancellation, recovery,
 image and fork checks on supported agents. Cursor and Qoder use the
 unauthenticated boundary test. For the Kimi-specific read and write test,
 set `ROVEWIRE_KIMI_ENTRY` and optionally `ROVEWIRE_KIMI_ZIP`, then run
-`tests/gateway.real.mjs` separately. These runs only validate the simulated
+`tests/gateway.real.mjs` separately. With the same Kimi variables, `tests/gateway-background.real.mjs`
+checks that a native background form remains answerable across turns. These runs only validate the simulated
 provider or signed-out behavior. They cannot qualify a live account.

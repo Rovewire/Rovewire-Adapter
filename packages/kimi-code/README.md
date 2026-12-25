@@ -13,6 +13,11 @@ Kimi supplies the models and thinking options. Its modes, including Plan
 when available, appear as permission presets. Rovewire relays your answers
 to Kimi's questions and approval prompts. Kimi decides which tools run.
 
+A background question can stay open while you send another message on
+the same connection. Answer it before releasing the session or switching
+installations. Kimi can withdraw a question, and disconnecting closes its
+pending form. Ordinary tool approvals remain attached to their original turn.
+
 If discovery fails, select the current `kimi.exe` or npm installation.
 The retired Python `kimi-cli` uses the same command name. If a model is
 missing, run `kimi doctor` to check Kimi's configuration.

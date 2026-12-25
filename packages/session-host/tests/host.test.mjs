@@ -1327,3 +1327,73 @@ test('Cline cannot send a restored prompt to a different provider with the same 
   assert.ok(changed.records.some(row => row.payload.code === 'stale_revision'));
   assert.equal(r.native.prompts.length,1);
 });
+
+const detachedQuestion = {kind:'question', background:true, title:'Pick a format',
+  questions:[{id:'format', label:'Format', options:[{id:'md',label:'Markdown'}]}]};
+const detachedAnswer = {answers:[{id:'format',selected_ids:['md']}]};
+
+test('a detached question belongs to the original writer and survives cooling and a later cancellation', async t => {
+  const r = rig(t,'kimi-code','2.11.0');
+  const s = await r.create();
+  const other = await r.bind(s.session,'continue',editor);
+  const {turn,receipt} = await s.begin('ask in background');
+  const answer = turn.ask(detachedQuestion);
+  turn.finish();
+  const {view} = await s.settled();
+  assert.equal(view.pending_interactions_summary.blocking,false);
+  assert.equal(view.controls.can_submit,true);
+  assert.equal(view.controls.can_respond,true);
+  assert.equal((await other.state()).controls.can_respond,false);
+  await other.call('interaction.read',{}, {error:'grant_denied'});
+  await other.call('session.release',{}, {error:'session_busy'});
+  const {pending:[card]} = await s.call('interaction.read');
+  await respond(other,card,detachedAnswer,{error:'stale_revision'});
+  assert.deepEqual(matchTurn(card),matchTurn(receipt));
+  const second = await r.create();
+  assert.equal(r.host.processCount,2);
+  await second.call('session.release');
+  const next = await s.begin('next', {match:{head:view.head}});
+  const foreground = next.turn.ask({...detachedQuestion, background:false});
+  await s.call('attempt.cancel',{attempt_id:next.receipt.attempt_id},{match:matchTurn(next.receipt)});
+  assert.equal(await foreground,null);
+  await s.settled('interrupted');
+  assert.deepEqual((await s.call('interaction.read')).pending,[card]);
+  const result = await respond(s,card,detachedAnswer);
+  assert.deepEqual(matchTurn(result.receipt),matchTurn(receipt));
+  assert.deepEqual(await answer,{answers:[['md']]});
+  assert.equal((await s.state()).controls.can_respond,false);
+  await s.call('session.release');
+  assert.equal(r.host.processCount,0);
+});
+
+test('native withdrawal and disconnect remove background questions without answering', async t => {
+  const r = rig(t,'kimi-code','2.11.0');
+  const s = await r.create();
+  const {turn} = await s.begin('two questions');
+  const control = new AbortController();
+  const first = turn.ask({...detachedQuestion,signal:control.signal});
+  const second = turn.ask(detachedQuestion);
+  turn.finish();
+  await s.settled();
+  const {pending} = await s.call('interaction.read');
+  assert.equal(pending.length,2);
+  control.abort();
+  assert.equal(await first,null);
+  assert.deepEqual((await s.call('interaction.read')).pending,[pending[1]]);
+  turn.connection.disconnect();
+  assert.equal(await second,null);
+  assert.deepEqual((await s.call('interaction.read')).pending,[]);
+  await respond(s,pending[1],detachedAnswer,{error:'stale_revision'});
+});
+
+test('an approval cannot become a background form even if an agent sends a background flag', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const {turn} = await s.begin('edit');
+  const decision = turn.ask({...approval,background:true});
+  assert.equal((await s.state()).pending_interactions_summary.blocking,true);
+  turn.finish();
+  assert.equal(await decision,null);
+  const {view} = await s.settled();
+  assert.equal(view.pending_interactions_summary.count,0);
+});

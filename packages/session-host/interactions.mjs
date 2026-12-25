@@ -88,12 +88,13 @@ export class Interactions {
   get summary() { return summary(this.cards); }
 
   offer({signal, ...input}) {
-    if (signal?.aborted) return Promise.resolve(null);
+    if (signal?.aborted || !this.window) return Promise.resolve(null);
     if (this.#pending.size >= limits.pending_count) throw new Rejection('backpressure');
     if (!fits(input, limits.pending_bytes)) throw new Rejection('payload_too_large');
     const id = randomUUID();
     const card = {
-      interaction_id:id, revision:randomUUID(), state:'open', is_blocking:true, scope:'once',
+      interaction_id:id, revision:randomUUID(), state:'open', scope:'once',
+      is_blocking:!(input.kind === 'question' && input.background === true),
       available_decisions:['cancel'], attempt_id:this.window.attempt, turn_id:this.window.turn,
       prompt:[input.title, input.description].filter(v => typeof v === 'string' && v).join('\n'),
     };
@@ -141,9 +142,20 @@ export class Interactions {
     if (!this.#pending.delete(id)) return;
     this.#cardBytes -= item.bytes;
     item.detach?.();
-    this.window.event(id, 'interaction.closed', { interaction_id:id, reason });
+    this.window?.event(id, 'interaction.closed', { interaction_id:id, reason });
     item.resolve(value);
     this.changed();
+  }
+
+  // Older detached questions retain their own attempt IDs. Cancelling
+  // the next turn must not dismiss them or replay a prior answer.
+  endTurn(completed) {
+    if (!this.window) return;
+    for (const item of this.#pending.values()) {
+      if (item.card.attempt_id === this.window.attempt && (!completed || item.card.is_blocking))
+        this.#finish(item, null, 'withdrawn');
+    }
+    this.window = undefined;
   }
 
   close() {
