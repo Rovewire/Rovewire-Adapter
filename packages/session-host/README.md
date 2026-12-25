@@ -99,8 +99,12 @@ session to load changed project settings.
   process when replay is supported. Imported history carries user and
   assistant text. Live sessions can also show reasoning, tools, approvals,
   plans, changes and usage when the agent reports them.
-- To see later messages from the original client, release the session,
-  refresh the agent's session list and open the imported session again.
+- To see messages added by another client, release the session, refresh
+  the agent's session list and reopen the conversation. This also covers
+  sessions created or forked in Rovewire when the CLI supports listing and
+  replay. If a submission uses an old head after discovery, the adapter
+  checks the native history first and rejects the stale submission without
+  sending it to the model. Reload the conversation before trying again.
   The adapter compares the stored text with native history before appending
   new messages. If an earlier message changed or disappeared, it returns
   `history_unavailable` and preserves the existing records. Local command
@@ -108,13 +112,12 @@ session to load changed project settings.
   After a confirmed Kimi compaction, earlier assistant replies can also
   disappear from native replay. The adapter retains the original replies
   and checks every user message, every remaining reply and all later turns.
-  Hermes can replace entire turns with a summary. When compressing an
-  imported session, the adapter checks the native summary marker and the
+  Hermes can replace entire turns with a summary. When compressing a
+  session with replay support, the adapter checks the summary marker and the
   reported message count before saving a digest. If replay omits rows,
   including tool rows, the adapter cannot confirm the compression.
   Later imports must match
   that transcript and any messages since, even if a question was repeated.
-  Reload the conversation before sending a message if its revision changed.
 
 ## Development checks
 
@@ -173,7 +176,8 @@ image and fork checks on supported agents. Cursor and Qoder use the
 unauthenticated boundary test. For the Kimi-specific read and write test,
 set `ROVEWIRE_KIMI_ENTRY` and optionally `ROVEWIRE_KIMI_ZIP`, then run
 `tests/gateway.real.mjs` separately. With the same Kimi variables, `tests/gateway-background.real.mjs`
-checks that a native background form remains answerable across turns.
+checks that a native background form remains answerable across turns and
+when a different project is removed.
 
 With the general gateway variables above, run each of these tests separately.
 
@@ -182,7 +186,11 @@ With the general gateway variables above, run each of these tests separately.
 - `tests/gateway-goal.real.mjs` checks ZCode's stored goal and verifier result.
 - `tests/gateway-import.real.mjs` checks discovery, replay and continuation
   after another client adds messages in Kimi, ZCode, OpenCode, Kilo,
-  Copilot, MiniMax or Hermes.
+  Copilot, MiniMax or Hermes. It also refreshes the inventory while a
+  second project is offline.
+- For the same seven agents, `tests/gateway-created.real.mjs` starts in
+  Rovewire, repeats the initial prompt from a separate native client, then
+  checks the original binding for stale writes and duplicate messages.
 
 These runs validate the simulated provider or signed-out behavior.
 They cannot qualify a live account.
