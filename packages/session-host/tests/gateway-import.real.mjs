@@ -2,6 +2,7 @@
 // a later explicit project grant can attach its session to the Gateway.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,8 +44,9 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
     ...(kind !== 'native' && {package_root:requiredPath('ROVEWIRE_AGENT_ROOT')})};
   const root = mkdtempSync(join(tmpdir(),'rw-'));
   t.after(() => rmSync(root, {recursive:true, force:true, maxRetries:3}));
+  let retry;
   const provider = await startLoopbackProvider({requireAuth:false, reply:info =>
-    info.resumed ? 'RW_CONTINUED' : 'RW_IMPORTED'});
+    retry ? retry() : info.resumed ? 'RW_CONTINUED' : 'RW_IMPORTED'});
   try {
     const profile = await createProfile({agent,entry,root,provider,compactTest:agent === 'hermes'});
     const native = await seed(agent,profile,t.signal);
@@ -106,6 +108,37 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       assert.match(text(records),/RW_CONTINUED/);
       assert.ok(provider.requests.slice(afterAppend).some(r => r.resumed));
       t.diagnostic('The read-only import made no model request. The next native prompt included prior context.');
+      if (agent === 'kimi-code') {
+        const retried = Promise.withResolvers();
+        retry = () => {
+          retry = () => { retried.resolve(); return {hold:true}; };
+          return {unavailable:true};
+        };
+        const {head,profile_epoch} = await writer('state.read');
+        const {receipt:{attempt_id,turn_id}} = await writer('message.submit',{
+          mode:'start',client_message_id:randomUUID(),content:[{id:'retry',type:'text',text:'Retry this message.'}],
+        },{head,profile_epoch});
+        await Promise.race([retried.promise,once(AbortSignal.timeout(40000),'abort')
+          .then(() => assert.fail('Expected a native retry after the temporary model error'))]);
+        const active = await writer('state.read');
+        await writer('attempt.cancel',{attempt_id},{attempt_id,turn_id,profile_epoch:active.profile_epoch});
+        current = await writer('state.read');
+        while (current.state === 'busy') {
+          t.signal.throwIfAborted();
+          current = await writer('state.wait',{after:current.revision,timeout_ms:15000});
+        }
+        retry = undefined;
+        const interrupted = await writer('history.page');
+        assert.equal(interrupted.records.at(-1).payload.status,'interrupted');
+        assert.match(text(interrupted.records),/Model request failed; retrying/);
+        assert.doesNotMatch(JSON.stringify(interrupted.records),/RW_FAKE_DIAGNOSTIC/);
+        await writer('session.release',{},{profile_epoch:current.profile_epoch});
+        await gateway.inventory();
+        await bind('read');
+        assert.deepEqual((await writer('history.page')).records,interrupted.records);
+        await writer('session.resume',{},{profile_epoch:current.profile_epoch});
+        t.diagnostic('Cancelled a real Kimi retry and reimported the admitted prompt without a model answer.');
+      }
       // Native status and compaction commands can have visible output
       // without adding a user prompt to a subsequent session/load.
       async function command(op, body) {

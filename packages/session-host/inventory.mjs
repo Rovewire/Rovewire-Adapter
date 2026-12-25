@@ -246,7 +246,7 @@ function prefix(journal, session, messages) {
         continue;
       }
       if (turn?.local || kind !== 'message.committed') continue;
-      if (turn?.digest && payload.role === 'assistant') continue;
+      if ((turn?.digest || turn?.noticesOnly) && payload.role === 'assistant') continue;
       const text = payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
       if (!text) continue;
       if (payload.role === 'assistant') matchAnswer(text);

@@ -88,6 +88,12 @@ function handlePrompt(blocks) {
     chunk('Compaction cancelled.', 'foreign');
     update('agent_message_chunk', {messageId:'model', content:{type:'text',text:'Compaction cancelled.'}});
     update('session_info_update', {title:'past prompt reply'});
+  } else if (text === 'notice-only') {
+    const title = 'Model request failed; retrying (attempt 2)';
+    update('notice',{severity:'warning',title,description:'private native diagnostic'});
+    chunk('\n\n' + title + ' · private native diagnostic\n\n');
+    update('notice',{severity:'warning',title:'Tool approval review unavailable',description:'private native diagnostic'});
+    done('cancelled');
   } else if (text === 'notice') {
     chunk('Retrying');
     update('agent_message_chunk', {messageId:'model',content:{type:'text',text:'reply'}});
@@ -138,6 +144,7 @@ for await (const line of createInterface({ input:process.stdin })) {
     case 'initialize':
       assert.equal(p.protocolVersion, 1);
       assert.equal(p.clientCapabilities.fs, undefined);
+      if (scenario === 'notice-only') assert.deepEqual(p.clientCapabilities.session.notices,{});
       assert.equal(p.clientCapabilities.terminal, undefined);
       assert.deepEqual(p.clientCapabilities.elicitation, { form:{} });
       reply(id, { protocolVersion:scenario === 'version' ? 2 : 1, agentInfo:{ name:'Fixture', version:copilot ? '1.0.129' : hermesTitle ? '0.22.7' : '2.11.0' },

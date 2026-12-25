@@ -502,3 +502,16 @@ test('Hermes title requires both the qualified installation and the local comman
     await driver.close();
   }
 });
+
+test('Kimi retry and review notices exclude provider diagnostics even before a model reply', timed, async t => {
+  const events = [];
+  const driver = await client(t,'notice-only',{onEvent:e => events.push(e)});
+  await driver.open();
+  assert.equal((await driver.prompt({text:'notice-only'})).stopReason,'cancelled');
+  assert.deepEqual(events.map(e => e.text.trim()),[
+    'Model request failed; retrying (attempt 2)','Model request failed; retrying (attempt 2)',
+    'Tool approval review unavailable',
+  ]);
+  assert.ok(events.every(e => e.notice));
+  assert.doesNotMatch(JSON.stringify(events),/private/);
+});

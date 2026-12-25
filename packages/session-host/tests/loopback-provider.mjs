@@ -359,6 +359,7 @@ function responses(res, reply) {
  * choose a step based on index, protocol, stream, hasToolResult, resumed and
  * tools (an array of { name, schema }). A step is a string or { text, tool,
  * reasoning }. A { hold:true } step leaves the request open for cancellation.
+ * A step with unavailable:true emits a retryable 503 with a fixture diagnostic.
  * Explicit steps may request another tool after a result. A tool
  * step's optional text precedes the call. Exhausted scripts return finalText.
  *
@@ -423,6 +424,7 @@ export async function startLoopbackProvider({
       if (typeof text !== 'string' || (!text && !call)
           || (typeof thought !== 'string' && typeof thought !== 'boolean')) throw Error();
       requests.push({ ...info, toolCalled: Boolean(call) });
+      if (step.unavailable === true) return fail(503,'server_error','RW_FAKE_DIAGNOSTIC');
       if (step.hold === true) return;
       handlers[protocol](res, {
         id, created: Math.floor(Date.now() / 1000), model: body.model || model, stream: info.stream,

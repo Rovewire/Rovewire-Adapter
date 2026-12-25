@@ -1962,6 +1962,29 @@ for (const success of [true,false]) {
   });
 }
 
+test('Kimi retry-only cancellation replays the user prompt but never requires the notice', async t => {
+  const r = rig(t,'kimi-code','2.11.0');
+  r.native.capabilities.readOnlyReplay = true;
+  const original = {role:'user',text:'original'};
+  const external = {cwd:r.root,title:'Local',config,history:[original]};
+  r.native.sessions.set('local',external);
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const s = await r.bind(item);
+  const {turn} = await s.begin('retry me');
+  turn.emit({type:'text',text:'Retrying',notice:true});
+  turn.finish('cancelled');
+  const before = await s.settled('interrupted');
+  assert.match(JSON.stringify(before.records),/Retrying/);
+  await r.restart();
+  external.history = [original];
+  await r.host.inventory();
+  await r.send('session.bind',{native_handle:item.native_handle,mode:'read'},{peer:reader,error:'history_unavailable'});
+  external.history.push({role:'user',text:'retry me'},{role:'user',text:'new'});
+  const again = await r.bind(item,'read');
+  assert.deepEqual((await again.history(before.checkpoint)).records.map(e => e.payload.blocks[0].text),['new']);
+});
+
 for (const scenario of ['notice','limit','first-block']) {
   test('imported answers compare the complete native stream after ' + scenario, async t => {
     const r = rig(t,'kimi-code','2.11.0');

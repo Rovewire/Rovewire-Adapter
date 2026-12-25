@@ -71,9 +71,13 @@ export class Turn {
 
   // Hash only imported answers. A bounded display can omit entire chunks.
   // Preserve JS code units across deltas, even a split surrogate pair.
-  #track(text, tagged = false) {
+  #track(text, tagged = false, notice = false) {
     const r = this.#replay;
     if (!r) return;
+    if (notice) {
+      r.notice = true;
+      return;
+    }
     if (r.length && r.tagged !== tagged) r.mixed = true;
     if (!tagged && r.tagged) return;
     if (!r.hash || r.tagged !== tagged) {
@@ -91,7 +95,7 @@ export class Turn {
     const {type, text} = update;
     if (type === 'text' || type === 'reasoning') {
       if (typeof text !== 'string' || !text) return;
-      if (type === 'text') this.#track(text, update.tagged);
+      if (type === 'text') this.#track(text, update.tagged, update.notice);
       const last = this.#parts.at(-1);
       const append = !this.#split && last?.kind === type;
       const id = append ? last.id : this.#parts.length
@@ -178,7 +182,8 @@ export class Turn {
     }
     const r = this.#replay;
     if (r && local) journal.remember({local:true}, 'local-turn', session.id, turn);
-    else if (r?.length && (r.mixed || this.#truncated)) {
+    else if (r?.notice && !r.length) journal.remember({noticesOnly:true}, 'local-turn', session.id, turn);
+    else if (r?.length && (r.notice || r.mixed || this.#truncated)) {
       journal.remember({length:r.length, digest:r.hash.digest('hex')}, 'local-turn', session.id, turn);
     }
     journal.end(session, outcome);

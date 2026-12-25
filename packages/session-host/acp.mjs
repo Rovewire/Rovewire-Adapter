@@ -11,6 +11,18 @@ const stringId = value => typeof value === 'string' && value.length > 0;
 const settings = new Set(['config_option_update','current_mode_update','current_model_update','available_commands_update']);
 const textBlock = text => ({ type:'text', text });
 
+// Never copy a provider diagnostic into assistant history. Older clients
+// receive the same Kimi retry as an untagged text block.
+function kimiNotice(update) {
+  const notice = update.sessionUpdate === 'notice';
+  if (!notice && (update.sessionUpdate !== 'agent_message_chunk' || update.messageId != null)) return;
+  const text = notice ? update.title : messageText(update);
+  if (typeof text !== 'string') return;
+  const retry = /^(?:\n\n)?(Model request failed; retrying \(attempt [0-9]+\))(?: · |$)/u.exec(text);
+  if (retry) return retry[1];
+  if (notice && text === 'Tool approval review unavailable') return text;
+}
+
 function translate(error, method, kind) {
   const code = error?.code;
   if (['cancelled','invalid_host_binary','payload_too_large','backpressure'].includes(code)) return failure(code);
@@ -219,7 +231,10 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
         if (complete) turn.compressedCount = Number(complete[1]);
       }
       // In Kimi 2.11.0 model deltas carry an ID, unlike retry notices.
-      const tagged = agent === 'kimi-code' && version === '2.11.0' && stringId(update.messageId);
+      const kimi = agent === 'kimi-code' && version === '2.11.0';
+      const notice = kimi && kimiNotice(update);
+      if (notice) return onEvent({type:'text',text:'\n\n' + notice + '\n\n',notice:true});
+      const tagged = kimi && stringId(update.messageId);
       turn.events.update(turn.compaction?.receive(update) ?? update, tagged);
     }
   }
@@ -276,7 +291,8 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
       cwd:startupDirectory(agent,cwd,env), signal, onNotification, onRequest });
     initialized = await call('initialize', {
       protocolVersion:1, clientInfo:{ name:'rovewire', version:'1.0.0' },
-      clientCapabilities:{ elicitation:{ form:{} }, session:{ configOptions:{ boolean:{} } }, plan:{} },
+      clientCapabilities:{ elicitation:{ form:{} }, plan:{},
+        session:{ configOptions:{ boolean:{} }, ...(agent === 'kimi-code' && {notices:{}}) } },
     }, { timeoutMs:30000 });
     capabilities = Object.freeze(negotiate(initialized));
     void rpc.exited.then(() => turn?.compaction?.disconnected());
