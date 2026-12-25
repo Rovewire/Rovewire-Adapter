@@ -99,9 +99,11 @@ native host's ownership rules.
 | [Shared session host](../packages/session-host/host.mjs) | Use the installation journal for passive reads. Import only from a matching workspace. A read binding requires safe replay for a new import. | Reserve a slot before startup. Each native child serves one session. Reuse an idle child or reload the exact native ID. Retire only recoverable idle children and wait for exit before reusing a slot. |
 
 The [session pool](../packages/session-host/pool.mjs) holds up to two
-children per installation, including cooling writers. An idle child with
-native load or resume support can retire after nine seconds, on explicit
-release or when another session needs a slot. A child without a recovery
+children per installation, including cooling writers and history discovery.
+Keep at most one idle recoverable writer warm for up to 60 seconds. An
+explicit release or a new session needing the slot can retire it sooner.
+An unanswered background form prevents automatic retirement.
+A child without a recovery
 path stays resident. Report backpressure when no slot can be reclaimed.
 Keep an interrupted journal turn with an uncertain outcome read-only.
 
@@ -128,8 +130,10 @@ until exclusive continuation is established.
 
 ### 3.3 Safe retirement and handoff
 
-- A writer is eligible only after dispatch has finished and there is no active
-  turn, pending interaction, queued input or unresolved write. For Pi, also
+- Automatic retirement requires dispatch to finish with no active turn,
+  pending interaction, queued input or unresolved write. A nonblocking Kimi
+  background form can remain open during a follow-up turn. Its owner can
+  explicitly release the idle session, closing the form. For Pi, also
   verify that compaction has stopped and the native leaf matches the durable
   file for the expected session and workspace. A fresh Pi session can lack
   a file until its first turn. Keep that runtime available.
@@ -162,10 +166,10 @@ Report session ownership honestly instead of collapsing everything into `busy | 
 
 | `occupancy` | Derived `state` | Meaning | Required adapter behavior |
 | --- | --- | --- | --- |
-| `managed_active` | `busy` | This adapter instance owns an active turn, pending interaction, or active queue | Maintain live baseline/frames; expose only supported live controls |
-| `managed_cooling` | `idle` | This adapter retains an idle writer | Allow follow-up or explicit `session.release` when advertised and safe |
+| `managed_active` | `busy` | This adapter instance owns an active turn, a blocking interaction or an active queue | Maintain live baseline/frames; expose only supported live controls |
+| `managed_cooling` | `idle` | This adapter retains an idle writer, possibly with a nonblocking background form | Allow follow-up or explicit `session.release` when advertised and safe |
 | `external_locked` | `unknown` | A real ownership probe finds a live external writer (for example, a native desktop app) holding the native writer lock | Keep read-only; reject writes without queueing or waiting; suppress misleading cold-read `interrupted` states; forbid fake cancel/approval actions; permit retry after release or a fork that leaves the source untouched |
-| `detached_idle` | `idle` | No adapter writer owns the session and a real ownership probe confirms that no external writer holds it; for Codex, an absent or unheld lock file, including a residual file | Permit authorized write intents |
+| `detached_idle` | `idle` | No adapter writer owns the session. Check `external_probe` separately. Codex also confirms that its writer lock is absent or unheld. Managed ACP sessions can report only local ownership | Permit authorized write intents |
 | `external_unknown` | `unknown` | External occupancy cannot be proven (for example, an uncoordinated terminal process, an absent ownership mechanism, or a failed or unavailable OS lock probe) | Never silently report `idle` on probe failure; allow explicit user recheck or safe continuation attempt |
 
 For Codex, writer ownership is per thread. The native host records it as an

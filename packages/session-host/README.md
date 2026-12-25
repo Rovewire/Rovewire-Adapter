@@ -41,6 +41,13 @@ share. Select a folder below the share root. The state database and connection
 token stay on a local disk. Historical path strings alone cannot authorize
 new shares. If a folder moves, select it again to establish its identity.
 
+For a Windows project on a WSL share, Kimi Code 2.11.0 can lose the leading
+backslash when it resolves relative tool paths. Use a full UNC file path for
+Read or Write. Rovewire passes the agent's tool arguments and permission
+decisions through unchanged. If Windows cannot monitor the selected share,
+Kimi starts with project watching disabled unless the user set
+`KIMI_CODE_WATCH`. Reopen the session to load changed project settings.
+
 ## Native controls and history
 
 - Read the capabilities returned on open and refresh them from `state.read`.
