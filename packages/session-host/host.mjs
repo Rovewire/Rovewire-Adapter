@@ -486,7 +486,7 @@ export class Host {
       // Some agents reset settings on load (for example, Cline Plan to
       // Act). Publish the observed choices. Never silently restore them
       // or dispatch a pending prompt using different native settings.
-      if (['model','reasoning','mode','permission'].some(key =>
+      if (['provider','model','reasoning','mode','permission'].some(key =>
           before?.[key] !== undefined && before[key] !== slot.config[key])) fault('stale_revision');
       if (commandId && !slot.config.commands.some(item => item.id === commandId)) fault('stale_revision');
       if (input.images.length && (!slot.driver.capabilities.images || slot.config.imageInput === false))

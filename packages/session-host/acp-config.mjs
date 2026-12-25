@@ -118,6 +118,7 @@ export class SessionConfig {
   #legacy = new Map();
   #focus = new Map();
   #commands;
+  #provider;
   constructor(agent) { this.agent = agent; }
 
   get snapshot() {
@@ -128,6 +129,7 @@ export class SessionConfig {
       config[field] = group?.size > 1 ? [...group.values()].flatMap(presented) : control?.options ?? [];
       if (stringId(control?.current)) config[kind] = publicId(control, control.current);
     }
+    if (this.#provider) config.provider = this.#provider;
     if (this.#commands) config.commands = this.#commands;
     return config;
   }
@@ -146,6 +148,13 @@ export class SessionConfig {
   // independent legacy controls, e.g. a plan mode alongside a permission picker.
   apply(state) {
     if (Array.isArray(state?.configOptions)) {
+      // Cline lists authentication methods here, but builds the model picker
+      // only for currentValue. A pinned provider can be absent from options.
+      if (this.agent === 'cline') {
+        const provider = state.configOptions.find(field =>
+          field?.id === 'provider' && field.category === '_provider' && field.type === 'select');
+        this.#provider = stringId(provider?.currentValue) ? provider.currentValue : undefined;
+      }
       this.#modern = selectors(this.agent, state.configOptions);
       for (const [kind, id] of this.#focus) if (!this.#modern.get(kind)?.has(id)) this.#focus.delete(kind);
     }
@@ -211,6 +220,7 @@ export class SessionConfig {
     }
     const { legacy, configId, boolean } = control;
     const previous = this.control(kind);
+    const provider = this.#provider;
     const reasoning = kind === 'model' && this.control('reasoning');
     const unconfirmed = () => {
       if (this.control(kind) !== previous) return;
@@ -249,6 +259,10 @@ export class SessionConfig {
     // StdioRpc already applied the response before later notifications. A
     // simple request/response caller can instead return the snapshot directly.
     if (!received) onResult(result);
+    // The same opaque model ID can be valid under a different provider.
+    if ((kind === 'model' || kind === 'reasoning') && this.#provider !== provider) {
+      throw failure('outcome_unknown');
+    }
     const after = this.control(kind, id);
     if (after === control || !stringId(after?.current) || after.configId !== configId) {
       throw failure('outcome_unknown');

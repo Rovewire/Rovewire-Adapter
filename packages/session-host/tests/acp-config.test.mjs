@@ -153,6 +153,64 @@ test('boolean configuration is typed on the wire and string IDs remain opaque', 
   assert.equal(current.permission, 'true');
 });
 
+test('Cline keeps a pinned provider outside the auth choices and sends only the opaque model value', async () => {
+  const config = new SessionConfig('cline');
+  const provider = picker('provider','_provider','test',['cline','cline-pass']);
+  const ids = ['vendor/a','vendor/family/b'];
+  const model = picker('model','model',ids[0],ids);
+  config.apply({ models:models(ids[0],ids), configOptions:[provider,model] });
+  assert.equal(config.snapshot.provider, 'test');
+  assert.equal(config.snapshot.model, ids[0]);
+  assert.deepEqual(config.snapshot.models.map(m => m.id), ids);
+  assert.doesNotMatch(JSON.stringify(config.snapshot), /cline-pass|hidden/);
+  await assert.rejects(config.select('provider','cline-pass',assert.fail), { code:'unsupported_capability' });
+  const selected = await config.select('model',ids[1],async (method, body) => {
+    assert.equal(method,'session/set_config_option');
+    assert.deepEqual(body, { configId:'model', value:ids[1] });
+    return { configOptions:[provider, { ...model, currentValue:body.value }] };
+  });
+  assert.equal(selected.provider, 'test');
+  assert.equal(selected.model, ids[1]);
+  config.apply({ currentModelId:ids[0] });
+  assert.equal(config.snapshot.provider, 'test');
+  assert.equal(config.snapshot.model, ids[0]);
+  config.apply({ configOptions:[model] });
+  assert.equal(config.snapshot.provider, undefined);
+});
+
+test('a Cline model acknowledgement cannot confirm the same ID under a different provider', async () => {
+  const config = new SessionConfig('cline');
+  const state = (provider, model) => ({ configOptions:[
+    picker('provider','_provider',provider,['cline','cline-pass']),
+    picker('model','model',model,['first','shared']),
+  ] });
+  config.apply(state('cline','first'));
+  await assert.rejects(config.select('model','shared',async (_, body, onResult) => {
+    const reply = state('cline',body.value);
+    onResult(reply);
+    config.apply(state('cline-pass',body.value));
+    return reply;
+  }), { code:'outcome_unknown' });
+  assert.equal(config.snapshot.provider, 'cline-pass');
+  assert.equal(config.snapshot.model, 'shared');
+});
+
+test('only the Cline provider select can scope the catalog', () => {
+  const provider = picker('provider','_provider','test',['test']);
+  const model = picker('model','model','a/b',['a/b']);
+  for (const [agent, field] of [
+    ['opencode',provider],
+    ['cline',{ ...provider, category:'_account' }],
+    ['cline',{ ...provider, id:'organization' }],
+    ['cline',{ ...provider, type:'boolean', currentValue:true }],
+  ]) {
+    const config = new SessionConfig(agent);
+    config.apply({ configOptions:[field,model] });
+    assert.equal(config.snapshot.provider, undefined);
+    assert.equal(config.snapshot.model, 'a/b');
+  }
+});
+
 test('Cline auto_approve is independent of workflow, while Hermes and Qoder use access modes', async () => {
   const cline = new SessionConfig('cline');
   cline.apply({ configOptions:[

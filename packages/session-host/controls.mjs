@@ -24,6 +24,7 @@ export function normalize(config = {}) {
     result[field] = options;
     if (identifier(config[kind])) result[kind] = config[kind];
   }
+  if (identifier(config.provider)) result.provider = config.provider;
   if (result.model && typeof config.imageInput === 'boolean') result.imageInput = config.imageInput;
   return result;
 }
@@ -40,16 +41,20 @@ export function page(items, body, revision) {
   };
 }
 
-function nativeModel(agent, id) {
+function nativeModel(agent, config, id = config.model) {
+  if (agent === 'cline' && config.provider) {
+    return { provider_id:config.provider, model_id:id ?? null };
+  }
+  if (!id) return { provider_id:null, model_id:null };
   // A slash is not universally a provider separator. Preserve the opaque ID
   // for agents whose model aliases themselves contain a slash.
-  if (id && ['opencode', 'kilo', 'kimi-code', 'zcode'].includes(agent)) {
+  if (['opencode', 'kilo', 'kimi-code', 'zcode'].includes(agent)) {
     const slash = id.indexOf('/');
     if (slash > 0 && slash < id.length - 1) {
       return { provider_id:id.slice(0, slash), model_id:id.slice(slash + 1) };
     }
   }
-  return { provider_id:agent, model_id:id ?? null };
+  return { provider_id:agent, model_id:id };
 }
 
 export function choices(agent, session, live) {
@@ -58,9 +63,10 @@ export function choices(agent, session, live) {
   const revision = (...values) => alias(session.id, session.settingsRevision, ...values);
   const result = {};
   if (c.models.length || c.model) {
+    const modelKey = agent === 'cline' && c.provider ? [c.provider, c.model] : c.model;
     result.model = {
-      ...(c.model ? nativeModel(agent, c.model) : {provider_id:null, model_id:null}), source:source(c.model),
-      revision:revision(c.model, c.reasoning, c.models, c.reasoningOptions, c.imageInput),
+      ...nativeModel(agent, c), source:source(c.model),
+      revision:revision(modelKey, c.reasoning, c.models, c.reasoningOptions, c.imageInput),
       ...(typeof c.imageInput === 'boolean' && {image_input:c.imageInput}),
       thinking_level:null, reasoning_effort:c.reasoning ?? null,
     };
@@ -93,7 +99,7 @@ export function directory(agent, session, live, op, body) {
     const providers = new Map();
     const models = [];
     for (const item of c.models) {
-      const pair = nativeModel(agent, item.id);
+      const pair = nativeModel(agent, c, item.id);
       const { provider_id } = pair;
       if (body.provider_id && body.provider_id !== provider_id) continue;
       providers.set(provider_id, { provider_id, label:provider_id, configured:true,
@@ -124,7 +130,7 @@ export function selection(agent, session, x) {
   switch (kind) {
     case 'model':
       id = c.models.find(item => {
-        const model = nativeModel(agent, item.id);
+        const model = nativeModel(agent, c, item.id);
         return model.provider_id === body.provider_id && model.model_id === body.model_id;
       })?.id;
       break;

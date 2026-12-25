@@ -1307,3 +1307,23 @@ test('a new executable version can reopen an existing conversation before discov
   assert.equal(r.native.opens.length, 2);
   assert.equal(r.native.prompts.length, 0);
 });
+
+test('Cline cannot send a restored prompt to a different provider with the same model ID', async t => {
+  const r = rig(t,'cline','3.0.77');
+  r.native.initial.provider = 'original';
+  const s = await r.create();
+  const {turn} = await s.begin('first');
+  turn.finish();
+  const {view} = await s.settled();
+  assert.equal(view.model.provider_id,'original');
+  await s.call('session.release');
+  const [native] = r.native.sessions.values();
+  native.config.provider = 'other';
+  await s.submit('check the provider before sending',{match:{head:view.head}});
+  const changed = await s.settled('failed');
+  assert.equal(changed.view.model.provider_id,'other');
+  assert.equal(changed.view.model.model_id,view.model.model_id);
+  assert.notEqual(changed.view.model.revision,view.model.revision);
+  assert.ok(changed.records.some(row => row.payload.code === 'stale_revision'));
+  assert.equal(r.native.prompts.length,1);
+});
