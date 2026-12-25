@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { Journal } from '@rovewire-labs/common/journal';
 import { idle } from '@rovewire-labs/common/live-window';
-import { Inventory, title } from './inventory.mjs';
+import { Inventory, title, appendNativeHistory } from './inventory.mjs';
 import {
   alias, entry, exchange, isWrite, receipt, Rejection, respond, status,
 } from '@rovewire-labs/common/session-exchange';
@@ -19,6 +19,8 @@ const failures = new Set(['session_busy','unsupported_capability','unsupported_s
   'model_unavailable','invalid_request','authentication_required','provider_denied','rate_limited',
   'outcome_unknown','execution_failed','backpressure','history_unavailable','not_found','external_locked','stale_revision',
   'unsupported_version','invalid_host_binary','incompatible_kernel','payload_too_large','cancelled']);
+const changedSettings = (before, after) => ['provider','model','reasoning','mode','permission'].some(key =>
+  before?.[key] !== undefined && before[key] !== after[key]);
 const codeOf = err => err instanceof Rejection ? err.message :
   failures.has(err?.code) ? err.code : 'host_unavailable';
 
@@ -320,7 +322,13 @@ export class Host {
       ...(parent && {parent_session_id:parent}) };
   }
 
+  #refresh(s) {
+    return !!s.nativeHistory && !s.active && !s.uncertain && !this.#pool.owns(s.id) &&
+      this.#inventory.needsReplay(s.id);
+  }
+
   async #attach(s, {fork, initial, readOnly = false, signal} = {}) {
+    const refresh = this.#refresh(s);
     const slot = await this.#pool.acquire(s.id, s.root, signal);
     if (slot.session) return slot;
     // Only this acquisition owns the opening process. A warm session must
@@ -331,7 +339,7 @@ export class Host {
       if (signal?.aborted) fault('cancelled');
       const {driver} = slot;
       const caps = driver.capabilities;
-      const replay = !!(s.imported || fork);
+      const replay = !!(s.imported || fork || refresh);
       if (fork && !caps.fork || replay && !fork && !caps.load ||
           s.native && !caps.load && !caps.resume) fault('unsupported_capability');
       if (readOnly && !caps.readOnlyReplay) fault('history_unavailable');
@@ -357,20 +365,17 @@ export class Host {
       }
       if (this.#closing || this.#pool.get(s.id) !== slot) fault('outcome_unknown');
       this.install.verify?.({project:s.root});
-      s.config = slot.config;
+      if (!refresh || !readOnly) s.config = slot.config;
       this.#observe(caps, s.config);
       this.#journal.atomic(() => {
-        if (replay && !s.sequence) {
-          if (!Array.isArray(opened.history) && s.imported) fault('history_unavailable');
-          for (const item of opened.history ?? []) {
-            if (!['user','assistant'].includes(item.role) || typeof item.text !== 'string') continue;
-            if (Buffer.byteLength(item.text) > 384 * 1024) fault('payload_too_large');
-            this.#journal.message(s, item.role, item.text);
-          }
+        if (replay) {
+          appendNativeHistory(this.#journal, s, fork ? opened.history ?? [] : opened.history);
+          if (s.imported) s.nativeHistory = true;
           delete s.imported;
         }
         this.#journal.save(s);
       });
+      if (replay) this.#inventory.replayed(s.id);
       slot.session = s;
       return slot;
     } catch (err) {
@@ -401,7 +406,7 @@ export class Host {
     // capability cache on the first direct continuation after an upgrade.
     const probe = mode === 'continue' && s.native && !this.#pool.owns(s.id) &&
       !Object.keys(this.#flags).length;
-    if (!bind || s.imported || probe) {
+    if (!bind || s.imported || probe || this.#refresh(s)) {
       slot = await this.#attach(s, {fork:source?.native, readOnly:mode === 'read',
         initial:body.model_id ? body : undefined});
       if (mode === 'read') await this.#pool.discard(slot);
@@ -514,8 +519,7 @@ export class Host {
       // Some agents reset settings on load (for example, Cline Plan to
       // Act). Publish the observed choices. Never silently restore them
       // or dispatch a pending prompt using different native settings.
-      if (['provider','model','reasoning','mode','permission'].some(key =>
-          before?.[key] !== undefined && before[key] !== slot.config[key])) fault('stale_revision');
+      if (changedSettings(before, slot.config)) fault('stale_revision');
       if (input.commandId && !slot.config.commands.some(item => item.id === input.commandId)) fault('stale_revision');
       if (input.images.length && (!slot.driver.capabilities.images || slot.config.imageInput === false))
         fault('unsupported_semantics');
@@ -571,7 +575,7 @@ export class Host {
     }
   }
 
-  async #mutate(peer, x, s) {
+  async #mutate(peer, x, s, signal) {
     const run = this.#active.get(s.id);
     const {op, body} = x;
     if (s.uncertain) fault('outcome_unknown');
@@ -605,7 +609,19 @@ export class Host {
       })};
     }
     if (run || s.active) fault('session_busy');
-    if (op === 'message.submit' || op === 'command.invoke' || op === 'context.compact') return this.#start(peer, x, s);
+    if (op === 'message.submit' || op === 'command.invoke' || op === 'context.compact') {
+      if (this.#refresh(s)) {
+        // An existing binding can outlive the native process. Reconcile
+        // before admitting a prompt so an unseen tail invalidates its head.
+        if (x.if_match.head !== head(s)) fault('stale_revision');
+        const before = s.config;
+        const slot = await this.#attach(s, {signal});
+        this.#pool.idle(slot);
+        if (signal?.aborted || this.#closing) fault('gateway_unavailable');
+        if (changedSettings(before, slot.config)) fault('stale_revision');
+      }
+      return this.#start(peer, x, s);
+    }
     if (op.endsWith('.select')) return this.#select(x, s);
     if (op === 'session.fork_latest') return this.#open(peer, x, s.root, s);
     if (op === 'session.rename') {
@@ -672,7 +688,7 @@ export class Host {
       const lock = op === 'attempt.cancel' ? undefined : s.id;
       return this.#decide(peer, x, lock, () => {
         check();
-        return this.#mutate(peer, x, s);
+        return this.#mutate(peer, x, s, signal);
       });
     }
     if (x.route?.import === true && ['history.page','sync.snapshot','sync.pull'].includes(op))

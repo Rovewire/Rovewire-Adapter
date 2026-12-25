@@ -67,6 +67,12 @@ new shares. If a folder moves, select it again to establish its identity.
   process when replay is supported. Imported history carries user and
   assistant text. Live sessions can also show reasoning, tools, approvals,
   plans, changes and usage when the agent reports them.
+- To see later messages from the original client, release the session,
+  refresh the agent's session list and open the imported session again.
+  The adapter compares the stored text with native history before appending
+  new messages. If a previous message changed or disappeared, it returns
+  `history_unavailable` and preserves the existing records. Reload the
+  conversation before sending a message if its revision changed.
 
 ## Development checks
 

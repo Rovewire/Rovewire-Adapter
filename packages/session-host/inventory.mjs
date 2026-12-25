@@ -18,6 +18,10 @@ export class Inventory {
   #entries = new Map();
   #completeGrants;
   #controller;
+  #rediscovered = new Set();
+
+  needsReplay(id) { return this.#rediscovered.has(id); }
+  replayed(id) { this.#rediscovered.delete(id); }
 
   abort() { this.#controller?.abort(); }
 
@@ -86,6 +90,7 @@ export class Inventory {
     }
     if (signal.aborted) throw new Rejection('host_unavailable');
     this.#entries = entries;
+    this.#rediscovered.clear();
     if (complete) this.#completeGrants = scope;
     return driver.capabilities;
   }
@@ -99,6 +104,7 @@ export class Inventory {
     const found = new Map();
     const retired = new Map();
     const changed = [];
+    const observed = new Map();
     for (const [workspace, {root}] of Object.entries(workspaces)) {
       const identity = workspaceIdentity(root, [root]);
       if (!identity) continue;
@@ -121,6 +127,7 @@ export class Inventory {
           retired.set(key, reusable ? s.id : null);
           continue;
         }
+        if (item && !item.ambiguous) observed.set(item, s);
         if (placeholder(s)) {
           if (s.inventoryMissing) {
             if (!item || item.ambiguous) continue;
@@ -149,15 +156,68 @@ export class Inventory {
           // outcome fence. Old bindings remain scoped to the revoked grant.
           const s = journal.session(prior, grant.root);
           s.workspace = grant.workspace;
+          observed.set(item, s);
           if (placeholder(s)) s.title = item.title;
           delete s.inventoryMissing;
           journal.save(s);
           continue;
         }
-        journal.save({id:randomUUID(), native:item.id, ...grant, title:item.title,
-          sequence:0, imported:true, config:normalize()});
+        const s = {id:randomUUID(), native:item.id, ...grant, title:item.title,
+          sequence:0, imported:true, config:normalize()};
+        journal.save(s);
+        observed.set(item, s);
       }
     });
+    // A workspace update can reuse this listing. Only a fresh sighting
+    // should schedule another load, never a poll or repeated grant.
+    for (const [item, s] of observed) {
+      if (!item.observed && s.nativeHistory && !s.active && !s.uncertain)
+        this.#rediscovered.add(s.id);
+      item.observed = true;
+    }
     return [...found.values()];
+  }
+}
+
+const unavailable = () => { throw new Rejection('history_unavailable'); };
+
+// A checkpoint counts all events, including tools and turn boundaries. Compare
+// only committed text in order, even across pages. Never use text as a unique
+// identifier: identical requests and answers can legitimately occur twice.
+function prefix(journal, session, messages) {
+  let page;
+  let index = 0;
+  do {
+    page = journal.history(session, {view_id:session.id, checkpoint:page?.checkpoint});
+    for (const {kind, payload} of page.records) {
+      if (kind !== 'message.committed') continue;
+      const text = payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
+      if (!text) continue;
+      const item = messages[index++];
+      if (item?.role !== payload.role) unavailable();
+      // Native assistant text may be split around tool calls. User message
+      // boundaries must stay exact even if two prompts have the same text.
+      let matched = item.text;
+      while (payload.role === 'assistant' && matched.length < text.length &&
+          messages[index]?.role === 'assistant') matched += messages[index++].text;
+      if (matched !== text) unavailable();
+    }
+  } while (page.has_more);
+  return index;
+}
+
+// Called inside the same transaction that saves the session and the head.
+export function appendNativeHistory(journal, session, history) {
+  if (!Array.isArray(history)) unavailable();
+  const messages = [];
+  for (const item of history) {
+    if (!['user','assistant'].includes(item?.role) || typeof item.text !== 'string') unavailable();
+    if (Buffer.byteLength(item.text) > 384 * 1024) throw new Rejection('payload_too_large');
+    if (item.text) messages.push(item);
+  }
+  const start = session.sequence ? prefix(journal, session, messages) : 0;
+  for (let i = start; i < messages.length; i++) {
+    const item = messages[i];
+    journal.message(session, item.role, item.text);
   }
 }

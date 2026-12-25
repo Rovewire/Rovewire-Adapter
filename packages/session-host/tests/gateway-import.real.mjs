@@ -14,17 +14,19 @@ import { startLoopbackProvider } from './loopback-provider.mjs';
 
 const agent = process.env.ROVEWIRE_AGENT;
 const original = 'Reply RW_IMPORTED to this existing project session.';
+const extra = 'This message was sent from the original client after import.';
 const text = records => records.flatMap(r => r.payload.blocks ?? [])
   .filter(b => b.kind === 'text').map(b => b.text).join('\n');
 
-async function seed(agent, profile, signal) {
+async function seed(agent, profile, signal, existing) {
   const connect = agent === 'zcode' ? zcode : acp;
   const native = await connect({...profile, agent, signal, onEvent:() => {},
     request:async () => assert.fail('A simple reply did not require tools')});
   try {
     assert.ok(native.capabilities.list && native.capabilities.readOnlyReplay, 'No native listing and replay');
-    const {id} = await native.open();
-    const {stopReason} = await native.prompt({text:original, signal});
+    const {id} = await native.open({id:existing});
+    if (existing) assert.equal(id,existing);
+    const {stopReason} = await native.prompt({text:existing ? extra : original, signal});
     assert.equal(stopReason,'end_turn');
     return id;
   } finally {
@@ -68,6 +70,22 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       assert.ok(text(history.records).includes(original));
       assert.ok(history.records.some(e => e.payload.role === 'assistant' && text([e]).includes('RW_IMPORTED')));
       assert.equal(provider.requests.length,requests);
+      await seed(agent,profile,t.signal,native);
+      const afterAppend = provider.requests.length;
+      assert.ok(afterAppend > requests);
+      await gateway.inventory();
+      const again = await bind('read');
+      const delta = await again('sync.pull',{view_id:history.view_id ?? history.records.at(-1).view_id,
+        after:history.cut, limit:50});
+      assert.equal(delta.events.length,2);
+      assert.deepEqual(delta.events.map(r => r.payload.role),['user','assistant']);
+      assert.equal(text([delta.events[0]]),extra);
+      assert.match(text([delta.events[1]]),/RW_CONTINUED/);
+      const updated = await reader('history.page');
+      assert.deepEqual(updated.records.slice(0,history.records.length), history.records);
+      assert.equal(updated.records.length,history.records.length+2);
+      assert.equal(provider.requests.length,afterAppend);
+      t.diagnostic('A second native turn arrived exactly once on the original view after rediscovery.');
       await gateway.writable();
       const writer = await bind('continue');
       const state = await writer('state.read');
@@ -83,9 +101,9 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       const {records} = await writer('history.page');
       assert.equal(records.at(-1).payload.turn_id,receipt.turn_id);
       assert.equal(records.at(-1).payload.status,'completed');
-      assert.equal(records.filter(row => row.payload.role === 'user').length,2);
+      assert.equal(records.filter(row => row.payload.role === 'user').length,3);
       assert.match(text(records),/RW_CONTINUED/);
-      assert.ok(provider.requests.slice(requests).some(r => r.resumed));
+      assert.ok(provider.requests.slice(afterAppend).some(r => r.resumed));
       t.diagnostic('The read-only import made no model request. The next native prompt included prior context.');
       await writer('session.release',{},{profile_epoch:current.profile_epoch});
       // A removable volume may disappear before the owner's next update.

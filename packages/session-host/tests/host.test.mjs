@@ -1442,3 +1442,85 @@ test('only an observed native ZCode compact command enables context.compact', as
   await s.settled();
   assert.equal(r.native.prompts.length,1);
 });
+
+test('rediscovery replays only the new tail and preserves cursors across restarts and repeated text', async t => {
+  const r = rig(t, 'kimi-code');
+  r.native.capabilities.readOnlyReplay = true;
+  const pair = [{role:'user', text:'again'}, {role:'assistant', text:'yes'}];
+  const history = Array.from({length:128}, () => pair).flat();
+  r.native.sessions.set('local', {cwd:r.root, title:'Local', config, history});
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const s = await r.bind(item, 'read', reader);
+  const first = await s.history();
+  assert.equal(first.records.length, 256);
+  await r.restart();
+  history.push(...pair);
+  await r.host.inventory();
+  assert.equal(r.native.opens.length, 1);
+  const again = await r.bind(item, 'read', reader);
+  assert.equal(again.binding_id, s.binding_id);
+  assert.notEqual(again.head, s.head);
+  const tail = await again.history(first.checkpoint);
+  assert.deepEqual(tail.records.map(e => e.payload.blocks[0].text), ['again','yes']);
+  assert.equal(r.host.processCount, 0);
+  await r.host.update(r.install.workspaces);
+  assert.equal((await r.bind(item, 'read', reader)).head, again.head);
+  assert.equal(r.native.opens.length, 2);
+  await r.host.inventory();
+  assert.equal((await r.bind(item, 'read', reader)).head, again.head);
+  assert.equal(r.native.opens.length, 3);
+  assert.deepEqual((await again.history(tail.checkpoint)).records, []);
+  assert.equal(r.native.prompts.length, 0);
+  assert.equal(r.native.selections.length, 0);
+});
+
+test('a rediscovered import rejects changed or incomplete history without overwriting existing records', async t => {
+  const r = rig(t, 'zcode');
+  r.native.capabilities.readOnlyReplay = true;
+  const user = {role:'user', text:'question'};
+  const answer = {role:'assistant', text:'answer'};
+  const external = {cwd:r.root, title:'Local', config, history:[user,answer]};
+  r.native.sessions.set('local', external);
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const s = await r.bind(item, 'read', reader);
+  const first = await s.history();
+  for (const history of [[user], [user,{...answer,text:'other'}, user], [answer,user,answer]]) {
+    external.history = history;
+    await r.host.inventory();
+    await r.send('session.bind', {native_handle:item.native_handle, mode:'read'},
+      {peer:reader, error:'history_unavailable'});
+    assert.deepEqual(await s.history(), first);
+    assert.equal(r.host.processCount, 0);
+  }
+  external.history = [user,answer,user];
+  const ok = await r.bind(item, 'read', reader);
+  assert.equal((await ok.history(first.checkpoint)).records.length, 1);
+});
+
+test('an old writer cannot dispatch over an unseen native tail after a managed turn', async t => {
+  const r = rig(t);
+  const history = [{role:'user', text:'original'}];
+  r.native.sessions.set('local', {cwd:r.root, title:'Local', config, history});
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const s = await r.bind(item);
+  const {turn} = await s.begin('managed');
+  turn.emit({type:'text',text:'one'});
+  turn.emit({type:'reasoning',text:'notes'});
+  turn.emit({type:'text',text:'two'});
+  turn.finish();
+  const {view,checkpoint} = await s.settled();
+  await s.call('session.release');
+  history.splice(-1, 1, {role:'assistant',text:'one'}, {role:'assistant',text:'two'},
+    {role:'user',text:'outside'}, {role:'assistant',text:'new'});
+  await r.host.inventory();
+  await s.submit('stale', {match:{head:view.head},error:'stale_revision'});
+  assert.equal(r.native.prompts.length,1);
+  assert.deepEqual((await s.history(checkpoint)).records.map(e => e.payload.blocks[0].text),['outside','new']);
+  const next = await s.begin('fresh', {match:{head:(await s.state()).head}});
+  next.turn.finish();
+  await s.settled();
+  assert.equal(r.native.prompts.length,2);
+});
