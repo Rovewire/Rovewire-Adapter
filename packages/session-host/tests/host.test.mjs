@@ -29,7 +29,7 @@ function validateImport({ records, checkpoint }) {
   }
 }
 
-function rig(t) {
+function rig(t, agent = 'opencode') {
   const native = new FixtureDriver();
   const state = mkdtempSync(join(tmpdir(), 'rw-session-host-'));
   const root = join(state, 'project');
@@ -37,7 +37,7 @@ function rig(t) {
   mkdirSync(root);
   mkdirSync(other);
   const install = {
-    agent: 'opencode', host: host_ref, installationId: randomUUID(), version: '1.0.0',
+    agent, host: host_ref, installationId: randomUUID(), version: '1.0.0',
     adapterVersion: '0.0.1', state, command: join(state, 'synthetic'), args: ['prefix', 'acp'], env: {},
     workspaces: {
       project: { root, read: [owner, editor, reader], write: [owner, editor], create: [owner] },
@@ -962,3 +962,51 @@ test('command-only updates and absent observations cannot validate a previous mo
     connection.onEvent({type:'config',config});
   }
 });
+
+test('Cline recreates an unsent draft and pins the first dispatched task through release', async t => {
+  const r = rig(t,'cline');
+  const s = await r.create();
+  await s.call('session.release');
+  r.native.sessions.clear(); // The native session/new ID was only in memory.
+  await s.call('session.resume');
+  assert.equal(r.native.opens.at(-1).id,undefined);
+  const [task] = r.native.sessions.keys();
+  const {turn} = await s.begin('first prompt');
+  turn.finish();
+  await s.settled();
+  await s.call('session.release');
+  await s.call('session.resume');
+  assert.equal(r.native.opens.at(-1).id,task);
+  assert.equal(r.native.prompts.length,1);
+  await s.call('session.release');
+  r.native.sessions.clear();
+  await s.call('session.resume',{}, {error:'not_found'});
+  assert.equal(r.native.opens.at(-1).id,task);
+  assert.equal(r.native.prompts.length,1);
+});
+
+for (const [field,changed] of Object.entries({
+  model:'remote/lab/large',reasoning:'high',permission:'all',mode:'build',
+})) {
+  test('cold restore re-observes a changed ' + field + ' before forwarding any message', async t => {
+    const r = rig(t);
+    const s = await r.create();
+    const [native] = r.native.sessions.values();
+    await s.call('session.release');
+    native.config[field] = changed;
+    await s.submit('do not send with reset settings');
+    const {view,records} = await s.settled('failed');
+    assert.ok(records.some(row => row.kind === 'gap.recorded' && row.payload.code === 'stale_revision'));
+    assert.equal(r.native.prompts.length,0);
+    assert.equal(r.native.selections.length,0);
+    if (field === 'mode') assert.equal(view.mode.mode_id,changed);
+    if (field === 'permission') assert.equal(view.permissions.preset_id,changed);
+    if (field === 'model') assert.equal(view.model.model_id,'lab/large');
+    if (field === 'reasoning') assert.equal(view.model.reasoning_effort,changed);
+    const {turn} = await s.begin('send with the reviewed settings',{match:{head:view.head}});
+    assert.equal(turn.config[field],changed);
+    turn.finish();
+    await s.settled();
+    assert.equal(r.native.prompts.length,1);
+  });
+}

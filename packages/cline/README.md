@@ -12,3 +12,11 @@
 Cline supplies the available models, Plan and Act modes, and the **Auto-approve
 tools** setting. When Cline asks for approval, Rovewire shows its choices and
 relays your answer. Cline decides whether to run the tool.
+
+## Reopening a task
+
+Cline CLI 3.0.77 creates a persistent task only after the first prompt.
+Rovewire keeps an empty conversation as a draft until then. Cline can also
+switch from Plan to Act when loading a saved task. If a background restart
+changes a previously observed setting, the pending message fails before
+being sent. Review the current settings before submitting it again.

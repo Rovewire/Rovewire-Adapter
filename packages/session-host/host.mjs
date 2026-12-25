@@ -295,7 +295,11 @@ export class Host {
       const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly});
       if (!identifier(opened.id) || s.native && opened.id !== s.native || opened.id === fork)
         fault('outcome_unknown');
-      s.native = opened.id;
+      // Cline allocates an in-memory task ID on session/new. The native
+      // history has no such task until the first prompt. A cooled empty
+      // draft can be recreated, but a dispatched task must never be replaced.
+      if (this.install.agent === 'cline' && !s.native && !replay) slot.draftId = opened.id;
+      else s.native = opened.id;
       slot.recoverable = !!(caps.resume || caps.load);
       slot.config = normalize(opened.config ?? slot.config);
       if (initial) {
@@ -430,20 +434,32 @@ export class Host {
       },
       after:() => {
         this.#active.set(s.id, run);
-        run.done = this.#execute(s, input, run);
+        run.done = this.#execute(s, input, run, command ? x.body.command_id : undefined);
       },
     };
   }
 
-  async #execute(s, input, run) {
+  async #execute(s, input, run, commandId) {
+    const before = s.config;
     let outcome = 'unknown', gap, slot;
     let dispatched = false;
     try {
       slot = await this.#attach(s);
       if (run.abort.signal.aborted) fault('cancelled');
+      // Some agents reset settings on load (for example, Cline Plan to
+      // Act). Publish the observed choices. Never silently restore them
+      // or dispatch a pending prompt using different native settings.
+      if (['model','reasoning','mode','permission'].some(key =>
+          before?.[key] !== undefined && before[key] !== slot.config[key])) fault('stale_revision');
+      if (commandId && !slot.config.commands.some(item => item.id === commandId)) fault('stale_revision');
       if (input.images.length && !slot.driver.capabilities.images) fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);
       this.install.verify?.({project:s.root});
+      if (slot.draftId) {
+        s.native = slot.draftId;
+        this.#journal.save(s);
+        delete slot.draftId;
+      }
       dispatched = true;
       const reply = await slot.driver.prompt({...input, signal:run.abort.signal});
       if (reply.stopReason === 'end_turn') outcome = 'completed';

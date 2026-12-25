@@ -29,3 +29,8 @@ and skills still load. To pick up later configuration or skill changes,
 release and reopen the session. Local projects and shares that support
 notifications keep their normal behavior. An explicit `KIMI_CODE_WATCH`
 setting takes precedence.
+
+On Windows, Kimi Code 2.11.0 can reject a relative `Read` or `Write` path
+inside a UNC project before requesting approval. Use the complete UNC file
+path in that case. Rovewire forwards the native approval options and does
+not change tool arguments or the project's permission mode.
