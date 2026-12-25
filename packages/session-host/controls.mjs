@@ -4,6 +4,10 @@ import { lanes, manifest, reads, resources } from '@rovewire-labs/common/manifes
 export const identifier = value => typeof value === 'string' && !!value &&
   !/[\u0000-\u001f\u007f-\u009f]/u.test(value) && Buffer.byteLength(value) <= 256;
 
+// Only explicit native flags affect availability. A name such as "custom"
+// or "read-only" conveys no information about whether it can be chosen.
+export const selectable = item => item.selectable !== false && item.available !== false && item.disabled !== true;
+
 const optionKeys = {
   model: 'models', reasoning: 'reasoningOptions', permission: 'permissions', mode: 'modes',
 };
@@ -19,7 +23,9 @@ export function normalize(config = {}) {
     for (const item of Array.isArray(config[field]) ? config[field] : []) {
       if (!identifier(item?.id) || seen.has(item.id)) continue;
       seen.add(item.id);
-      options.push({ id:item.id, label:label(item.label, item.id), description:label(item.description) });
+      if (kind === 'command' && !selectable(item)) continue;
+      options.push({ id:item.id, label:label(item.label, item.id), description:label(item.description),
+        ...(!selectable(item) && {selectable:false}) });
     }
     result[field] = options;
     if (identifier(config[kind])) result[kind] = config[kind];
@@ -171,13 +177,13 @@ export function directory(agent, session, live, op, body) {
       providers.set(provider_id, { provider_id, label:provider_id, configured:true,
         is_default:provider_id === current.provider_id });
       const active = item.id === c.model;
-      models.push({ ...pair, label:item.label, available:true,
-        efforts:active ? c.reasoningOptions.map(v => v.id) : [] });
+      models.push({ ...pair, label:item.label, available:selectable(item),
+        efforts:active ? c.reasoningOptions.filter(selectable).map(v => v.id) : [] });
     }
     const {items, ...rest} = page(models, body, alias(current.revision, body.provider_id));
     return { ...rest, providers:[...providers.values()], models:items, failures:[] };
   }
-  const items = c[optionKeys[kind]].map(item => ({ ...item, selectable:true }));
+  const items = c[optionKeys[kind]].map(item => ({ ...item, selectable:selectable(item) }));
   return { current, ...page(items, body, current.revision) };
 }
 
@@ -208,7 +214,7 @@ export function selection(agent, session, x) {
     case 'mode': id = body.mode_id; break;
     case 'permission': id = body.selection.preset_id; break;
   }
-  if (!c[optionKeys[kind]].some(item => item.id === id)) {
+  if (!c[optionKeys[kind]].some(item => item.id === id && selectable(item))) {
     throw new Rejection(kind === 'model' ? 'model_unavailable' : 'unsupported_semantics');
   }
   return { kind, field, id };

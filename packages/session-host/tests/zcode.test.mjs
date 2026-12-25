@@ -714,3 +714,19 @@ test('guide replay prefers direct identity and never marks ordinary inputs or sy
     {...row,origin:'synthetic'}, {...row,rootSourceCommandId:undefined},
   ]),[{...normal,guide:'original'},{...normal,guide:'edited'},normal,normal]);
 });
+
+test('native picker availability survives ZCode model and plan projection', () => {
+  const cfg = configuration({mode:'custom', provider:'local', model:'test',thoughtLevels:['high']}, {
+    configOptions:[
+      {id:'thought_level',options:[{value:'high',selectable:false}]},
+      {id:'mode',options:[{value:'custom'},{value:'plan',selectable:false}]},
+      {id:'model',options:[{value:'local/test'},{value:'local/offline',available:false}]},
+    ], slashCommands:[],
+  });
+  assert.equal(cfg.modes[0].selectable,false);
+  assert.equal(cfg.models[1].selectable,false);
+  assert.equal(configCommand(cfg,'permission','custom').payload.mode,'custom');
+  assert.throws(() => configCommand(cfg,'mode','plan'),{code:'unsupported_capability'});
+  assert.throws(() => configCommand(cfg,'reasoning','high'),{code:'unsupported_capability'});
+  assert.throws(() => configCommand(cfg,'model','local/offline'),{code:'model_unavailable'});
+});

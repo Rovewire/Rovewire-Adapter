@@ -1,13 +1,20 @@
 import { toolArguments } from '@rovewire-labs/common/session-exchange';
 import { failure } from './zcode-rpc.mjs';
+import { selectable } from './controls.mjs';
 
 const option = (id, label = id, description) =>
   ({ id, label, ...(typeof description === 'string' && { description }) });
-const choices = items => items.map(v => option(v.value, v.name, v.description));
+const choices = items => items.map(v => ({
+  ...option(v.value, v.name, v.description), ...(!selectable(v) && {selectable:false}),
+}));
 const unique = items => [...new Map(items.map(v => [v.id, v])).values()];
 
 export function configuration(state, catalog, modelChoices = [], modelInput) {
-  const values = id => catalog.configOptions.find(v => v.id === id)?.options ?? [];
+  const values = id => {
+    const field = catalog.configOptions.find(v => v.id === id);
+    if (!field?.options) return [];
+    return selectable(field) ? field.options : field.options.map(v => ({...v, selectable:false}));
+  };
   const model = state.provider && state.model ? state.provider + '/' + state.model : undefined;
   const available = values('model');
   const models = choices(available.length ? available : modelChoices);
@@ -27,8 +34,9 @@ export function configuration(state, catalog, modelChoices = [], modelInput) {
   // overlay may re-select it only while the server still offers it.
   const underlying = permissions.find(v => v.id === permission);
   const planning = state.planEnabled ?? state.mode === 'plan';
-  const levels = state.thoughtLevels?.length ? state.thoughtLevels.map(v => option(v))
-    : choices(values('thought_level'));
+  const offered = choices(values('thought_level'));
+  const levels = state.thoughtLevels?.length
+    ? state.thoughtLevels.map(id => offered.find(v => v.id === id) ?? option(id)) : offered;
   return {
     models: unique(models), ...(model && { model }),
     ...(typeof imageInput === 'boolean' && { imageInput }),
@@ -42,7 +50,7 @@ export function configuration(state, catalog, modelChoices = [], modelInput) {
 
 export function configCommand(config, kind, id) {
   const field = { permission: 'permissions', mode: 'modes', model: 'models', reasoning: 'reasoningOptions' }[kind];
-  if (!field || !config[field]?.some(v => v.id === id)) {
+  if (!field || !config[field]?.some(v => v.id === id && selectable(v))) {
     throw failure(kind === 'model' ? 'model_unavailable' : 'unsupported_capability');
   }
   if (kind === 'permission' || kind === 'mode') {

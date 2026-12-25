@@ -1,4 +1,5 @@
 import { alias } from '@rovewire-labs/common/session-exchange';
+import { selectable } from './controls.mjs';
 
 // Keep wire selectors separate from their presentation. The same ACP "mode"
 // field can be a workflow selector in one agent and an access preset in another.
@@ -40,6 +41,7 @@ function choices(values, idKey) {
     if (!stringId(id) || seen.has(id)) continue;
     seen.add(id);
     result.push({ id, label:stringId(item.name) ? item.name : id,
+      ...(!selectable(item) && {selectable:false}),
       ...(typeof item.description === 'string' && { description:item.description }) });
   }
   return result;
@@ -93,8 +95,12 @@ function selectors(agent, fields) {
         ...(typeof field.description === 'string' && { description:field.description }),
       }));
     } else if ((field.type === 'select' || field.type == null) && Array.isArray(field.options)) {
-      options = choices(field.options.flatMap(o => Array.isArray(o?.options) ? o.options : [o]), 'value');
+      options = choices(field.options.flatMap(o => {
+        if (!Array.isArray(o?.options)) return [o];
+        return selectable(o) ? o.options : o.options.map(v => ({...v, selectable:false}));
+      }), 'value');
     } else continue;
+    if (!selectable(field)) for (const option of options) option.selectable = false;
     const kind = selectorKind(agent, field, options);
     if (!kind) continue;
     if (!result.has(kind)) result.set(kind, new Map());
@@ -202,7 +208,7 @@ export class SessionConfig {
     if (mode && this.agent === 'hermes' &&
         activeSelectors(this.#modern.get('permission')).some(c => c.configId === 'edit_approval_policy') &&
         hermesModes.has(mode.current) && mode.options.every(o => hermesModes.has(o.id))) this.#legacy.delete('mode');
-    if (Array.isArray(state?.availableCommands)) this.#commands = choices(state.availableCommands, 'name');
+    if (Array.isArray(state?.availableCommands)) this.#commands = choices(state.availableCommands, 'name').filter(selectable);
     if (stringId(state?.currentModeId)) this.#update('mode', state.currentModeId);
     if (stringId(state?.currentModelId)) this.#update('model', state.currentModelId);
   }
@@ -248,7 +254,7 @@ export class SessionConfig {
 
   async select(kind, id, call) {
     const control = this.control(kind, id);
-    const value = control?.options.find(item => publicId(control, item.id) === id)?.id;
+    const value = control?.options.find(item => publicId(control, item.id) === id && selectable(item))?.id;
     if (value === undefined) {
       throw failure(kind === 'model' ? 'model_unavailable' : 'unsupported_capability');
     }

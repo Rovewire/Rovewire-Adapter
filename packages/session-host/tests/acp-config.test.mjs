@@ -584,3 +584,29 @@ test('lost replies invalidate only unobserved settings, and a definite rejection
   config.apply({availableCommands:[{name:'review'}]});
   assert.equal(config.snapshot.permission,'auto');
 });
+
+test('native availability survives grouped options, booleans, legacy updates and picker replacement', async () => {
+  const c = new SessionConfig('kimi-code');
+  const model = picker('model','model','local/current',['local/current']);
+  model.options.push({group:'more', disabled:true, options:[option('remote/other')]});
+  const access = {id:'autoapprove',type:'boolean',currentValue:false,selectable:false};
+  c.apply({configOptions:[model,access],availableCommands:[{name:'compact',disabled:true},{name:'help'}]});
+  assert.equal(c.snapshot.model,'local/current');
+  assert.equal(c.snapshot.models[1].selectable,false);
+  assert.equal(c.snapshot.permission,'false');
+  assert.ok(c.snapshot.permissions.every(item => item.selectable === false));
+  assert.deepEqual(c.snapshot.commands.map(item=>item.id),['help']);
+  assert.doesNotMatch(JSON.stringify(c.snapshot),/hidden|token/);
+  await assert.rejects(c.select('model','remote/other',assert.fail),{code:'model_unavailable'});
+  await assert.rejects(c.select('permission','true',assert.fail),{code:'unsupported_capability'});
+  c.apply({configOptions:[{...access,selectable:true}]});
+  const changed = await c.select('permission','true',async (_,body) => {
+    assert.equal(body.value,true);
+    return {configOptions:[{...access,selectable:true,currentValue:true}]};
+  });
+  assert.equal(changed.permission,'true');
+  const legacy = modes('default',['default','custom']);
+  legacy.availableModes[1].selectable = false;
+  c.apply({configOptions:[],modes:legacy});
+  await assert.rejects(c.select('permission','custom',assert.fail),{code:'unsupported_capability'});
+});

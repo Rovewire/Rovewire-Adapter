@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { selectable } from './controls.mjs';
 import { ZCodeRpc, Subscription, failure, nativeFailure } from './zcode-rpc.mjs';
 import {
   applyDeltas, configuration, configCommand, conversation, emitRows,
@@ -22,7 +23,7 @@ const commandName = id => id.replace(/^\//, '').toLowerCase();
 // CLI help includes forms that the app-server does not accept.
 function publishedCommands(commands, availability) {
   return commands.flatMap(item => {
-    if (!validId(item?.name) || !/^\/?[^\s/][^\s]*$/u.test(item.name)) return [];
+    if (!validId(item?.name) || !selectable(item) || !/^\/?[^\s/][^\s]*$/u.test(item.name)) return [];
     const name = commandName(item.name);
     if (item.source === 'custom') {
       // The custom resolver cannot claim reserved built-in names.
@@ -339,6 +340,7 @@ export async function connect(options) {
       .map(v => ({
         value: v.ref.providerId + '/' + v.ref.modelId, name: v.label ?? v.ref.modelId,
         description: v.description, modelDefaultThoughtLevel: v.reasoning?.defaultLevel,
+        ...(!selectable(v) && {selectable:false}),
       }));
     updateConfig();
   }

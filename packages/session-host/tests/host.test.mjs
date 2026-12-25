@@ -1880,3 +1880,31 @@ for (const scenario of ['notice','limit','first-block']) {
     assert.equal(r.native.prompts.length,1);
   });
 }
+
+test('R3 preserves native unavailability and never infers restrictions for other presets', async t => {
+  const r = rig(t);
+  r.native.initial.models[1].selectable = false;
+  r.native.initial.reasoningOptions[1].selectable = false;
+  r.native.initial.permissions[1].selectable = false;
+  r.native.initial.modes[1].selectable = false;
+  const s = await r.create();
+  const {models} = await s.call('model.list');
+  assert.equal(models[1].available,false);
+  assert.deepEqual(models[0].efforts,['low']);
+  const p = await s.call('permission.list');
+  const m = await s.call('mode.list');
+  assert.deepEqual(p.items.map(i=>i.selectable),[true,false,true]);
+  assert.deepEqual(m.items.map(i=>i.selectable),[true,false]);
+  const model = {entity_revision:(await s.state()).model.revision};
+  await s.call('model.select',{provider_id:'remote',model_id:'lab/large',scope:'session'},
+    {match:model,error:'model_unavailable'});
+  await s.call('reasoning.select',{provider_id:'local',model_id:'small',scope:'session',reasoning_effort:'high'},
+    {match:model,error:'unsupported_semantics'});
+  const match = {entity_revision:p.current.revision};
+  await s.call('permission.select',permission('all'),{match,error:'unsupported_semantics'});
+  await s.call('mode.select',{scope:'session',mode_id:'build'},
+    {match:{entity_revision:m.current.revision},error:'unsupported_semantics'});
+  assert.deepEqual(r.native.selections,[]);
+  await s.call('permission.select',permission('custom:team'),{match});
+  assert.deepEqual(r.native.selections,[['permission','custom:team']]);
+});
