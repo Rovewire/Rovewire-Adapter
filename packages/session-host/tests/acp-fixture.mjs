@@ -72,7 +72,13 @@ function handleResponse({ id, result, error:failure }) {
 function handlePrompt(blocks) {
   const text = blocks[0].text;
   if (scenario.startsWith('hermes-') && text === '/compress') {
-    chunk('Compressed: 8 → 2 messages');
+    if (scenario === 'hermes-merged') {
+      chunk('Compres');
+      chunk('sed: 8 → ');
+      update('agent_message_delta',{delta:{text:'2 messages'}});
+    } else if (scenario === 'hermes-short') chunk('Compressed: 8 → 3 messages');
+    else if (scenario === 'hermes-fallback') chunk('Compressed with fallback: 8 → 2 messages');
+    else chunk('Compressed: 8 → 2 messages');
     done();
     return;
   }

@@ -226,9 +226,11 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     } else if (!renaming && update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
       onEvent({type:'title', title:update.title});
     } else if (turn) {
-      if (turn.verifyCompression && update.sessionUpdate === 'agent_message_chunk') {
-        const complete = /Compressed: [0-9]+ → ([0-9]+) messages\b/.exec(messageText(update) ?? '');
-        if (complete) turn.compressedCount = Number(complete[1]);
+      if (turn.compressionReport !== undefined && turn.compressionReport.length < 1024 &&
+          ['agent_message_chunk','agent_message_delta'].includes(update.sessionUpdate)) {
+        // Hermes prints its own short headline. A protocol chunk can end
+        // anywhere, including inside the count or the status keyword.
+        turn.compressionReport += (messageText(update) ?? '').slice(0,1024 - turn.compressionReport.length);
       }
       // In Kimi 2.11.0 model deltas carry an ID, unlike retry notices.
       const kimi = agent === 'kimi-code' && version === '2.11.0';
@@ -346,7 +348,9 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
       if (reading.interrupted || !result || typeof result !== 'object' || Array.isArray(result) ||
           result.sessionId != null && result.sessionId !== id) throw failure('history_unavailable');
       if (replay.overflow) throw failure('payload_too_large');
-      if (compressedCount !== undefined && (!replay.summary || replay.items.length > compressedCount))
+      // A partial replay cannot establish the new transcript boundary.
+      // Accept only a marked, fully accounted-for prefix.
+      if (compressedCount !== undefined && (!replay.summary || replay.items.length !== compressedCount))
         throw failure('history_unavailable');
       return { id, history:replay.items, config:snapshot() };
     } catch (error) {
@@ -504,7 +508,7 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     if (images.length && !capabilities.images) throw failure('unsupported_capability');
     const blocks = [textBlock(text), ...images.map(({ data, mimeType }) => ({ type:'image', data, mimeType }))];
     const active = { events:new TurnEvents(onEvent), controller:new AbortController() };
-    active.verifyCompression = agent === 'hermes' && verifyCompression;
+    if (agent === 'hermes' && verifyCompression) active.compressionReport = '';
     const builtin = kimiBuiltin(agent, version, config.snapshot, text);
     if (builtin === 'compact') active.compaction = kimiCompaction();
     else if (agent === 'kimi-code' && compact) throw failure('stale_revision');
@@ -527,11 +531,12 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     try {
       const result = await call('session/prompt', { sessionId, prompt:blocks }, { timeoutMs:0, onDispatch });
       if (!stringId(result?.stopReason)) throw failure('outcome_unknown');
-      if (active.compressedCount && result.stopReason === 'end_turn') {
+      const report = /Compressed(?: with fallback)?: [0-9]+ → ([0-9]+) messages\b/.exec(active.compressionReport ?? '');
+      if (report && result.stopReason === 'end_turn') {
         // Capture exactly the newly summarized transcript on the same live
         // connection. A later external append must not become part of it.
         try {
-          const loaded = await loadHistory(sessionId,{compressedCount:active.compressedCount, signal:cancel});
+          const loaded = await loadHistory(sessionId,{compressedCount:Number(report[1]), signal:cancel});
           onEvent({type:'config',config:loaded.config});
           return {stopReason:'end_turn',replay:'local',compressed:loaded.history};
         } catch { throw failure('outcome_unknown'); }
