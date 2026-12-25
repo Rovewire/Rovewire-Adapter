@@ -17,19 +17,28 @@ networking, no saved login and one installation per run.
 
 | Script | Evidence to record |
 | --- | --- |
-| `native.real.mjs <agent-id> <absolute-entry>` | Direct driver and installed agent with a simulated provider. Record actual controls, tool results and any release, resume or fork exercised. This path bypasses managed installation qualification. |
-| `gateway-agent.real.mjs` | Gateway registration, packaged adapter and installed agent. The signed-out Qoder and Cursor cases stop at `authentication_required`. Record authenticated turns for those cases as `NOT RUN`. |
-| `gateway.real.mjs` | Dedicated Kimi Code scenario with a simulated provider. Check native presets, a stale answer followed by the exact selected option, tool effects, history, receipt lookup, writer exit and downgrade to read-only. |
+| `native.real.mjs <agent-id> <absolute-entry>` | Qualifies the selected installation and exercises the driver directly. Record both versions, actual controls, tool results and any release, resume or fork. This does not check the packaged adapter or Gateway. |
+| `gateway-agent.real.mjs` | Gateway registration, packaged adapter and installed agent. Signed-out Qoder and Cursor stop at `authentication_required`. Record authenticated turns for those cases as `NOT RUN`. |
+| `gateway-import.real.mjs` | Native discovery, read-only import without a model request, continuation and reconciliation after an external message. |
+| `gateway-commands.real.mjs` | Native compaction through both command and context requests, then a follow-up message. Record whether the agent generated a summary. |
+| `gateway-goal.real.mjs` | ZCode v4 stored goal and independent verification using the managed package. |
+| `gateway.real.mjs` | Kimi Code presets, stale and current approval answers, tool effects, history, receipt lookup, writer exit and downgrade to read-only. |
+| `gateway-background.real.mjs` | Kimi Code background questions that remain answerable across turns. |
 
-Use absolute paths for the Gateway scripts. Set `ROVEWIRE_GATEWAY_BIN` to
-the paired Gateway and `ROVEWIRE_AGENT_ZIP` to a specific archive, or omit
-the ZIP to let the harness pack the current sources. Record which it used.
+Use the [per-agent setup](../packages/session-host/README.md#development-checks)
+to choose an installation kind, package root and supported scenarios. Run
+the Gateway checks in an isolated Linux environment outside any checkout.
+Use absolute paths. Set `ROVEWIRE_GATEWAY_BIN` to the paired Gateway and
+`ROVEWIRE_AGENT_ZIP` to a specific archive. If both archive variables are
+unset, the harness packs the current sources. Record which it used.
 
-- For `gateway-agent.real.mjs` set `ROVEWIRE_AGENT`, `ROVEWIRE_AGENT_ENTRY`
+- For the general Gateway scripts set `ROVEWIRE_AGENT`, `ROVEWIRE_AGENT_ENTRY`
   and `ROVEWIRE_AGENT_KIND`, plus `ROVEWIRE_AGENT_ROOT` for package entries.
-- For `gateway.real.mjs` point `ROVEWIRE_KIMI_ENTRY` at the Kimi Code
-  `dist/main.mjs` required by the script. Run from a disposable directory
-  outside any checkout.
+  Set `ROVEWIRE_AGENT_EXTENDED=1` for draft recovery, cancellation and
+  supported image and fork checks in `gateway-agent.real.mjs`.
+- For `gateway.real.mjs` and `gateway-background.real.mjs` point
+  `ROVEWIRE_KIMI_ENTRY` at Kimi Code's `dist/main.mjs`. These tests also
+  accept `ROVEWIRE_KIMI_ZIP` when `ROVEWIRE_AGENT_ZIP` is unset.
 
 ## Pi, DSH and Codex
 
