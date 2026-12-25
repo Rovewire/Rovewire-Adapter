@@ -3,10 +3,30 @@ import { isAbsolute } from 'node:path';
 
 const maxFrame = 8 * 1024 * 1024;
 const maxImageFrame = 24 * 1024 * 1024;
+// A replay notification carries one content block. Even a 6 MiB image
+// fills maxFrame in base64 before the JSON envelope is added.
+const maxReplayImage = 8 * 1024 * 1024;
+const maxReplayEnvelope = 64 * 1024;
+const maxReplayFrame = 4 * Math.ceil(maxReplayImage / 3) + maxReplayEnvelope;
+const replayMessages = new Set(['user_message_chunk','agent_message_chunk','user_message_delta','agent_message_delta']);
 const maxPending = 64;
 const maxReverse = 16;
 const failure = code => Object.assign(new Error(code), { code });
 const validId = id => Number.isSafeInteger(id) || (typeof id === 'string' && id.length <= 256);
+
+function isReplayImage(msg, length) {
+  const update = msg.params?.update;
+  const content = update?.content;
+  if (msg.method !== 'session/update' || Object.hasOwn(msg, 'id') ||
+      typeof msg.params?.sessionId !== 'string' || !replayMessages.has(update?.sessionUpdate) ||
+      content?.type !== 'image' || typeof content.mimeType !== 'string' || !content.mimeType.startsWith('image/')) return false;
+  const { data } = content;
+  if (typeof data !== 'string' || data.length % 4 || length - data.length > maxReplayEnvelope) return false;
+  // Count decoded bytes without allocating a second copy of the image.
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return data.length / 4 * 3 - padding <= maxReplayImage &&
+    !/[^A-Za-z0-9+/]/.test(data.slice(0, data.length - padding));
+}
 
 // The root can exit before its final stdout read, or a descendant can keep the
 // pipe open indefinitely. Stop sending on exit, then give the reader a bounded
@@ -88,6 +108,7 @@ export class StdioRpc {
   #decoder = new TextDecoder('utf-8', { fatal: true });
   #partial = Buffer.alloc(0);
   #length = 0;
+  #frameSequence = 0;
   #io;
   #notify;
   #request;
@@ -107,7 +128,7 @@ export class StdioRpc {
         catch { this.#io.stop('invalid_response'); }
       },
       onStop:code => {
-        for (const finish of this.#pending.values()) finish(failure(code));
+        for (const { finish } of this.#pending.values()) finish(failure(code));
         for (const controller of this.#reverse.values()) controller.abort();
         this.#reverse.clear();
         this.#partial = Buffer.alloc(0);
@@ -117,14 +138,26 @@ export class StdioRpc {
     this.exited = this.#io.exited;
   }
 
+  // A load must have been dispatched before the first byte of this line
+  // and still be pending at its delimiter. A later load cannot adopt it.
+  #loading(sessionId) {
+    for (const [id, pending] of this.#pending) {
+      if (id > this.#frameSequence) break;
+      if (pending.load && (sessionId === undefined || pending.load === sessionId)) return true;
+    }
+    return false;
+  }
+
   #read(chunk) {
     for (let offset = 0; offset < chunk.length && !this.#io.closed;) {
+      if (!this.#length) this.#frameSequence = this.#sequence;
       const end = chunk.indexOf(10, offset);
       const size = (end < 0 ? chunk.length : end) - offset;
       const length = this.#length + size;
-      if (length > maxFrame) throw failure('payload_too_large');
+      const limit = length > maxFrame && this.#loading() ? maxReplayFrame : maxFrame;
+      if (length > limit) throw failure('payload_too_large');
       if (length > this.#partial.length) {
-        const next = Buffer.allocUnsafe(Math.max(length, 4096, this.#partial.length * 2));
+        const next = Buffer.allocUnsafe(Math.min(limit, Math.max(length, 4096, this.#partial.length * 2)));
         this.#partial.copy(next, 0, 0, this.#length);
         this.#partial = next;
       }
@@ -136,12 +169,20 @@ export class StdioRpc {
       const text = this.#decoder.decode(this.#partial.subarray(0, length));
       this.#length = 0;
       if (this.#partial.length > 65536) this.#partial = Buffer.alloc(0);
-      if (text !== '\r') this.#receive(JSON.parse(text));
+      // Only the base64 string can span this entire region. Bound JSON
+      // object/array expansion before parsing, allowing JSON escapes here.
+      if (length > maxFrame && /[^A-Za-z0-9+/=\\]/.test(text.slice(maxReplayEnvelope, -maxReplayEnvelope))) {
+        throw failure('invalid_response');
+      }
+      if (text !== '\r') this.#receive(JSON.parse(text), length);
     }
   }
 
-  #receive(msg) {
+  #receive(msg, length) {
     if (!msg || msg.jsonrpc !== '2.0' || Array.isArray(msg)) throw failure('invalid_response');
+    if (length > maxFrame && (!isReplayImage(msg, length) || !this.#loading(msg.params.sessionId))) {
+      throw failure('invalid_response');
+    }
     if (typeof msg.method === 'string') {
       if (Object.hasOwn(msg, 'result') || Object.hasOwn(msg, 'error')) throw failure('invalid_response');
       if (!Object.hasOwn(msg, 'id')) {
@@ -166,7 +207,7 @@ export class StdioRpc {
     }
     if (!validId(msg.id) || Object.hasOwn(msg, 'result') === Object.hasOwn(msg, 'error') ||
         (Object.hasOwn(msg, 'error') && !Number.isInteger(msg.error?.code))) throw failure('invalid_response');
-    const complete = this.#pending.get(msg.id);
+    const complete = this.#pending.get(msg.id)?.finish;
     // A timed-out request may still receive one late reply. IDs are never reused.
     if (complete) complete(msg.error ? remoteError(msg.error) : null, msg.result);
   }
@@ -204,6 +245,10 @@ export class StdioRpc {
     return new Promise((resolve, reject) => {
       this.#child.stdin.write(line, err => err ? reject(failure('unavailable')) : resolve());
       // A false return still enqueued the frame. A later error is ambiguous.
+      if (message.method === 'session/load' && typeof message.params?.sessionId === 'string') {
+        const pending = this.#pending.get(message.id);
+        if (pending) pending.load = message.params.sessionId;
+      }
       onDispatch?.();
     });
   }
@@ -220,6 +265,8 @@ export class StdioRpc {
         if (!this.#pending.delete(id)) return;
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
+        // Release a stalled oversized line as soon as its last load expires.
+        if (this.#length > maxFrame && !this.#io.closed && !this.#loading()) this.#io.stop('invalid_response');
         if (error) return reject(error);
         // Commit synchronous state in wire order. The next frame in this
         // chunk may supersede the result before an await can resume.
@@ -229,7 +276,7 @@ export class StdioRpc {
       };
       const abort = () => finish(failure('cancelled'));
       const timer = timeoutMs ? setTimeout(() => finish(failure('timeout')), timeoutMs).unref() : undefined;
-      this.#pending.set(id, finish);
+      this.#pending.set(id, { finish });
       signal?.addEventListener('abort', abort, { once: true });
       this.#send({ id, method, params }, onDispatch).catch(finish);
     });
