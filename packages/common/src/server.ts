@@ -86,8 +86,11 @@ export function serve(host: Connector, token: string, port: number, media = fals
   const server = createServer({ allowHalfOpen: true }, socket => {
     const controller = new AbortController();
     sockets.set(socket, controller);
-    let timer = setTimeout(() => socket.destroy(), 35000);
-    socket.on('error', () => socket.destroy());
+    // Expiry must be visible before the next pending native operation can
+    // dispatch. The socket close event is delivered on a later event turn.
+    const expire = () => { controller.abort(); socket.destroy(); };
+    let timer = setTimeout(expire, 35000);
+    socket.on('error', expire);
     socket.once('close', () => {
       clearTimeout(timer);
       sockets.delete(socket);
@@ -102,7 +105,7 @@ export function serve(host: Connector, token: string, port: number, media = fals
     })
       .then(value => dispatch(host, secret, value, controller.signal, () => {
         clearTimeout(timer);
-        timer = setTimeout(() => socket.destroy(), 100000);
+        timer = setTimeout(expire, 100000);
       }))
       .then(body => {
         if (socket.destroyed) return;

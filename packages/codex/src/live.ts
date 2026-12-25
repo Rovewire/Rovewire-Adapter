@@ -18,11 +18,12 @@ export class Feed{
   private generation=0;
   get revision(){return this.generation}
   private changed(){this.generation++;for(const notify of this.wake)notify()}
-  wait(timeout:number){
-    if(this.wake.size>=16)return Promise.resolve();
+  wait(timeout:number,signal?:AbortSignal){
+    if(this.wake.size>=16||signal?.aborted)return Promise.resolve();
     return new Promise<void>(resolve=>{
-      const end=()=>{clearTimeout(timer);this.wake.delete(end);resolve()};
+      const end=()=>{clearTimeout(timer);signal?.removeEventListener('abort',end);this.wake.delete(end);resolve()};
       const timer=setTimeout(end,Math.min(timeout,25000));this.wake.add(end);
+      signal?.addEventListener('abort',end,{once:true});
     });
   }
   close(){this.cards.close();this.windows.delete(this.writer.key);this.tools.clear();this.changed()}

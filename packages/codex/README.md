@@ -15,7 +15,13 @@ In a shared installation the desktop client and the connector use separate conne
 - **Steer** calls `turn/steer` with the observed turn ID. Native Codex incorporates the input at its next opportunity in this turn.
 - **Queue** checks the turn, attempt and queue revision, then calls `thread/queue/add`. Native Codex owns dispatch after the active turn. Both clients can see the same native queue. The adapter supports text edits and removal. There is no atomic promotion to steering. Native queue mutations lack an atomic compare-and-swap across clients, so concurrent modifications can still race the final check.
 
-A progressing transcript does not invalidate either operation by itself. A new turn requires the matching history head. Neither a busy thread nor a shared connection grants permission to cancel a desktop turn or answer its approvals. Releasing a shared writer closes only the connector relay. The owning desktop client controls server lifetime. Fork, revert and automatic detection of unrelated external writers remain unavailable.
+A progressing transcript does not invalidate either operation by itself. A new turn requires the matching history head. Neither a busy thread nor a shared connection grants permission to cancel a desktop turn or answer its approvals. Releasing a shared writer closes only the connector relay. The owning desktop client controls server lifetime. A fork uses the last completed turn and a separate writer. It leaves the source and any active turn untouched. Revert remains unavailable.
+
+## Session settings and recovery
+
+Select a model before choosing its reasoning effort. Both settings and a native permission profile can be applied to the next turn together. Changing the model clears an earlier effort. Read the state again after starting the turn to see which settings Codex applied. Codex supplies the selectable profiles and enforces them.
+
+A state wait returns immediately when the revision has changed, the writer is idle, or a blocking prompt needs attention. A cold submit may need to read the full native history. The local transport gives it the same startup window as a session bind. If that window expires before submission, the connector records a timeout without starting a turn. If the native submission was sent and the reply was lost, look up the original request before deciding how to proceed. Never send a second copy on an uncertain outcome.
 
 ## Isolated shared-server lab
 

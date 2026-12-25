@@ -26,6 +26,11 @@ const domains=new Map<string,{reader:Reader;pool:Pool;feeds:Map<Writer,Feed>}>()
 const windows=new Windows();
 const DEFAULT_FORK_TITLE='未命名会话';
 const DRAIN_WAIT=6000;
+// Only check before dispatch. After a native mutation was sent its journal
+// outcome must be preserved even when the requesting connection has gone.
+function checkDeadline(signal?:AbortSignal){
+  if(signal?.aborted)throw new Rejection('timeout');
+}
 // Writer.release allows 3s for a graceful exit and then up to 2s after a
 // forced drain. Wait slightly longer than that before giving up on its exit.
 function exitWithin(exited:Promise<void>,ms:number){
@@ -66,7 +71,16 @@ export class Host{
         'permission.select','changes.summary','changes.diff'],content:['text','image'],
       features:{'message.submit':submit,'queue.update':{modes:['edit','remove']},'model.select':settings,'reasoning.select':settings,'permission.select':settings}});
   }
-  async exchange(peer:string,input:unknown){
+  async close(){
+    // The shared app-server belongs to its desktop. Only retire our own
+    // idle writers and relays, including one already in its cooldown drain.
+    const writers=[...this.domain.pool.members.values()].filter(w=>w.idle||w.draining);
+    await Promise.all([this.domain.reader.close(),...writers.map(async w=>{
+      const exited=w.draining?await exitWithin(w.rpc.exited,DRAIN_WAIT):await w.release();
+      if(!exited)throw new Rejection('release_pending');
+    })]);
+  }
+  async exchange(peer:string,input:unknown,signal?:AbortSignal){
     const x=exchange(input);
     return respond(x,async()=>{
       const {op,body}=x;
@@ -82,7 +96,7 @@ export class Host{
       if(x.if_match&&x.if_match.profile_epoch!==this.capabilities.profile_epoch)throw new Rejection('stale_revision');
       const write=isWrite(op);
       if(this.inconsistent&&write)throw new Rejection('catalog_inconsistent');
-      const run=()=>this.run(peer,x,write);
+      const run=()=>this.run(peer,x,write,signal);
       return write?this.journal.execute(peer,x,run):run();
     });
   }
@@ -175,7 +189,7 @@ export class Host{
     }
     return sessions;
   }
-  private async open(peer:string,key:string,root:string,x:LocalExchange,prior?:Native){
+  private async open(peer:string,key:string,root:string,x:LocalExchange,signal?:AbortSignal,prior?:Native){
     const {pool,feeds}=this.domain;
     let feed:Feed;
     const create=()=>new Rpc(this.install,(method,p,id)=>{
@@ -188,7 +202,9 @@ export class Host{
       feed=new Feed(w,windows,!!this.install.sharedEndpoint);feeds.set(w,feed);w.owner=peer;
       const register=!prior&&this.config.register_projects===true;
       await (w.rpc as Rpc).initialize(true);
+      checkDeadline(signal);
       const projectId=register?await ensureProject(w.rpc as Rpc,root):undefined;
+      if(register)checkDeadline(signal);
       const info=w.info=prior?await w.rpc.call('thread/resume',{threadId:key}):
         await w.rpc.call('thread/start',{cwd:root,threadSource:'user',ephemeral:false,...(projectId?{projectId}:{}),
           ...(x.body.provider_id?{modelProvider:x.body.provider_id}:{}),...(x.body.model_id?{model:x.body.model_id}:{})});
@@ -199,6 +215,7 @@ export class Host{
     const cleanup=(w:Writer)=>{feeds.get(w)?.close();feeds.delete(w)};
     let w:Writer|undefined;
     for(let attempt=0;!w;attempt++){
+      checkDeadline(signal);
       try{w=await pool.acquire(key,create,start,cleanup)}
       catch(error){
         if(attempt>0||!(error instanceof Rejection)||error.message!=='release_pending')throw error;
@@ -215,7 +232,8 @@ export class Host{
     if(w.owner!==peer)throw new Rejection('session_busy');
     return w;
   }
-  private async run(peer:string,x:LocalExchange,write:boolean):Promise<Native>{
+  private async run(peer:string,x:LocalExchange,write:boolean,signal?:AbortSignal):Promise<Native>{
+    checkDeadline(signal);
     const {op,body,target}=x;
     const {reader,pool,feeds}=this.domain;
     if(op.startsWith('catalog.')){
@@ -231,7 +249,7 @@ export class Host{
     if(op==='session.create'||op==='session.bind'){
       const create=op==='session.create',mode=create?'continue':body.mode;
       if(mode==='continue'&&!space.write.includes(peer)||create&&!space.create.includes(peer))throw new Rejection('grant_denied');
-      const thread=create?(await this.open(peer,alias(peer,x.request_id),space.root,x)).info.thread:
+      const thread=create?(await this.open(peer,alias(peer,x.request_id),space.root,x,signal)).info.thread:
         (await this.catalog(peer)).find(v=>v.session.native_handle===body.native_handle&&v.session.workspace_id===ws)?.thread;
       if(!thread)throw new Rejection('not_found');
       const id=thread.id, native=handle(this.config.host,ws,id);
@@ -278,6 +296,7 @@ export class Host{
       try{source=(await reader.call('thread/read',{threadId:sourceId,includeTurns:false})).thread}catch{}
       const inherited=sourceTitle(source);
       let forkFeed:Feed;
+      checkDeadline(signal);
       const writer=await pool.acquire(alias('fork',peer,x.request_id),()=>new Rpc(this.install,(method,p,id)=>{
         if(this.install.sharedEndpoint&&id!==undefined&&(!forkFeed.writer.active||
             p.threadId!==forkFeed.writer.key||!p.turnId||p.turnId!==forkFeed.writer.turn))return;
@@ -285,6 +304,7 @@ export class Host{
       }),async w=>{
         forkFeed=new Feed(w,windows,!!this.install.sharedEndpoint);feeds.set(w,forkFeed);w.owner=peer;
         await (w.rpc as Rpc).initialize(true);
+        checkDeadline(signal);
         const info=w.info=await (w.rpc as Rpc).call('thread/fork',{threadId:sourceId,lastTurnId:anchor.id,ephemeral:false,excludeTurns:true});
         if(typeof info?.thread?.id!=='string'||!info.thread.id||info.thread.id===sourceId||!samePath(info.thread.cwd,space.root))
           throw new Rejection('outcome_unknown');
@@ -309,7 +329,7 @@ export class Host{
         manifest:this.capabilities,view_id:alias(native,peer),persisted:true,head:head(items),parent_session_id:sourceId};
     }
     if(op==='state.wait'){
-      const read=()=>this.run(peer,{...x,op:'state.read'},false);
+      const read=()=>this.run(peer,{...x,op:'state.read'},false,signal);
       const deadline=performance.now()+Math.min(Number(body.timeout_ms),25000);
       const prior=pool.members.get(id);
       const events=prior&&feeds.get(prior);
@@ -322,7 +342,7 @@ export class Host{
           state.pending_interactions_summary.blocking)return state;
       const remaining=deadline-performance.now();
       if(remaining<=0)return state;
-      if(events.revision===revision)await events.wait(remaining);
+      if(events.revision===revision)await events.wait(remaining,signal);
       return read();
     }
     const w=pool.members.get(id);
@@ -359,7 +379,7 @@ export class Host{
       const pending=feed?.cards.list()??[];
       return windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle();
     }
-    if(op==='live.pull')return windows.current(id)?.wait(body)??{rebaseline_required:true,reason:'turn_ended'};
+    if(op==='live.pull')return windows.current(id)?.wait(body,signal)??{rebaseline_required:true,reason:'turn_ended'};
     if(op.startsWith('changes.'))return (feed?.changes??new Changes()).read(x);
     const fresh=w&&!this.journal.get('persisted',id)&&!w.info.thread?.turns?.length&&!w.attempt;
     const t=fresh?w.info.thread:(await reader.call('thread/read',{threadId:id,includeTurns:false})).thread;
@@ -374,6 +394,7 @@ export class Host{
     // A stream can advance between keystrokes. Pin both operations to the
     // active attempt. Starting a new turn still requires the exact history.
     if(!duringTurn&&x.if_match?.head&&current!==x.if_match.head)throw new Rejection('stale_revision');
+    checkDeadline(signal);
     const settings=this.journal.get(...key);
     // A read from another binding cannot discard the writer's pending choices.
     if(write&&settings?.peer&&(settings.peer!==peer||settings.head!==current||settings.epoch!==this.capabilities.profile_epoch)){
@@ -413,6 +434,7 @@ export class Host{
       const intended=settings?.params?.model??observed.model_id;
       if(body.scope!=='session'||op==='reasoning.select'&&body.model_id!==intended)throw new Rejection('unsupported_semantics');
       const selected=op==='permission.select'?await namedProfile(reader,body.selection as Native):await models(reader,x,t.modelProvider);
+      checkDeadline(signal);
       const params:Native={...settings?.params,...selected};
       if(op==='model.select'&&params.model!==intended)delete params.effort;
       this.journal.put({peer,head:current,epoch:this.capabilities.profile_epoch,params},...key);
@@ -428,10 +450,11 @@ export class Host{
         if(part.type!=='text')throw new Rejection('unsupported_semantics');
         return {type:'text',text:part.text,text_elements:[]};
       });
-      const writer=await this.open(peer,id,space.root,x,t);
+      const writer=await this.open(peer,id,space.root,x,signal,t);
       return writer.write(async()=>{
         const latest=await readQueue(writer.rpc,id);
         if(latest.queue_revision!==queue.queue_revision)throw new Rejection('stale_revision');
+        checkDeadline(signal);
         const result=await writer.rpc.call(body.action==='remove'?'thread/queue/delete':'thread/queue/update',
           {threadId:id,queuedSubmissionId:body.item_id,...(input?{input}:{})});
         if(body.action==='remove'&&!result.deleted)throw new Rejection('stale_revision');
@@ -449,21 +472,23 @@ export class Host{
     if(duringTurn&&shared&&(shared.turn_id!==x.if_match?.turn_id||shared.active_attempt_id!==x.if_match?.attempt_id))
       throw new Rejection('stale_revision');
     if(body.mode==='steer'){
-      const writer=shared?await this.open(peer,id,space.root,x,t):active(w,peer,x);
+      const writer=shared?await this.open(peer,id,space.root,x,signal,t):active(w,peer,x);
       const turn=shared?.turn_id??writer.turn;
       const attempt=shared?.active_attempt_id??writer.attempt;
+      checkDeadline(signal);
       await writer.write(()=>writer.rpc.call('turn/steer',{threadId:id,expectedTurnId:turn,
         clientUserMessageId:body.client_message_id,input}));
       return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:attempt,turn_id:turn}),
         placement:'next_step',persistence:'ephemeral'};
     }
     if(body.mode==='queue'){
-      const writer=shared?await this.open(peer,id,space.root,x,t):active(w,peer,x);
+      const writer=shared?await this.open(peer,id,space.root,x,signal,t):active(w,peer,x);
       return writer.write(async()=>{
         const queue=await readQueue(w?.rpc??reader,id);
         if(queue.queue_revision!==x.if_match?.queue_revision)throw new Rejection('stale_revision');
         const now=await nativeTurn(writer.rpc,id);
         if(!now||now.turn_id!==x.if_match?.turn_id)throw new Rejection('stale_revision');
+        checkDeadline(signal);
         const result=await writer.rpc.call('thread/queue/add',{threadId:id,input,clientUserMessageId:body.client_message_id});
         return {receipt:receipt(x,'queued',{client_message_id:body.client_message_id}),
           queue_id:result.queuedSubmission.id,placement:'next_turn',persistence:'durable'};
@@ -471,7 +496,7 @@ export class Host{
     }
     if(body.mode!=='start'||w?.active)throw new Rejection('session_busy');
     if(this.install.sharedEndpoint&&t.status?.type==='active'&&!w?.active)throw new Rejection('external_locked');
-    const writer=await this.open(peer,id,space.root,x,t);
+    const writer=await this.open(peer,id,space.root,x,signal,t);
     return writer.write(async()=>{
       if(writer.active||!fresh&&head(await history(reader,id))!==current)throw new Rejection('stale_revision');
       if(!fresh){
@@ -483,6 +508,7 @@ export class Host{
         const {thread}=await reader.call('thread/read',{threadId:id,includeTurns:false});
         if(thread.status?.type==='active')throw new Rejection('external_locked');
       }
+      checkDeadline(signal);
       const window=windows.reserve(id,()=>new TurnWindow(x.request_id,x.request_id));
       writer.attempt=x.request_id;writer.active=true;
       try{

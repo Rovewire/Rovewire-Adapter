@@ -180,20 +180,13 @@ async function start(c, instanceId, verify) {
     verify();
     const installation=await qualify(exe,native(codexHome),c.state_dir);
     const host = new Host(installation,config);
-    const server = serve({exchange(...args){verify(args[1]);return host.exchange(...args);}},token,c.listen.port);
+    const server = serve({exchange(...args){verify(args[1]);return host.exchange(...args);},close:()=>host.close()},token,c.listen.port);
     await once(server,'listening');
     return {version:installation.version,port:server.address().port,
       inventory:()=>host.inventory(),
       busy:()=>[...host.domain.pool.members.values()].some(w=>!w.idle),
       update:g=>{config.workspaces=table(g);},
-      async stop(){
-        await Promise.all([...host.domain.pool.members.values()].map(async w=>{
-          if(!w.draining)await w.release();
-          await w.rpc.exited;
-        }));
-        await host.domain.reader.close();
-        await new Promise(resolve=>server.close(resolve));
-      }};
+      stop:()=>server.shutdown()};
   }
   const { qualify,checkLogin } = await import('./dist/installation.js');
   const { Host } = await import('./dist/host.js');

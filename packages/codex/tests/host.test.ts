@@ -4,6 +4,9 @@ import {mkdirSync,mkdtempSync,rmSync,writeFileSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {connect} from 'node:net';
+import {once} from 'node:events';
+import {serve} from '../src/server.js';
 import {alias,Rejection} from '@rovewire-labs/common/session-exchange';
 import {validReply} from '@rovewire-labs/common/manifest';
 import {Host} from '../src/host.js';
@@ -479,4 +482,75 @@ test('state.wait observes changes, idle and input before subscribing, then refre
   assert.equal(done.reason,'changed');
   assert.equal(done.state,'idle');
   assert.equal(done.controls.can_cancel,false);
+});
+
+test('a cold submit gets the session deadline but cannot start a turn after expiry',{timeout:10000},async t=>{
+  const world=new FakeService('');
+  const env=setup(world);
+  const token='b'.repeat(64);
+  const made=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+  const id=made.result.session_id;
+  const target={session_id:'s',binding_id:'b'};
+  const route={session:made.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'};
+  const state=await call(env,{target,route},'state.read');
+  world.pool.members.get(id)!.attempt='previous';
+  const request={method:'host_exchange',revision:3,request_id:randomUUID(),op:'message.submit',target,route,
+    if_match:{profile_epoch:env.host.capabilities.profile_epoch,head:state.result.head},
+    body:{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:'expired draft'}]}};
+  const original=world.channelCall.bind(world);
+  let entered!:()=>void,proceed!:()=>void,done!:(value:Native)=>void;
+  const checking=new Promise<void>(r=>{entered=r});
+  const gate=new Promise<void>(r=>{proceed=r});
+  const settled=new Promise<Native>(r=>{done=r});
+  world.channelCall=async(method,params)=>{
+    if(method==='thread/queue/list'){entered();await gate}
+    return original(method,params);
+  };
+  let signal:AbortSignal|undefined;
+  const server=serve({
+    async exchange(p,x,s){signal=s;const result=await env.host.exchange(p,x,s);done(result);return result},
+    async close(){},
+  },token,0);
+  t.after(async()=>{
+    proceed();await server.shutdown();
+    for(const w of world.pool.members.values()){w.closed=true;w.refresh();env.host.domain.feeds.get(w)?.close()}
+    disposeLockProbes();closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true});
+  });
+  await once(server,'listening');
+  const address=server.address();
+  assert.ok(address&&typeof address!=='string');
+  t.mock.timers.enable({apis:['setTimeout']});
+  const socket=connect(address.port,'127.0.0.1');
+  socket.on('error',()=>socket.destroy());
+  const message=Buffer.from(JSON.stringify({revision:3,command:{op:'host_exchange',exchange:request},peer,token}));
+  const length=Buffer.alloc(4);length.writeUInt32BE(message.length);
+  socket.end(Buffer.concat([length,message]));
+  await checking;
+  assert.ok(signal);
+  t.mock.timers.tick(35000);
+  assert.equal(signal.aborted,false);
+  t.mock.timers.tick(65000);
+  assert.ok(signal.aborted);
+  proceed();
+  const failed=await settled;
+  assert.equal(failed.error?.code,'timeout');
+  assert.equal(failed.error.effect,'none');
+  assert.equal(world.turnsStarted,0);
+  const replay:Native=await env.host.exchange(peer,request);
+  assert.deepEqual(replay,failed);
+  assert.equal(world.turnsStarted,0);
+
+  // Losing the connection after turn/start was sent has a different outcome.
+  const controller=new AbortController();
+  const sent={...request,request_id:randomUUID(),body:{...request.body,client_message_id:randomUUID()}};
+  world.channelCall=async(method,params)=>{
+    const result=await original(method,params);
+    if(method==='turn/start')controller.abort();
+    return result;
+  };
+  const accepted:Native=await env.host.exchange(peer,sent,controller.signal);
+  assert.ok(controller.signal.aborted);
+  assert.equal(accepted.result.receipt.state,'accepted');
+  assert.deepEqual(await env.host.exchange(peer,sent),accepted);
+  assert.equal(world.turnsStarted,1);
 });
