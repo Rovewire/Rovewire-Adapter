@@ -24,22 +24,23 @@ import { GatewayTransport } from '@rovewire-labs/common/gateway-transport';
 import { validRequest } from '@rovewire-labs/common/manifest';
 ```
 
-The root exports the same API as the eight subpaths `gateway-transport`,
-`gateway-wire`, `json`, `manifest`, `session-exchange`, `live-window`, `launch-contract` and
-`contract-data`.
+The root exports the same API as the nine subpaths `gateway-transport`,
+`gateway-wire`, `json`, `manifest`, `session-exchange`, `live-window`, `launch-contract`,
+`workspace` and `contract-data`. Hosts can import `journal` and `server` separately.
+The journal uses the built-in SQLite module.
 
 ## Integration archive
 
 From a clean repository checkout, run `node scripts/build-integration.mjs`.
-The build uses Git, Node and npm. It verifies the frozen catalog, all five
+The build uses Git, Node and npm. It verifies the frozen catalog, all 15
 discovery rules and all entry points from a fresh extraction with
 filesystem reads restricted to that extraction. The ZIP and its SHA-256 sidecar
 are written to `dist/` at the repository root.
 
 ```sh
 cd dist
-sha256sum -c rovewire-integration-v0.0.1.zip.sha256
-unzip rovewire-integration-v0.0.1.zip -d integration
+sha256sum -c rovewire-integration-v*.zip.sha256
+unzip rovewire-integration-v*.zip -d integration
 ```
 
 Keep the extracted common directory intact. Load `common/dist/index.js` by file

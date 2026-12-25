@@ -68,10 +68,36 @@ test('full replacement and revocation require the next safe revision', () => {
   assert.ok(!validHostUpdateGrantsReply(request));
 });
 
-test('WSL share is workspace-only, other UNC and traversal stay denied',()=>{
+test('a WSL share cannot hold state or bypass normal path checks',()=>{
   const path='\\\\wsl.localhost\\Ubuntu\\home\\developer\\project';
   assert.ok(validLaunchContract({...launch,workspaces:[{...grant,path}]}));
   assert.ok(!validLaunchContract({...launch,state_dir:path}));
-  for(const bad of [path.replace('localhost','invalid'),path+'\\..',path+'\\NUL',path+'\\a:b'])
+  for(const bad of [path.replace('localhost','invalid@host'),path+'\\..',path+'\\NUL',path+'\\a:b'])
     assert.ok(!validHostUpdateGrantsRequest({...request,workspaces:[{...grant,path:bad}]}));
+});
+
+test('all packaged session agents are eligible, a lookalike package is not', () => {
+  for (const agent_id of common.sessionAgents) {
+    assert.ok(validLaunchContract({...launch, agent_id}));
+    assert.ok(!validLaunchContract({...launch, agent_id:agent_id + '-other'}));
+  }
+});
+
+test('explicit UNC projects and installations never move local secrets onto a share', () => {
+  for (const path of ['\\\\nas\\studio\\project', '\\\\wsl.localhost\\Ubuntu\\home\\owner\\project',
+    '\\\\wsl$\\Ubuntu\\home\\owner\\project', '\\\\?\\UNC\\nas\\studio\\project']) {
+    const workspaces = [{...grant, path}];
+    assert.ok(validLaunchContract({...launch, workspaces, installation:{
+      kind:'npm', entry_path:path + '\\cli.js', package_root:path,
+    }}));
+    assert.ok(validHostUpdateGrantsRequest({...request, workspaces}));
+    for (const field of ['token_file','state_dir','control_pipe'])
+      assert.ok(!validLaunchContract({...launch, [field]:path}));
+  }
+  for (const path of ['\\\\nas\\share', '\\\\nas\\share\\..\\folder', '\\\\server\\pipe\\x',
+    '\\\\server\\IPC$\\x', '\\\\.\\GLOBALROOT\\x', '\\\\?\\GLOBALROOT\\x', '\\\\server\\private\\x:ads',
+    '\\\\server\\dir\\aux.txt','\\\\server\\dir\\folder.','\\\\server\\dir\\foo\\..\\bar']) {
+    assert.ok(!validHostUpdateGrantsRequest({...request, workspaces:[{...grant,path}]}));
+    assert.ok(!validLaunchContract({...launch, installation:{...launch.installation,entry_path:path}}));
+  }
 });

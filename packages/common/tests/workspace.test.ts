@@ -1,0 +1,29 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { localPath, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
+
+test('network histories require an existing exact project before any filesystem lookup', () => {
+  const root = '\\\\nas\\work\\my project';
+  assert.equal(selectedPath(root,true),root);
+  assert.equal(localPath(root,true),undefined);
+  assert.equal(localPath(root,true,[root.toUpperCase()]),root);
+  assert.equal(localPath(root + '\\other',true,[root]),undefined);
+  assert.equal(localPath(root.replace('nas','other'),true,[root]),undefined);
+  assert.equal(localPath('\\\\?\\UNC\\nas\\work\\my project',true,[root]),root);
+  assert.equal(localPath('\\\\wsl$\\Ubuntu\\mnt\\c\\dev',true),'c:\\dev');
+  assert.equal(localPath('\\\\wsl.localhost\\Ubuntu\\home\\owner\\p',true),'\\\\wsl.localhost\\Ubuntu\\home\\owner\\p');
+  assert.equal(selectedPath('\\\\.\\pipe\\bad',true),undefined);
+  assert.equal(selectedPath('//host/share/dev',false),undefined);
+});
+
+test('selected paths reject remote redirects and reserved device components', () => {
+  const share = '\\\\box\\work\\project';
+  assert.equal(sameShare('C:\\local',share,true),false);
+  assert.equal(sameShare(share,share.replace('work','other'),true),false);
+  assert.equal(sameShare(share,share.replace('box','twin'),true),false);
+  assert.equal(sameShare('\\\\wsl$\\Ubuntu\\home\\me','\\\\wsl.localhost\\ubuntu\\home\\me',true),true);
+  for(const part of ['CONIN$','conout$.log','LPT¹','COM3 .txt','COM²']) {
+    assert.equal(selectedPath(share+'\\'+part,true),undefined);
+    assert.equal(selectedPath('D:\\work\\'+part,true),undefined);
+  }
+});

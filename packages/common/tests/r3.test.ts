@@ -15,7 +15,7 @@ function shape(k: string, v: unknown) {
 }
 
 test('closed paired request and response fixtures, including unknown field and revision rejection',()=>{
-  assert.equal(fixtures.length,52);
+  assert.equal(fixtures.length,54);
   assert.deepEqual(fixtures.map((f: Native) => f.request.op).sort(), Object.keys(registry).sort());
   for(const {request,data}of fixtures){
     assert.ok(validRequest(request)&&validReply(data));
@@ -71,7 +71,7 @@ test('late readers, atomic baselines, byte/frame overflow, 8 producer slots and 
 });
 test('read routes cannot dispatch binding writes, including claims and resource writes', async () => {
   for (const op of ['message.submit','session.release','attempt.cancel','interaction.claim',
-    'interaction.respond','resource.write','model.select','session.resume']) {
+    'interaction.respond','resource.write','model.select','mode.select','session.resume']) {
     const fixture = fixtures.find((v:Native) => v.request.op === op);
     for (const mode of [undefined, 'read']) {
       const x = exchange({...fixture.request, route:{mode}});
@@ -100,4 +100,18 @@ test('state.wait preserves a valid wire reply and never revises a snapshot for i
     assert.ok(validReply(r),reason);
     assert.ok(!('reason' in snapshot));
   }
+});
+
+test('execution modes are opt-in, independent of access policy and scoped to one session', () => {
+  const profile = { host:'local', adapter:'1', version:'1', content:['text'] };
+  const legacy = manifest({ ...profile, enabled: [...reads, 'permission.select'] });
+  shape('Manifest', legacy);
+  assert.equal(Object.keys(legacy.operations).length, 52);
+  assert.equal(legacy.operations['mode.list'], undefined);
+  const native = manifest({ ...profile, enabled: [...reads, 'mode.list', 'mode.select'] });
+  shape('Manifest', native);
+  assert.equal(native.operations['mode.select']?.enabled, true);
+  assert.equal(native.operations['permission.select']?.enabled, false);
+  const request = fixtures.find((f: Native) => f.request.op === 'mode.select').request;
+  assert.equal(validRequest({...request, body:{scope:'host_default', mode_id:'plan'}}), false);
 });

@@ -1,5 +1,10 @@
+import { sharePath } from './workspace.js';
+
 /** Launch and control messages are local JSON, independent of the R3 exchange. */
-const agents = ['codex', 'claude-code', 'antigravity', 'dsh', 'pi'] as const;
+export const sessionAgents = [
+  'zcode', 'kimi-code', 'opencode', 'copilot', 'hermes', 'minimax-code', 'cline', 'kilo', 'qoder', 'cursor',
+] as const;
+const agents = [...sessionAgents, 'codex', 'claude-code', 'antigravity', 'dsh', 'pi'] as const;
 const kinds = ['native', 'appx', 'npm', 'managed_package'] as const;
 
 export interface WorkspaceGrant {
@@ -67,15 +72,13 @@ function absolute(value: unknown): value is string {
   if (!drive && (!value.startsWith('/') || value.includes('\\'))) return false;
   return value.slice(drive ? 3 : 1).split(/[\\/]/).every(part =>
     part !== '' && part !== '.' && part !== '..' &&
-    (!drive || !/[<>:"|?*]|[. ]$|^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)));
+    (!drive || !/[<>:"|?*]|[. ]$|^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part)));
 }
 function peers(value: unknown): boolean {
   return Array.isArray(value) && new Set(value).size === value.length && Array.from(value).every(id);
 }
-function workspacePath(path: unknown): boolean {
-  if (absolute(path)) return true;
-  if (typeof path !== 'string' || !/^\\\\wsl\.localhost\\[^\\]+\\.+/i.test(path)) return false;
-  return absolute('C:\\' + path.slice(16));
+function selected(value: unknown): boolean {
+  return absolute(value) || sharePath(value) !== undefined;
 }
 
 function grants(value: unknown): boolean {
@@ -83,7 +86,7 @@ function grants(value: unknown): boolean {
   const seen = new Set<string>();
   for (const item of value) {
     if (!closed(item, ['workspace_id', 'path', 'read', 'write', 'create']) ||
-        !id(item.workspace_id) || seen.has(item.workspace_id) || !workspacePath(item.path) ||
+        !id(item.workspace_id) || seen.has(item.workspace_id) || !selected(item.path) ||
         !peers(item.read) || !peers(item.write) || !peers(item.create)) return false;
     seen.add(item.workspace_id);
   }
@@ -101,8 +104,8 @@ export function validLaunchContract(value: unknown): value is LaunchContractV1 {
   return value.schema_version === 1 && value.runtime_env === 'native' && host(value) &&
     agents.some(agent => agent === value.agent_id) && id(value.installation_id) &&
     closed(installation, ['kind', 'entry_path'], ['package_root']) &&
-    kinds.some(kind => kind === installation.kind) && absolute(installation.entry_path) &&
-    (!Object.hasOwn(installation, 'package_root') || absolute(installation.package_root)) &&
+    kinds.some(kind => kind === installation.kind) && selected(installation.entry_path) &&
+    (!Object.hasOwn(installation, 'package_root') || selected(installation.package_root)) &&
     absolute(value.state_dir) && absolute(value.token_file) &&
     closed(listen, ['host', 'port']) && listen.host === '127.0.0.1' &&
     counter(listen.port) && listen.port <= 65535 && grants(value.workspaces) &&
