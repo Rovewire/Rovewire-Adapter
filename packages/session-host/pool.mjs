@@ -25,48 +25,98 @@ export class SessionPool {
 
   get(id) {
     const slot = this.#slots.get(id);
-    return !slot?.closing && slot?.driver ? slot : undefined;
+    return slot?.driver && !slot.closing && !slot.lifetime.signal.aborted ? slot : undefined;
   }
 
-  async acquire(id, cwd) {
-    if (this.#closed) throw new Rejection('gateway_unavailable');
-    const existing = this.#slots.get(id);
-    if (existing?.closing) {
-      await existing.closing;
-      return this.acquire(id, cwd);
-    }
-    if (existing) {
-      if (existing.busy || existing.cwd !== cwd) throw new Rejection('session_busy');
-      clearTimeout(existing.timer);
-      existing.busy = true;
-      return existing;
-    }
-    if (this.size >= maxChildren) {
-      const idle = [...this.#slots.values()].find(s => !s.busy && s.recoverable);
+  // Ownership lasts through exit, even when no caller can use the driver.
+  owns(id) { return this.#slots.has(id); }
+
+  async acquire(id, cwd, signal) {
+    for (;;) {
+      if (signal?.aborted) throw new Rejection('cancelled');
+      if (this.#closed) throw new Rejection('gateway_unavailable');
+      const existing = this.#slots.get(id);
+      if (existing?.closing) {
+        await this.#waitForClose(existing, signal);
+        continue;
+      }
+      if (existing) {
+        if (existing.busy || existing.cwd !== cwd) throw new Rejection('session_busy');
+        clearTimeout(existing.timer);
+        existing.busy = true;
+        return existing;
+      }
+      if (this.size < maxChildren) break;
+      // Join an existing eviction before retiring another warm session.
+      const slots = [...this.#slots.values()];
+      const idle = slots.find(s => s.closing) ?? slots.find(s => !s.busy && s.recoverable);
       if (!idle) throw new Rejection('backpressure');
-      await this.release(idle.id);
-      return this.acquire(id, cwd);
+      await this.#waitForClose(idle, signal);
     }
+
     const slot = { id, cwd, busy:true, lifetime:new AbortController() };
     this.#slots.set(id, slot);
+    slot.starting = this.#connect(slot);
+    const ready = Promise.withResolvers();
+    // Detach a cancelled caller immediately. The pool keeps ownership of a
+    // late driver until exit, independently of the turn's signal.
+    const cancel = () => slot.lifetime.abort();
+    const stopped = () => ready.reject(new Rejection(signal?.aborted ? 'cancelled' : 'gateway_unavailable'));
+    slot.starting.then(ready.resolve, ready.reject);
+    slot.lifetime.signal.addEventListener('abort', stopped, {once:true});
+    signal?.addEventListener('abort', cancel, {once:true});
+    if (signal?.aborted) cancel();
+    if (slot.lifetime.signal.aborted) stopped();
     try {
-      slot.driver = await this.connect(slot);
-      const exited = () => {
-        if (this.#slots.get(id) !== slot) return;
-        clearTimeout(slot.timer);
-        this.#slots.delete(id);
-        this.onExit(slot);
-      };
-      slot.driver.exited.then(exited, exited);
-      if (this.#closed || slot.lifetime.signal.aborted) {
-        await this.#close(slot);
+      await ready.promise;
+      if (signal?.aborted) throw new Rejection('cancelled');
+      if (this.#closed || slot.lifetime.signal.aborted || this.#slots.get(id) !== slot)
         throw new Rejection('gateway_unavailable');
-      }
       return slot;
     } catch (err) {
-      if (this.#slots.get(id) === slot && !slot.driver) this.#slots.delete(id);
       slot.lifetime.abort();
+      void this.discard(slot)?.catch(() => {});
+      if (signal?.aborted) throw new Rejection('cancelled');
       throw err;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      slot.lifetime.signal.removeEventListener('abort', stopped);
+    }
+  }
+
+  async #connect(slot) {
+    try {
+      slot.driver = await this.connect(slot);
+    } catch (error) {
+      if (this.#slots.get(slot.id) === slot) this.#slots.delete(slot.id);
+      throw error;
+    } finally {
+      delete slot.starting;
+    }
+    const exited = () => {
+      if (this.#slots.get(slot.id) !== slot) return;
+      clearTimeout(slot.timer);
+      this.#slots.delete(slot.id);
+      this.onExit(slot);
+    };
+    slot.driver.exited.then(exited, exited);
+  }
+
+  // A shared close can outlive any individual turn. Remove cancelled waiters
+  // instead of accumulating Promise.race continuations on the same driver.
+  async #waitForClose(slot, signal) {
+    const closing = this.#close(slot);
+    const waiters = slot.waiters;
+    if (!signal || !waiters) return closing;
+    const waiter = Promise.withResolvers();
+    const cancel = () => waiter.reject(new Rejection('cancelled'));
+    waiters.add(waiter);
+    signal.addEventListener('abort', cancel, {once:true});
+    if (signal.aborted) cancel();
+    try { await waiter.promise; }
+    finally {
+      waiters.delete(waiter);
+      signal.removeEventListener('abort', cancel);
     }
   }
 
@@ -101,12 +151,32 @@ export class SessionPool {
   }
 
   #close(slot) {
+    if (slot.closing) return slot.closing;
     clearTimeout(slot.timer);
-    return slot.closing ??= (async () => {
-      try { await slot.driver?.close(); }
-      finally { slot.lifetime.abort(); }
-      await slot.driver?.exited;
-    })();
+    slot.waiters = new Set();
+    // Publish the closing marker before invoking a driver's shutdown hooks.
+    slot.closing = Promise.resolve().then(async () => {
+      if (!slot.driver) {
+        slot.lifetime.abort();
+        try { await slot.starting; }
+        catch { return; }
+        if (!slot.driver) return;
+      }
+      try { await slot.driver.close(); }
+      finally {
+        slot.lifetime.abort();
+        await slot.driver.exited;
+      }
+    });
+    const settle = callback => {
+      for (const waiter of slot.waiters) callback(waiter);
+      delete slot.waiters;
+    };
+    slot.closing.then(
+      () => settle(waiter => waiter.resolve()),
+      error => settle(waiter => waiter.reject(error)),
+    );
+    return slot.closing;
   }
 
   async prune(allowed) {

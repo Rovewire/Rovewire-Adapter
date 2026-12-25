@@ -45,15 +45,23 @@ export class Host {
       this.#notify(slot.id);
     }, idleMs);
     this.#flags = this.#journal.find('features', install.version) ?? {};
+    if (!this.#acceptsImageBlocks) delete this.#flags.images;
     this.capabilities = profile(install, this.#flags);
   }
 
   get busy() { return !!(this.#active.size || this.#writes.size || this.#scanning); }
   get processCount() { return this.#pool.size; }
 
+  get #acceptsImageBlocks() {
+    // This Cline release advertises ACP images, but forwards only text
+    // to the native task. Do not silently strip a user's attachment.
+    return this.install.agent !== 'cline' || this.install.version !== '3.0.77';
+  }
+
   #observe(features, config) {
     const updates = { ...this.#flags };
     for (const key of ['load','resume','fork','rename','steer','images','changes']) {
+      if (key === 'images' && !this.#acceptsImageBlocks) continue;
       if (features?.[key] === true) updates[key] = true;
     }
     if (config) {
@@ -170,7 +178,7 @@ export class Host {
   #occupancy(s) {
     if (s.uncertain) return 'external_unknown';
     if (s.active || this.#active.has(s.id)) return 'managed_active';
-    if (this.#pool.get(s.id)) return 'managed_cooling';
+    if (this.#pool.owns(s.id)) return 'managed_cooling';
     return s.imported ? 'external_unknown' : 'detached_idle';
   }
 
@@ -204,7 +212,7 @@ export class Host {
     const slot = this.#pool.get(s.id);
     const own = writable && run?.peer === peer;
     const waiting = run?.interactions;
-    const supported = !!(slot || !s.native || this.#flags.load || this.#flags.resume);
+    const supported = !!slot || (!this.#pool.owns(s.id) && (!s.native || !!this.#flags.load || !!this.#flags.resume));
     const ready = writable && !s.uncertain && supported && !this.#locks.has(s.id);
     return status(this.capabilities, head(s), this.#occupancy(s), ready, {
       ...choices(this.install.agent, s, !!slot),
@@ -282,10 +290,15 @@ export class Host {
       ...(parent && {parent_session_id:parent}) };
   }
 
-  async #attach(s, {fork, initial, readOnly = false} = {}) {
-    const slot = await this.#pool.acquire(s.id, s.root);
+  async #attach(s, {fork, initial, readOnly = false, signal} = {}) {
+    const slot = await this.#pool.acquire(s.id, s.root, signal);
     if (slot.session) return slot;
+    // Only this acquisition owns the opening process. A warm session must
+    // remain usable if a new turn is cancelled before dispatch.
+    const cancelOpen = () => slot.lifetime.abort();
+    signal?.addEventListener('abort', cancelOpen, {once:true});
     try {
+      if (signal?.aborted) fault('cancelled');
       const {driver} = slot;
       const caps = driver.capabilities;
       const replay = !!(s.imported || fork);
@@ -333,6 +346,8 @@ export class Host {
     } catch (err) {
       await this.#pool.discard(slot);
       throw err;
+    } finally {
+      signal?.removeEventListener('abort', cancelOpen);
     }
   }
 
@@ -387,7 +402,10 @@ export class Host {
         if (!observed) {
           const unknown = {...slot.config};
           delete unknown[kind];
-          if (kind === 'model') delete unknown.reasoning;
+          if (kind === 'model') {
+            delete unknown.reasoning;
+            delete unknown.imageInput;
+          }
           slot.config = s.config = unknown;
         }
         s.settingsRevision = x.request_id;
@@ -416,7 +434,7 @@ export class Host {
       fault('unsupported_capability');
     const input = command
       ? {text:('/' + x.body.command_id.replace(/^\//,'') + ' ' + x.body.arguments).trimEnd(), images:[]}
-      : prompt(x, this.#flags.images);
+      : prompt(x, this.#flags.images && s.config?.imageInput !== false);
     if (!this.#pool.get(s.id) && s.native && !this.#flags.resume && !this.#flags.load)
       fault('history_unavailable');
     const attempt = randomUUID(), turn = randomUUID();
@@ -444,7 +462,7 @@ export class Host {
     let outcome = 'unknown', gap, slot;
     let dispatched = false;
     try {
-      slot = await this.#attach(s);
+      slot = await this.#attach(s, {signal:run.abort.signal});
       if (run.abort.signal.aborted) fault('cancelled');
       // Some agents reset settings on load (for example, Cline Plan to
       // Act). Publish the observed choices. Never silently restore them
@@ -452,16 +470,20 @@ export class Host {
       if (['model','reasoning','mode','permission'].some(key =>
           before?.[key] !== undefined && before[key] !== slot.config[key])) fault('stale_revision');
       if (commandId && !slot.config.commands.some(item => item.id === commandId)) fault('stale_revision');
-      if (input.images.length && !slot.driver.capabilities.images) fault('unsupported_semantics');
+      if (input.images.length && (!slot.driver.capabilities.images || slot.config.imageInput === false))
+        fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);
       this.install.verify?.({project:s.root});
       if (slot.draftId) {
         s.native = slot.draftId;
         this.#journal.save(s);
-        delete slot.draftId;
       }
-      dispatched = true;
-      const reply = await slot.driver.prompt({...input, signal:run.abort.signal});
+      // Uploading an attachment or validating a frame cannot start a task.
+      // Only the actual prompt write makes a lost response ambiguous.
+      const reply = await slot.driver.prompt({...input, signal:run.abort.signal, onDispatch:() => {
+        dispatched = true;
+        delete slot.draftId;
+      }});
       if (reply.stopReason === 'end_turn') outcome = 'completed';
       else if (reply.stopReason === 'cancelled') outcome = 'interrupted';
       else if (['refusal','max_tokens','max_turn_requests','error','failed'].includes(reply.stopReason)) {
@@ -470,8 +492,13 @@ export class Host {
       }
     } catch (err) {
       const code = codeOf(err);
-      if (code === 'cancelled') outcome = 'interrupted';
-      else if (!dispatched || ['authentication_required','model_unavailable','provider_denied',
+      if (!dispatched && slot?.draftId) delete s.native;
+      if (!dispatched && run.abort.signal.aborted) outcome = 'interrupted';
+      else if (code === 'cancelled') {
+        // A lifetime abort tears down RPC even when native cancellation
+        // never completed. Only an actual terminal response is conclusive.
+        if (!dispatched || (!this.#closing && !slot.lifetime.signal.aborted)) outcome = 'interrupted';
+      } else if (!dispatched || ['authentication_required','model_unavailable','provider_denied',
           'rate_limited','execution_failed','unsupported_semantics'].includes(code)) {
         gap = code === 'authentication_required' ? 'authentication' : code;
         outcome = 'failed';

@@ -20,3 +20,7 @@ Rovewire keeps an empty conversation as a draft until then. Cline can also
 switch from Plan to Act when loading a saved task. If a background restart
 changes a previously observed setting, the pending message fails before
 being sent. Review the current settings before submitting it again.
+
+Cline CLI 3.0.77 accepts only text in its ACP prompt handler, even though the
+initial handshake reports support for images. Image input is unavailable
+for this version so an attachment cannot be silently dropped.

@@ -29,7 +29,7 @@ function validateImport({ records, checkpoint }) {
   }
 }
 
-function rig(t, agent = 'opencode') {
+function rig(t, agent = 'opencode', version = '1.0.0') {
   const native = new FixtureDriver();
   const state = mkdtempSync(join(tmpdir(), 'rw-session-host-'));
   const root = join(state, 'project');
@@ -37,7 +37,7 @@ function rig(t, agent = 'opencode') {
   mkdirSync(root);
   mkdirSync(other);
   const install = {
-    agent, host: host_ref, installationId: randomUUID(), version: '1.0.0',
+    agent, host: host_ref, installationId: randomUUID(), version,
     adapterVersion: '0.0.1', state, command: join(state, 'synthetic'), args: ['prefix', 'acp'], env: {},
     workspaces: {
       project: { root, read: [owner, editor, reader], write: [owner, editor], create: [owner] },
@@ -113,8 +113,9 @@ function rig(t, agent = 'opencode') {
   return {
     native, install, root, send, create, bind, session,
     get host() { return host; },
-    async restart() {
+    async restart(between) {
       await host.close();
+      between?.();
       host = startHost();
     },
   };
@@ -1010,3 +1011,158 @@ for (const [field,changed] of Object.entries({
     assert.equal(r.native.prompts.length,1);
   });
 }
+
+const imagePrompt = (s,error='unsupported_semantics') => s.call('message.submit',{
+  mode:'start',client_message_id:randomUUID(),content:[textPart('inspect'),
+    {type:'image',id:'asset',resource_id:'gateway-resource'}],
+},{match:{head:s.head},resources:{asset:{media_type:'image/png',data:'YWJj'}},error});
+
+test('Cline 3.0.77 does not advertise or silently drop images even after cached discovery', async t => {
+  const r = rig(t,'cline','3.0.77');
+  const { Journal } = await import('@rovewire-labs/common/journal');
+  const key = alias(r.install.agent,r.install.installationId);
+  await r.restart(() => {
+    const journal = new Journal(join(r.install.state,key+'.sqlite'));
+    try { journal.remember({images:true},'features',r.install.version); }
+    finally { journal.close(); }
+  });
+  assert.deepEqual(r.host.capabilities.content,['text']);
+  const s = await r.create();
+  assert.deepEqual(s.manifest.content,['text']);
+  assert.equal(s.manifest.operations['resource.begin'].enabled,false);
+  await imagePrompt(s);
+  assert.equal(r.native.prompts.length,0);
+  const {turn} = await s.begin('text only');
+  turn.finish();
+  await s.settled();
+});
+
+test('an observed model input restriction belongs to the session and does not leak through the host profile', async t => {
+  const r = rig(t,'zcode');
+  r.native.initial.imageInput = false;
+  const text = await r.create();
+  const first = await text.state();
+  assert.equal(first.model.image_input,false);
+  assert.deepEqual(first.capabilities.content,['text','image']);
+  await imagePrompt(text);
+  assert.equal(r.native.prompts.length,0);
+  r.native.initial.imageInput = true;
+  const vision = await r.create();
+  assert.equal((await vision.state()).model.image_input,true);
+  assert.equal((await text.state()).model.image_input,false);
+  assert.equal((await vision.state()).profile_epoch,first.profile_epoch);
+});
+
+test('owner shutdown does not turn a lost native result into a confirmed cancellation', async t => {
+  const r = rig(t);
+  const started = Promise.withResolvers();
+  const connect = r.native.connect;
+  r.native.connect = async options => {
+    const driver = await connect(options);
+    driver.prompt = ({onDispatch}) => new Promise((_,reject) => {
+      onDispatch();
+      started.resolve();
+      options.signal.addEventListener('abort',() => reject(failure('cancelled')),{once:true});
+    });
+    return driver;
+  };
+  await r.restart();
+  const s = await r.create();
+  await s.submit('do not retry on transport loss');
+  await started.promise;
+  await r.restart();
+  const {view} = await s.settled('unknown');
+  assert.equal(view.controls.can_submit,false);
+  await s.submit('another prompt',{match:{head:view.head},error:'outcome_unknown'});
+});
+
+test('a local frame rejection before native dispatch leaves a recoverable failure', async t => {
+  const r = rig(t);
+  const connect = r.native.connect;
+  let full = true;
+  r.native.connect = async options => {
+    const driver = await connect(options);
+    const prompt = driver.prompt;
+    driver.prompt = input => {
+      if (full) throw failure('payload_too_large');
+      return prompt(input);
+    };
+    return driver;
+  };
+  await r.restart();
+  const s = await r.create();
+  await s.submit('first');
+  const {view, records} = await s.settled('failed');
+  assert.ok(records.some(row => row.payload.code === 'payload_too_large'));
+  assert.equal(view.controls.can_submit,true);
+  assert.equal(r.native.prompts.length,0);
+  full = false;
+  const {turn} = await s.begin('smaller prompt',{match:{head:view.head}});
+  turn.finish();
+  await s.settled();
+});
+
+test('cancel while resuming ends the opening child without starting a prompt', {timeout:12000}, async t => {
+  const r = rig(t);
+  const opening = Promise.withResolvers();
+  const connect = r.native.connect;
+  r.native.connect = async options => {
+    const driver = await connect(options);
+    const open = driver.open;
+    driver.open = params => !params.id ? open(params) : new Promise((_,reject) => {
+      opening.resolve();
+      options.signal.addEventListener('abort',() => reject(failure('unavailable')),{once:true});
+    });
+    return driver;
+  };
+  await r.restart();
+  const s = await r.create();
+  await s.call('session.release');
+  const {receipt} = await s.submit('cancel this cold start');
+  await opening.promise;
+  await s.call('attempt.cancel',{attempt_id:receipt.attempt_id},{match:matchTurn(receipt)});
+  const {view} = await s.settled('interrupted');
+  assert.equal(view.controls.can_submit,true);
+  assert.equal(r.native.prompts.length,0);
+  assert.equal(r.host.processCount,0);
+});
+
+test('eviction keeps the old session managed until its native process exits', {timeout:12000}, async t => {
+  const r = rig(t);
+  const draining = Promise.withResolvers(), release = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    if (r.native.connections.length !== 1) return driver;
+    return {...driver, async close() {
+      draining.resolve();
+      await release.promise;
+      return driver.close();
+    }};
+  };
+  const first = await r.create();
+  const [old] = r.native.connections;
+  const catalogEntry = async () => (await r.send('catalog.list')).sessions.find(
+    item => item.native_handle === first.session.native_handle);
+  try {
+    const second = await r.create();
+    await draining.promise;
+    const closing = await first.state();
+    assert.equal(r.host.processCount, 2);
+    assert.equal(closing.occupancy, 'managed_cooling');
+    assert.equal((await catalogEntry()).occupancy, 'managed_cooling');
+    assert.equal(closing.model.source, 'cached');
+    assert.equal(closing.controls.can_release, false);
+    assert.equal(closing.controls.can_submit, false);
+    assert.equal((await second.state()).controls.can_submit, true);
+  } finally {
+    release.resolve();
+  }
+  await old.exited;
+  const detached = await first.state();
+  assert.equal(r.host.processCount, 1);
+  assert.equal(detached.occupancy, 'detached_idle');
+  assert.equal((await catalogEntry()).occupancy, 'detached_idle');
+  assert.equal(detached.controls.can_submit, true);
+  assert.equal(detached.controls.can_release, false);
+});

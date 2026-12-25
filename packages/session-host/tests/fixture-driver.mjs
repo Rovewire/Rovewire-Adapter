@@ -82,8 +82,9 @@ export class FixtureDriver {
         return structuredClone(session.config);
       },
       steer: async text => { this.steers.push(text); },
-      prompt: async ({ text, images, signal }) => {
+      prompt: async ({ text, images, signal, onDispatch }) => {
         if (pending) throw failure('session_busy');
+        onDispatch?.();
         const completion = Promise.withResolvers();
         pending = completion;
         const cancel = () => completion.resolve({ stopReason: 'cancelled' });
