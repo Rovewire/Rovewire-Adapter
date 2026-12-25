@@ -15,7 +15,7 @@ const agent = process.env.ROVEWIRE_AGENT ?? 'kimi-code';
 const repeated = 'Report the current project status.';
 const text = row => row.payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
 
-async function appendExternally(profile, signal) {
+async function appendExternally(profile, signal, prompts) {
   const connect = agent === 'zcode' ? zcode : acp;
   const native = await connect({...profile, agent, signal, onEvent:() => {},
     request:async () => assert.fail('Unexpected interaction during a text-only turn')});
@@ -25,7 +25,7 @@ async function appendExternally(profile, signal) {
     assert.equal(items.length, 1);
     const {id, history} = await native.open({id:items[0].id, replay:true, readOnly:false, signal});
     assert.equal(id, items[0].id);
-    assert.deepEqual(history.filter(m => m.role === 'user').map(m => m.text), [repeated]);
+    assert.deepEqual(history.filter(m => m.role === 'user').map(m => m.text), prompts);
     assert.ok(history.some(m => m.role === 'assistant' && m.text.includes('RW_CREATED')));
     assert.equal((await native.prompt({text:repeated, signal})).stopReason, 'end_turn');
   } finally { await native.close(); }
@@ -44,7 +44,7 @@ test(agent + ' reconciles a repeated native prompt on the original created bindi
   const provider = await startLoopbackProvider({requireAuth:false, reply:() => reply});
   try {
     const profile = await createProfile({agent, entry, root, provider});
-    await withManagedGateway(t, {root, entry, agent, profile, installation}, async ({call, host_ref, inventory}) => {
+    await withManagedGateway(t, {root, entry, agent, profile, installation}, async ({call, host_ref, inventory, restart}) => {
       const {hosts} = await call('host.describe');
       const opened = await call('session.create', {host_ref, workspace_id:'ws'}, {profile:{}},
         {profile_epoch:hosts[0].profile_epoch});
@@ -88,7 +88,7 @@ test(agent + ' reconciles a repeated native prompt on the original created bindi
       const detached = await session('state.read');
       reply = 'RW_EXTERNAL';
       const before = provider.requests.length;
-      await appendExternally(profile, t.signal);
+      await appendExternally(profile, t.signal, [repeated]);
       assert.ok(provider.requests.slice(before).some(r => r.resumed));
       const afterAppend = provider.requests.length;
       const {roots} = await inventory();
@@ -120,6 +120,25 @@ test(agent + ' reconciles a repeated native prompt on the original created bindi
       assert.deepEqual((await session('history.page')).records, final.records);
       assert.equal((await session('state.read')).controls.can_submit, true);
       assert.equal(provider.requests.length, count);
+
+      // Stop the plugin after the listing but before loading the conversation.
+      // Its next generation must honor that sighting without a new scan.
+      await release();
+      reply = 'RW_RESTARTED';
+      await appendExternally(profile, t.signal, [repeated, repeated, followup]);
+      const saved = provider.requests.length;
+      await inventory();
+      const next = await restart();
+      const {sessions} = await call('catalog.list', {host_ref:next});
+      assert.equal(sessions.length, 1);
+      const {hosts:current} = await call('host.describe');
+      const rebound = await call('session.bind', {host_ref:next, workspace_id:'ws'},
+        {native_handle:sessions[0].native_handle, mode:'read'}, {profile_epoch:current[0].profile_epoch});
+      const {records} = await call('history.page', {session_id:rebound.session_id, binding_id:rebound.binding_id});
+      assert.deepEqual(records.filter(r => r.payload.role === 'user').map(text), [repeated, repeated, followup, repeated]);
+      assert.match(text(records.findLast(r => r.payload.role === 'assistant')), /RW_RESTARTED/);
+      assert.equal(provider.requests.length, saved);
+      t.diagnostic('A new adapter generation replayed the pending native tail without scanning or prompting again.');
     });
   } finally { await provider.close(); }
 });

@@ -120,18 +120,20 @@ export async function withManagedGateway(t, { root, entry, profile, agent = 'kim
     const address = await owner.ready();
     const link = await transport.connect({ signal:t.signal });
     assert.equal(link.address, address.id);
-    const slot = await owner.command({
+    let workspaces = startEmpty ? [] : [grant];
+    const register = () => owner.command({
       op:'host.register', agent_id, node:process.execPath, adapter,
       launch:{
         schema_version:1, runtime_env:'native', agent_id, installation_id:agent + '-paired', installation,
-        state_dir:profile.state, token_file, listen:{ host:'127.0.0.1', port:0 }, workspaces:startEmpty ? [] : [grant],
+        state_dir:profile.state, token_file, listen:{ host:'127.0.0.1', port:0 }, workspaces,
       },
     });
+    let slot = await register();
     assert.equal(slot.state, 'connected');
     assert.equal(slot.chat_ready, !startEmpty);
     assert.ok(slot.host_ref.startsWith(agent + ':managed-'));
-    const { host_ref, generation } = slot;
-    const control = (op, fields = {}) => owner.command({ op, agent_id, host_ref, generation, ...fields });
+    const control = (op, fields = {}) => owner.command({ op, agent_id,
+      host_ref:slot.host_ref, generation:slot.generation, ...fields });
     async function call(op, target = {}, body = {}, if_match, request_id = randomUUID()) {
       try {
         const opening = ['session.create','session.bind','session.resume','session.fork_latest',
@@ -149,16 +151,28 @@ export async function withManagedGateway(t, { root, entry, profile, agent = 'kim
     }
     let revision = slot.grants_revision;
     async function authorize(write, remove = false, other) {
+      const next = remove ? [] : [write ? grant : { ...grant, write:[], create:[] },
+        ...(other ? [{...grant, workspace_id:'extra', path:other}] : [])];
       const updated = await control('host.update_grants', {
-        expected_grants_revision:revision, grants_revision:revision + 1,
-        workspaces:remove ? [] : [write ? grant : { ...grant, write:[], create:[] },
-          ...(other ? [{...grant, workspace_id:'extra', path:other}] : [])],
+        expected_grants_revision:revision, grants_revision:revision + 1, workspaces:next,
       });
+      workspaces = next;
       assert.equal(updated.chat_ready,write);
       assert.equal(updated.grants_revision,++revision);
     }
+    async function restart() {
+      const previous = slot;
+      assert.equal((await control('host.unregister')).state, 'stopped');
+      slot = await register();
+      assert.equal(slot.state, 'connected');
+      assert.notEqual(slot.host_ref, previous.host_ref);
+      assert.ok(slot.generation > previous.generation);
+      assert.equal(slot.version, previous.version);
+      revision = slot.grants_revision;
+      return slot.host_ref;
+    }
     await exercise({
-      call, host_ref, version:slot.version, adapterVersion:metadata.version,
+      call, restart, get host_ref() { return slot.host_ref; }, version:slot.version, adapterVersion:metadata.version,
       inventory:() => control('host.inventory'),
       readOnly:() => authorize(false), writable:other => authorize(true,false,other), revoke:() => authorize(false,true),
     });

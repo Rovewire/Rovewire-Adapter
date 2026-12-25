@@ -105,6 +105,9 @@ session to load changed project settings.
   replay. If a submission uses an old head after discovery, the adapter
   checks the native history first and rejects the stale submission without
   sending it to the model. Reload the conversation before trying again.
+  Once the adapter has observed a session in the native list, a pending
+  history check survives plugin restarts. Only a successful replay of
+  that version clears the check.
   The adapter compares the stored text with native history before appending
   new messages. If an earlier message changed or disappeared, it returns
   `history_unavailable` and preserves the existing records. Local command
@@ -191,6 +194,8 @@ With the general gateway variables above, run each of these tests separately.
 - For the same seven agents, `tests/gateway-created.real.mjs` starts in
   Rovewire, repeats the initial prompt from a separate native client, then
   checks the original binding for stale writes and duplicate messages.
+  It also restarts the adapter after discovery and reads the new tail
+  through a fresh binding without another inventory request.
 
 These runs validate the simulated provider or signed-out behavior.
 They cannot qualify a live account.
