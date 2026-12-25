@@ -428,6 +428,9 @@ export class Host {
           if (s.imported) s.nativeHistory = true;
           delete s.imported;
         }
+        // An external client can continue a session we created or forked.
+        // Capture replay metadata from the first turn, before any import.
+        if (caps.list && caps.load && caps.readOnlyReplay) s.nativeHistory = true;
         this.#journal.save(s);
       });
       if (replay) this.#inventory.replayed(s.id);

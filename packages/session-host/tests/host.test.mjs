@@ -2206,3 +2206,38 @@ test('catalog verification sees only readable requested workspaces and never ret
   await s.call('state.read',{}, {error:'host_unavailable'});
   assert.equal((await r.send('catalog.list')).sessions.length,1);
 });
+
+for (const fork of [false,true]) {
+  test('Kimi reconciles repeated external turns on a released ' + (fork ? 'fork' : 'created session'), async t => {
+    const r = rig(t,'kimi-code','2.11.0');
+    r.native.capabilities.readOnlyReplay = true;
+    const created = await r.create();
+    const {turn} = await created.begin('again');
+    turn.emit({type:'text',text:'yes'});
+    turn.finish();
+    await created.settled();
+    const s = fork ? r.session(await created.call('session.fork_latest')) : created;
+    const {checkpoint} = await s.history();
+    const {head} = await s.state();
+    await s.call('session.release');
+    await r.restart();
+    const record = [...r.native.sessions.values()].at(-1);
+    record.history.push({role:'user',text:'again'}, {role:'assistant',text:'yes'});
+    await r.host.inventory();
+    await s.submit('do not dispatch', {match:{head},error:'stale_revision'});
+    assert.equal(r.native.prompts.length,1);
+    const tail = await s.history(checkpoint);
+    assert.deepEqual(tail.records.map(e => e.payload.blocks[0].text), ['again','yes']);
+    const refreshed = await s.state();
+    assert.notEqual(refreshed.head,head);
+    await s.call('session.release');
+    await r.host.inventory();
+    const readerView = await r.bind(s.session,'read',reader);
+    assert.equal(readerView.head,refreshed.head);
+    assert.deepEqual((await s.history(tail.checkpoint)).records,[]);
+    assert.equal(r.host.processCount,0);
+    const follow = await s.begin('new', {match:{head:refreshed.head}});
+    follow.turn.finish();
+    await s.settled();
+  });
+}

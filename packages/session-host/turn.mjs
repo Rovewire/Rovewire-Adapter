@@ -69,7 +69,7 @@ export class Turn {
 
   get plan() { return this.#plan; }
 
-  // Hash only imported answers. A bounded display can omit entire chunks.
+  // Hash replayable answers. A bounded display can omit entire chunks.
   // Preserve JS code units across deltas, even a split surrogate pair.
   #track(text, tagged = false, notice = false) {
     const r = this.#replay;
