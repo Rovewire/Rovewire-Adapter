@@ -40,6 +40,9 @@ A Windows installation or project can be selected on a reachable network
 share. Select a folder below the share root. The state database and connection
 token stay on a local disk. Historical path strings alone cannot authorize
 new shares. If a folder moves, select it again to establish its identity.
+Catalog reads check only the requested projects available to that peer.
+A missing or replaced folder contributes no sessions. If every selected
+folder is unavailable, the request returns `workspace_unavailable`.
 
 For a Windows project on a WSL share, Kimi Code 2.11.0 can lose the leading
 backslash when it resolves relative tool paths. Use a full UNC file path for

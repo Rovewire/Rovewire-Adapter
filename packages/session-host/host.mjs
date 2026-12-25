@@ -244,8 +244,13 @@ export class Host {
     const workspaces = [];
     const sessions = [];
     const query = (body.query ?? '').toLowerCase();
-    for (const [id, ws] of Object.entries(this.install.workspaces)) {
-      if (!ws.read.includes(peer) || body.workspace_ids && !body.workspace_ids.includes(id)) continue;
+    const selected = Object.entries(this.install.workspaces).filter(([id, ws]) =>
+      ws.read.includes(peer) && (!body.workspace_ids || body.workspace_ids.includes(id)));
+    const catalog = new Set(selected.map(([id]) => id));
+    const available = this.install.verify?.({catalog}) ?? catalog;
+    if (catalog.size && !available.size) fault('workspace_unavailable');
+    for (const [id, ws] of selected) {
+      if (!available.has(id)) continue;
       workspaces.push({workspace_id:id, label:id});
       for (const s of this.#journal.sessions(ws.root)) {
         if (!s.inventoryMissing && s.workspace === id && s.title.toLowerCase().includes(query)) {
@@ -704,13 +709,17 @@ export class Host {
   async #route(peer, x, signal) {
     if (this.#closing || signal?.aborted) fault('gateway_unavailable');
     const {op, target, body} = x;
+    // Keep verification inside the reply boundary. A missing path or an
+    // invalid installation must not tear down a healthy Gateway connection.
+    const catalog = op === 'catalog.list' || op === 'catalog.search';
+    if (!catalog) this.install.verify?.(x);
     const manifest = this.capabilities;
     if (!manifest.operations[op]?.enabled) fault('unsupported_capability');
     if (op !== 'message.submit' && Object.keys(x.resources ?? {}).length) fault('unsupported_semantics');
     if (op === 'host.describe') return {hosts:[manifest], failures:[]};
     if (target.host_ref && target.host_ref !== this.install.host) fault('grant_denied');
     if (op === 'request.lookup') return this.#lookup(peer, x);
-    if (op === 'catalog.list' || op === 'catalog.search') return this.#catalog(peer, body);
+    if (catalog) return this.#catalog(peer, body);
     const open = op === 'session.create' || op === 'session.bind';
     const write = open ? op === 'session.create' || body.mode === 'continue' : isWrite(op);
     const ws = this.#workspace(peer, target.workspace_id, write, op === 'session.create' || op === 'session.fork_latest');

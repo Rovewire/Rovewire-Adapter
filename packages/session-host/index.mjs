@@ -13,21 +13,16 @@ export async function startSessionHost(c, {home, token, table, verify, adapterVe
   verify();
   const native = await qualify({ agent, installation:c.installation, home, state });
   function recheck(scope) {
-    verify(scope);
+    const checked = verify(scope);
     native.verify();
+    return checked;
   }
   recheck();
   const host = new Host({
     ...native, agent, state, installationId:c.installation_id, host:c.host_ref,
     adapterVersion, workspaces:table(c.workspaces), verify:recheck,
   }, agent === 'zcode' ? zcode : acp);
-  const server = serve({
-    exchange(...args) {
-      recheck(args[1]);
-      return host.exchange(...args);
-    },
-    close:() => host.close(),
-  }, token, c.listen.port, true);
+  const server = serve(host, token, c.listen.port, true);
   try {
     await once(server, 'listening');
   } catch (err) {

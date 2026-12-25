@@ -151,6 +151,16 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       await gateway.writable(other);
       renameSync(other,join(root,'secondary-offline'));
       assert.ok((await writer('state.read')).controls.can_submit);
+      const filter = {workspace_ids:['ws']};
+      const scoped = await call('catalog.list',{host_ref},filter);
+      assert.deepEqual(scoped.workspaces.map(w => w.workspace_id),['ws']);
+      assert.ok(scoped.sessions.some(row=>row.native_handle === native_handle));
+      const search = await call('catalog.search',{host_ref},{...filter,query:'test'});
+      assert.deepEqual(search.workspaces,scoped.workspaces);
+      assert.deepEqual((await call('catalog.list',{host_ref})).workspaces,scoped.workspaces);
+      await assert.rejects(call('catalog.list',{host_ref},{workspace_ids:['extra']}),{code:'workspace_unavailable'});
+      t.diagnostic('An offline secondary volume left the selected and unfiltered catalogs readable.');
+      assert.equal(provider.requests.length,afterCompact);
       await gateway.writable();
       const detached = join(root,'disconnected');
       renameSync(profile.cwd,detached);

@@ -108,6 +108,22 @@ function checkPaths(c, grants) {
     // authenticated route. The public target contains only session IDs.
     const workspace = scope?.route?.workspace_id ?? scope?.target?.workspace_id;
     if (workspace && !projects.has(workspace)) fail('invalid_request');
+    // Only the session host constructs this Set, after applying both the
+    // peer's grants and the catalog filter. Recheck shared pins once.
+    if (scope?.catalog instanceof Set) {
+      const available = new Set();
+      for (const id of scope.catalog) {
+        const project = projects.get(id);
+        if (!project) continue;
+        try {
+          for (const check of project.checks) check();
+          available.add(id);
+        } catch {
+          // A missing or replaced project cannot contribute cached entries.
+        }
+      }
+      return available;
+    }
     for (const [id,{path,checks}] of projects) {
       if (workspace && workspace!==id) continue;
       if (scope?.project && scope.project!==path) continue;

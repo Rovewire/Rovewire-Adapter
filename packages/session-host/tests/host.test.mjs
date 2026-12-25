@@ -1908,3 +1908,25 @@ test('R3 preserves native unavailability and never infers restrictions for other
   await s.call('permission.select',permission('custom:team'),{match});
   assert.deepEqual(r.native.selections,[['permission','custom:team']]);
 });
+
+test('catalog verification sees only readable requested workspaces and never returns offline entries', async t => {
+  const r = rig(t);
+  const selected = [];
+  r.install.verify = ({catalog,op}) => {
+    if (op === 'state.read') throw new Error('private native diagnostic');
+    if (!catalog) return;
+    selected.push([...catalog]);
+    return new Set([...catalog].filter(id => id === 'project'));
+  };
+  const s = await r.create();
+  const own = await r.send('catalog.list');
+  assert.deepEqual(own.workspaces.map(w=>w.workspace_id),['project']);
+  assert.equal(own.sessions.length,1);
+  await r.send('catalog.search',{query:'item'},{peer:reader});
+  await r.send('catalog.list',{workspace_ids:['other']},{error:'workspace_unavailable'});
+  const hidden = await r.send('catalog.list',{workspace_ids:['other']},{peer:reader});
+  assert.deepEqual(hidden.workspaces,[]);
+  assert.deepEqual(selected,[['project','other'],['project'],['other'],[]]);
+  await s.call('state.read',{}, {error:'host_unavailable'});
+  assert.equal((await r.send('catalog.list')).sessions.length,1);
+});
