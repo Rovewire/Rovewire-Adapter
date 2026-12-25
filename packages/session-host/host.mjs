@@ -862,7 +862,7 @@ export class Host {
     this.#pool.abort();
     await Promise.allSettled([...this.#operations, this.#scanning]);
     await Promise.allSettled([...this.#active.values()].map(run => run.done));
-    await this.#pool.close();
-    this.#journal.close();
+    try { await this.#pool.close(); }
+    finally { this.#journal.close(); }
   }
 }

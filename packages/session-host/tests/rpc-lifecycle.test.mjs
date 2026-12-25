@@ -44,7 +44,7 @@ function channel(t, Rpc) {
   }
   t.after(() => { exit(); return rpc.close(); });
   const frame = message => JSON.stringify(Rpc === StdioRpc ? { jsonrpc:'2.0', ...message } : message) + '\n';
-  return { rpc, lifetime, stdin, stdout, events, exit, frame };
+  return { rpc, lifetime, child, stdin, stdout, events, exit, frame };
 }
 
 for (const [name, Rpc] of [['ACP', StdioRpc], ['ZCode', ZCodeRpc]]) {
@@ -99,6 +99,26 @@ for (const [name, Rpc] of [['ACP', StdioRpc], ['ZCode', ZCodeRpc]]) {
     await rpc.exited;
     assert.equal(stdout.destroyed, true);
     t.mock.timers.tick(5000);
+  });
+
+  test(name + ' a failed signal during shutdown neither crashes nor substitutes for exit', limit, async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const {rpc,child,exit} = channel(t,Rpc);
+    const sent = [];
+    child.kill = signal => {
+      sent.push(signal);
+      if (signal === 'SIGTERM') throw new Error('signal failed');
+      return false;
+    };
+    let released = false;
+    const closing = rpc.close().then(() => { released = true; });
+    t.mock.timers.tick(4000);
+    await Promise.resolve();
+    assert.deepEqual(sent,['SIGTERM','SIGKILL']);
+    assert.equal(released,false);
+    exit();
+    await closing;
+    assert.equal(released,true);
   });
 
   test(name + ' stdout EOF alone does not settle process ownership', limit, async t => {

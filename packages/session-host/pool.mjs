@@ -1,6 +1,9 @@
 import { Rejection } from '@rovewire-labs/common/session-exchange';
 
 const maxChildren = 2;
+// ACP session/close can take two seconds, then stdio shutdown escalates
+// through 3.5 seconds. Leave time for process exit to be observed.
+const closeDeadlineMs = 7000;
 
 // One process owns one native session. A reservation is established before
 // asynchronous startup. Cooling entries count against the limit until exit.
@@ -157,7 +160,15 @@ export class SessionPool {
     clearTimeout(slot.timer);
     slot.waiters = new Set();
     // Publish the closing marker before invoking a driver's shutdown hooks.
-    slot.closing = Promise.resolve().then(async () => {
+    // Bound callers without freeing the reservation. Only the exit handler
+    // can make a replacement eligible after a failed signal or late exit.
+    const completion = Promise.withResolvers();
+    slot.closing = completion.promise;
+    const timer = setTimeout(() => {
+      slot.lifetime.abort();
+      completion.reject(new Rejection('release_pending'));
+    }, closeDeadlineMs).unref();
+    Promise.resolve().then(async () => {
       if (!slot.driver) {
         slot.lifetime.abort();
         try { await slot.starting; }
@@ -169,8 +180,9 @@ export class SessionPool {
         slot.lifetime.abort();
         await slot.driver.exited;
       }
-    });
+    }).then(completion.resolve, completion.reject);
     const settle = callback => {
+      clearTimeout(timer);
       for (const waiter of slot.waiters) callback(waiter);
       delete slot.waiters;
     };

@@ -151,6 +151,36 @@ test('an abort-aware connector can reject during cancellation without changing i
   await pool.close();
 });
 
+test('a missed close deadline unblocks waiters but cannot release a live native process', limit, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const first = processFixture(true);
+  const replacement = processFixture();
+  let calls = 0;
+  const pool = new SessionPool(() => (calls++ ? replacement : first).driver, () => {});
+  const slot = await pool.acquire('a',cwd);
+  slot.recoverable = true;
+  pool.idle(slot);
+  const controller = new AbortController();
+  const release = assert.rejects(pool.release('a'),/release_pending/);
+  const waiter = assert.rejects(pool.acquire('a',cwd,controller.signal),/release_pending/);
+  await first.closing;
+  t.mock.timers.tick(7000);
+  await release;
+  await waiter;
+  assert.equal(getEventListeners(controller.signal,'abort').length,0);
+  assert.equal(slot.lifetime.signal.aborted,true);
+  assert.equal(pool.size,1);
+  assert.equal(pool.get('a'),undefined);
+  await assert.rejects(pool.acquire('a',cwd),/release_pending/);
+  assert.equal(calls,1);
+  first.exit();
+  await first.driver.exited;
+  const next = await pool.acquire('a',cwd);
+  assert.equal(next.driver,replacement.driver);
+  assert.equal(first.closes,1);
+  await pool.close();
+});
+
 test('a failed close still holds the slot until exit and shares the failure with waiters', limit, async () => {
   const peer = processFixture(true);
   const pool = new SessionPool(() => ({

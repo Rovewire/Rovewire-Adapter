@@ -38,6 +38,13 @@ export function superviseStdio(child, { signal, onData, onStop, spawnFailure = '
   const abort = () => stop('cancelled');
   const eof = () => stop('unavailable');
 
+  function signalChild(name) {
+    if (gone || child.exitCode !== null || child.signalCode !== null) return;
+    // Permission changes and a concurrent exit can both make kill fail.
+    // The pool must retain this process until the actual exit event.
+    try { child.kill(name); } catch {}
+  }
+
   function stop(code) {
     if (!closed) {
       closed = true;
@@ -48,8 +55,8 @@ export function superviseStdio(child, { signal, onData, onStop, spawnFailure = '
         child.stdin.end();
         if (child.pid && child.exitCode === null && child.signalCode === null) {
           // Let stdin EOF shut down the agent's services before escalation.
-          term = setTimeout(() => child.kill('SIGTERM'), 1000).unref();
-          kill = setTimeout(() => child.kill('SIGKILL'), 3500).unref();
+          term = setTimeout(() => signalChild('SIGTERM'), 1000).unref();
+          kill = setTimeout(() => signalChild('SIGKILL'), 3500).unref();
         }
       }
     }
