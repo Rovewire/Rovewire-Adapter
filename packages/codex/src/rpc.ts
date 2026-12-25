@@ -43,10 +43,15 @@ export class Rpc implements Channel{
   private chunks:Buffer[]=[];
   readonly exited:Promise<void>;
   private fault=false;
+  private forceTimer:NodeJS.Timeout|undefined;
   constructor(private readonly i:Installation,private readonly handle:Handler){
     const child=this.child=launch(i);
-    this.exited=new Promise(resolve=>child.once('close',()=>{this.fail();resolve()}));
-    child.once('error',()=>this.fail());
+    this.exited=new Promise(resolve=>child.once('close',()=>{
+      clearTimeout(this.forceTimer);
+      this.fail();
+      resolve();
+    }));
+    child.on('error',()=>this.fail());
     child.stdin.on('error',()=>this.fail());
     child.stdout.on('error',()=>this.fail());
     child.stdout.on('data',(chunk:Buffer)=>{
@@ -105,8 +110,18 @@ export class Rpc implements Channel{
     });
   }
   reply(id:number|string,result:Native,failed=false){this.send(failed?{id,error:result}:{id,result})}
+  private signalChild(signal:'SIGTERM'|'SIGKILL'){
+    if(this.child.exitCode!==null||this.child.signalCode!==null)return;
+    // A failed signal still leaves the writer reserved until close.
+    try{this.child.kill(signal)}catch{}
+  }
   drain(force=false){
-    if(force&&!this.i.sharedEndpoint&&this.child.exitCode===null&&!this.child.signalCode)this.child.kill('SIGTERM');
-    else this.child.stdin.end();
+    if(!force||this.i.sharedEndpoint){this.child.stdin.end();return}
+    if(this.forceTimer||this.child.exitCode!==null||this.child.signalCode!==null)return;
+    // Only the owned stdio child may be signalled. Leave the second half
+    // of Writer.release's two-second force window for its close event.
+    this.forceTimer=setTimeout(()=>this.signalChild('SIGKILL'),1000);
+    this.forceTimer.unref();
+    this.signalChild('SIGTERM');
   }
 }

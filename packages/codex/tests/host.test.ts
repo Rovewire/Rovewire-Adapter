@@ -1,4 +1,4 @@
-import {test} from 'node:test';
+import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -129,7 +129,7 @@ class FakeService{
   }
 }
 
-function setup(world:FakeService,extra:{homeFiles?:string[]}={}){
+function setup(world:FakeService,extra:{homeFiles?:string[];shared?:boolean}={}){
   const dir=mkdtempSync(join(tmpdir(),'codex-host-'));
   const home=join(dir,'home'),state=join(dir,'state'),workspace=join(dir,'work');
   mkdirSync(home);mkdirSync(state);mkdirSync(workspace);
@@ -139,7 +139,8 @@ function setup(world:FakeService,extra:{homeFiles?:string[]}={}){
   // The fake workspace is a fresh temp directory; the service reads this root.
   (world as unknown as {workspace:string}).workspace=workspace;
   for(const thread of world.threads.values())(thread as Native).cwd=workspace;
-  const install:Installation={exe:'fake-codex',home,version:'0.179.0',verify:()=>{}};
+  const install:Installation={exe:'fake-codex',home,version:'0.179.0',verify:()=>{},
+    ...(extra.shared?{sharedEndpoint:join(dir,'endpoint')}:{})};
   const host=new Host(install,{host:'codex:test',state,workspaces:{ws:{root:workspace,read:[peer],write:[peer],create:[peer]}}});
   host.domain.reader=world.reader as unknown as Reader;
   host.domain.pool=world.pool as unknown as Pool;
@@ -154,6 +155,173 @@ async function call(env:{host:Host},state:{target:Native;route?:Native|undefined
   if(!data.error&&!state.route?.import)assert.ok(validReply(data),op+' invalid reply');
   return data;
 }
+
+async function ownedSession(t:TestContext,shared=false){
+  const env=setup(new FakeService(''),{shared});
+  const {world,host}=env;
+  t.after(async()=>{
+    for(const channel of world.channels)channel.finish();
+    await Promise.all(world.channels.map(channel=>channel.exited));
+    disposeLockProbes();closeJournal(host);rmSync(env.dir,{recursive:true,force:true});
+  });
+  const made=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+  const id=made.result.session_id as string;
+  const state={target:{session_id:'s',binding_id:'b'},route:{session:made.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'}};
+  const request=(op:string,body:Native={},match:Native={})=>({
+    method:'host_exchange',revision:3,request_id:randomUUID(),op,...state,body,
+    if_match:{profile_epoch:host.capabilities.profile_epoch,...match}
+  });
+  const send=async(input:Native,signal?:AbortSignal)=>{
+    const data:Native=await host.exchange(peer,input,signal);
+    assert.ok(validReply(data),input.op+' invalid reply');
+    return data;
+  };
+  return {env,world,host,id,state,request,send};
+}
+
+async function settledRelease(releasing:Promise<Native>){
+  const result=await Promise.race([releasing,new Promise<undefined>(resolve=>setImmediate(()=>resolve(undefined)))]);
+  assert.ok(result,'release must settle within the simulated deadline');
+  return result;
+}
+
+test('session.release reports a bounded pending drain and retains the writer until close',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  const {env,world,host,id,state,request,send}=await ownedSession(t);
+  const writer=world.pool.members.get(id)!;
+  const channel=world.channels[0]!;
+  const settings={peer,params:{model:'next'}};
+  host.journal.put(settings,'settings',id);
+  const command=request('session.release');
+  const releasing=send(command);
+  assert.equal(writer.draining,true);
+  assert.equal((await call(env,state,'state.read')).result.controls.can_release,false);
+  const concurrent=await send(request('session.release'));
+  assert.equal(concurrent.error?.code,'release_pending');
+  assert.equal(world.drained.length,1);
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  assert.equal(world.drained.length,2);
+  t.mock.timers.tick(2000);
+  const result=await settledRelease(releasing);
+  assert.equal(result.error?.code,'release_pending');
+  assert.equal(result.error.effect,'unknown');
+  assert.equal(result.result,undefined);
+  assert.deepEqual(host.journal.get('settings',id),settings);
+  assert.equal(world.pool.members.get(id),writer);
+  channel.finish();
+  await channel.exited;
+  assert.equal(world.pool.members.has(id),false);
+  assert.deepEqual(await send(command),result,'late close cannot turn the journal entry into a success');
+});
+
+test('session.release requires a quiet writer and observed relay close, then reports shared activity',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  const {world,host,id,request,send}=await ownedSession(t,true);
+  const writer=world.pool.members.get(id)!;
+  writer.active=true;
+  assert.equal((await send(request('session.release'))).error?.code,'session_busy');
+  assert.equal(world.drained.length,0);
+  writer.active=false;
+  world.threads.get(id)!.status={type:'active'};
+  host.journal.put({peer,params:{model:'next'}},'settings',id);
+  const command=request('session.release');
+  const releasing=send(command);
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  assert.equal(world.pool.members.get(id),writer);
+  assert.equal(host.journal.get('result',peer,command.request_id)?.result,undefined);
+  world.channels[0]!.finish();
+  const released=await releasing;
+  assert.equal(released.result.receipt.evidence.kind,'process_exit');
+  assert.equal(released.result.occupancy,'managed_active');
+  assert.deepEqual(host.journal.get('settings',id),{});
+  assert.equal(world.pool.members.has(id),false);
+  assert.deepEqual(await send(command),released);
+});
+
+test('session.release bounds a stalled occupancy read after confirmed relay exit',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {world,request,send}=await ownedSession(t,true);
+  let finish!:(result:Native)=>void;
+  const blocked=new Promise<Native>(resolve=>{finish=resolve});
+  let observed=false;
+  world.readerCall=async method=>{
+    assert.equal(method,'thread/read');
+    observed=true;
+    return blocked;
+  };
+  const command=request('session.release');
+  const releasing=send(command);
+  world.channels[0]!.finish();
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.ok(observed);
+  t.mock.timers.tick(10000);
+  const released=await settledRelease(releasing);
+  assert.equal(released.result.receipt.evidence.kind,'process_exit');
+  assert.equal(released.result.occupancy,'external_unknown');
+  finish({thread:{status:{type:'idle'}}});
+  assert.deepEqual(await send(command),released);
+});
+
+test('fork_latest preserves an unknown outcome when observing the new history fails',async t=>{
+  const {world,id,host,request,send}=await ownedSession(t);
+  world.turns.set(id,[turn('completed-turn','completed','question')]);
+  const read=world.readerCall.bind(world);
+  world.readerCall=async(method,params)=>{
+    if(method==='thread/turns/list'&&params.threadId!==id)throw new Rejection('timeout');
+    return read(method,params);
+  };
+  const fork=request('session.fork_latest');
+  const result=await send(fork);
+  assert.equal(result.error?.code,'outcome_unknown');
+  assert.equal(result.error.effect,'unknown');
+  assert.equal(result.result,undefined);
+  assert.equal(world.threads.has('fork-thread-1'),true);
+  assert.equal(host.journal.get('fork-origin','fork-thread-1')?.native_id,id);
+  world.readerCall=read;
+  // Journal replay crosses a JSON boundary. The live operations map has
+  // a null prototype, while a deserialized map has the Object prototype.
+  assert.deepEqual(await send(fork),JSON.parse(JSON.stringify(result)));
+  assert.equal(world.forkCalls.length,1);
+});
+
+test('fork_latest stops an expired source scan but completes observation after native creation',async t=>{
+  const {world,id,request,send}=await ownedSession(t);
+  world.turns.set(id,[turn('completed-turn','completed','question')]);
+  const read=world.readerCall.bind(world);
+  const before=new AbortController();
+  let pages=0;
+  world.readerCall=async(method,params)=>{
+    if(method==='thread/turns/list'&&++pages===1){
+      before.abort();
+      return {data:[],nextCursor:'more'};
+    }
+    return read(method,params);
+  };
+  const expired=await send(request('session.fork_latest'),before.signal);
+  assert.equal(expired.error?.code,'timeout');
+  assert.equal(expired.error.effect,'none');
+  assert.equal(pages,1);
+  assert.equal(world.forkCalls.length,0);
+  world.readerCall=read;
+  const after=new AbortController();
+  const native=world.channelCall.bind(world);
+  world.channelCall=async(method,params)=>{
+    const reply=await native(method,params);
+    if(method==='thread/fork')after.abort();
+    return reply;
+  };
+  const fork=request('session.fork_latest');
+  const result=await send(fork,after.signal);
+  assert.ok(after.signal.aborted);
+  assert.equal(result.result.session_id,'fork-thread-1');
+  assert.equal(result.result.receipt.state,'completed');
+  // Journal replay crosses a JSON boundary. The live operations map has
+  // a null prototype, while a deserialized map has the Object prototype.
+  assert.deepEqual(await send(fork),JSON.parse(JSON.stringify(result)));
+  assert.equal(world.forkCalls.length,1);
+});
 
 test('fork_latest forks through the last completed turn, records lineage and keeps the source intact',async t=>{
   const world=new FakeService('');
@@ -482,6 +650,100 @@ test('state.wait observes changes, idle and input before subscribing, then refre
   assert.equal(done.reason,'changed');
   assert.equal(done.state,'idle');
   assert.equal(done.controls.can_cancel,false);
+});
+
+for(const action of ['edit','remove']){
+  test('queue.update '+action+' stops on expiry before dispatch and preserves a dispatched result',async t=>{
+    const {world,id,request,send}=await ownedSession(t);
+    const original=[{id:'queued',input:[{type:'text',text:'original'}]}];
+    const updated=action==='remove'?[]:[{id:'queued',input:[{type:'text',text:'edited'}]}];
+    const command=()=>request('queue.update',{action,item_id:'queued',
+      ...(action==='edit'?{content:[{id:'text',type:'text',text:'edited'}]}:{})},{queue_revision:alias(id,original)});
+    const mutation=action==='edit'?'thread/queue/update':'thread/queue/delete';
+    const list='thread/queue/list';
+    const calls:string[]=[];
+    const before=new AbortController();
+    world.channelCall=async(method,params)=>{
+      calls.push(method);
+      assert.equal(params.threadId,id);
+      assert.equal(method,list);
+      // Expire on a continuation page or just as the final recheck finishes.
+      if(calls.length===2){
+        before.abort();
+        if(action==='edit')return {data:[],nextCursor:'more'};
+      }
+      return {data:original};
+    };
+    const first=command();
+    const expired=await send(first,before.signal);
+    assert.equal(expired.error?.code,'timeout');
+    assert.equal(expired.error.effect,'none');
+    assert.deepEqual(await send(first),expired);
+    assert.deepEqual(calls,[list,list]);
+
+    calls.length=0;
+    const after=new AbortController();
+    world.channelCall=async(method,params)=>{
+      calls.push(method);
+      if(method===list)return {data:after.signal.aborted?updated:original};
+      assert.equal(method,mutation);
+      assert.equal(params.queuedSubmissionId,'queued');
+      assert.equal(params.input?.[0]?.text,action==='edit'?'edited':undefined);
+      after.abort();
+      return {deleted:true};
+    };
+    const second=command();
+    const result=await send(second,after.signal);
+    assert.equal(result.result.receipt.state,'completed');
+    assert.equal(result.result.queue_revision,alias(id,updated));
+    assert.deepEqual(await send(second),result);
+    assert.deepEqual(calls,[list,list,mutation,list]);
+  });
+}
+
+test('session.bind leaves no new binding when the last history page arrives after expiry',async t=>{
+  const {world,host,send}=await ownedSession(t,true);
+  const id='existing-thread';
+  world.add(id);
+  const native_handle=alias('codex:test','ws',id);
+  const binding=alias(peer,native_handle,'continue');
+  const command={method:'host_exchange',revision:3,request_id:randomUUID(),op:'session.bind',
+    target:{host_ref:'codex:test',workspace_id:'ws'},body:{native_handle,mode:'continue'},
+    if_match:{profile_epoch:host.capabilities.profile_epoch}};
+  const controller=new AbortController();
+  const read=world.readerCall.bind(world);
+  world.readerCall=async(method,params)=>{
+    const result=await read(method,params);
+    if(method==='thread/turns/list'&&params.threadId===id)controller.abort();
+    return result;
+  };
+  const expired=await send(command,controller.signal);
+  assert.equal(expired.error?.code,'timeout');
+  assert.equal(expired.error.effect,'none');
+  assert.equal(host.journal.get('binding',peer,binding),undefined);
+  world.readerCall=read;
+  const retried=await send({...command,request_id:randomUUID()});
+  assert.equal(retried.result.binding_id,binding);
+  assert.equal(host.journal.get('binding',peer,binding)?.id,id);
+});
+
+test('session.create cannot register a project after project discovery expires',async t=>{
+  const {world,host,send}=await ownedSession(t);
+  host.config.register_projects=true;
+  const controller=new AbortController();
+  const calls:string[]=[];
+  world.channelCall=async method=>{
+    calls.push(method);
+    controller.abort();
+    return {data:[]};
+  };
+  const command={method:'host_exchange',revision:3,request_id:randomUUID(),op:'session.create',
+    target:{host_ref:'codex:test',workspace_id:'ws'},body:{profile:{}},if_match:{profile_epoch:host.capabilities.profile_epoch}};
+  const result=await send(command,controller.signal);
+  assert.equal(result.error?.code,'timeout');
+  assert.equal(result.error.effect,'none');
+  assert.deepEqual(await send(command),result);
+  assert.deepEqual(calls,['project/list']);
 });
 
 test('a cold submit gets the session deadline but cannot start a turn after expiry',{timeout:10000},async t=>{

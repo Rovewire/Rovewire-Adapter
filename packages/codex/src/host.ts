@@ -11,7 +11,7 @@ import {model,models} from './models.js';
 import {namedProfile,policy,profiles} from './permissions.js';
 import {active} from './controls.js';
 import {messageModes,nativeTurn,readQueue} from './queue.js';
-import {all,handle,samePath,slice} from './catalog.js';
+import {all,handle,samePath,slice,type ReadApi} from './catalog.js';
 import {Reader} from './reader.js';
 import {Pool,type Writer} from './writer-pool.js';
 import {occupancy} from './occupancy.js';
@@ -25,19 +25,33 @@ export interface Config{host:string;state:string;workspaces:Record<string,Worksp
 const domains=new Map<string,{reader:Reader;pool:Pool;feeds:Map<Writer,Feed>}>();
 const windows=new Windows();
 const DEFAULT_FORK_TITLE='未命名会话';
+// Allow for Writer.release's 3s graceful and 2s forced drain.
 const DRAIN_WAIT=6000;
+// Cover the 8s lock probe without waiting for a full history RPC deadline.
+const RELEASE_OBSERVATION_WAIT=10000;
 // Only check before dispatch. After a native mutation was sent its journal
 // outcome must be preserved even when the requesting connection has gone.
 function checkDeadline(signal?:AbortSignal){
   if(signal?.aborted)throw new Rejection('timeout');
 }
-// Writer.release allows 3s for a graceful exit and then up to 2s after a
-// forced drain. Wait slightly longer than that before giving up on its exit.
-function exitWithin(exited:Promise<void>,ms:number){
-  return new Promise<boolean>(resolve=>{
-    const timer=setTimeout(()=>resolve(false),ms);
-    void exited.then(()=>{clearTimeout(timer);resolve(true)});
+// Check each page and any follow-up RPC (including project/create) without
+// attaching a request's deadline to a pooled reader or writer.
+function preflight(api:ReadApi,signal?:AbortSignal):ReadApi{
+  if(!signal)return api;
+  return {call(method,params){
+    checkDeadline(signal);
+    return api.call(method,params);
+  }};
+}
+function observeWithin<T>(work:Promise<T>,ms:number,fallback:T){
+  return new Promise<T>(resolve=>{
+    const timer=setTimeout(()=>resolve(fallback),ms);
+    const finish=(value:T)=>{clearTimeout(timer);resolve(value)};
+    void work.then(finish,()=>finish(fallback));
   });
+}
+function exitWithin(exited:Promise<void>){
+  return observeWithin(exited.then(()=>true),DRAIN_WAIT,false);
 }
 function sourceTitle(thread:Native|undefined){
   const name=typeof thread?.name==='string'?thread.name:'';
@@ -76,7 +90,7 @@ export class Host{
     // idle writers and relays, including one already in its cooldown drain.
     const writers=[...this.domain.pool.members.values()].filter(w=>w.idle||w.draining);
     await Promise.all([this.domain.reader.close(),...writers.map(async w=>{
-      const exited=w.draining?await exitWithin(w.rpc.exited,DRAIN_WAIT):await w.release();
+      const exited=w.draining?await exitWithin(w.rpc.exited):await w.release();
       if(!exited)throw new Rejection('release_pending');
     })]);
   }
@@ -145,9 +159,9 @@ export class Host{
     return [...threads.map(t=>({path:t.cwd,count:1})),
       ...projects.flatMap(p=>p.roots.map((r:Native)=>({path:r.path,count:0})))];
   }
-  private async catalog(peer:string){
+  private async catalog(peer:string,reader:ReadApi=this.domain.reader){
     if(!Object.values(this.config.workspaces).some(w=>w.read.includes(peer)))return [];
-    const threads=await all(this.domain.reader,'thread/list',{
+    const threads=await all(reader,'thread/list',{
       archived:false,currentAccountOnly:true,modelProviders:[]
     });
     this.inconsistent=this.config.known?.some(id=>!threads.some(t=>t.id===id))??false;
@@ -192,18 +206,22 @@ export class Host{
   private async open(peer:string,key:string,root:string,x:LocalExchange,signal?:AbortSignal,prior?:Native){
     const {pool,feeds}=this.domain;
     let feed:Feed;
-    const create=()=>new Rpc(this.install,(method,p,id)=>{
-      // The desktop can be subscribed to the same thread. Never answer its approvals.
-      if(this.install.sharedEndpoint&&id!==undefined&&(!feed.writer.active||
-          p.threadId!==feed.writer.key||!p.turnId||p.turnId!==feed.writer.turn))return;
-      feed.push(method,p,id);
-    });
+    const create=()=>{
+      // Pool acquisition may first have waited for another writer to exit.
+      checkDeadline(signal);
+      return new Rpc(this.install,(method,p,id)=>{
+        // The desktop can be subscribed to the same thread. Never answer its approvals.
+        if(this.install.sharedEndpoint&&id!==undefined&&(!feed.writer.active||
+            p.threadId!==feed.writer.key||!p.turnId||p.turnId!==feed.writer.turn))return;
+        feed.push(method,p,id);
+      });
+    };
     const start=async(w:Writer)=>{
       feed=new Feed(w,windows,!!this.install.sharedEndpoint);feeds.set(w,feed);w.owner=peer;
       const register=!prior&&this.config.register_projects===true;
       await (w.rpc as Rpc).initialize(true);
       checkDeadline(signal);
-      const projectId=register?await ensureProject(w.rpc as Rpc,root):undefined;
+      const projectId=register?await ensureProject(preflight(w.rpc,signal),root):undefined;
       if(register)checkDeadline(signal);
       const info=w.info=prior?await w.rpc.call('thread/resume',{threadId:key}):
         await w.rpc.call('thread/start',{cwd:root,threadSource:'user',ephemeral:false,...(projectId?{projectId}:{}),
@@ -226,7 +244,7 @@ export class Host{
         // Unknown writers and a drain that misses its deadline keep the
         // original error because a second writer could not safely start yet.
         if(pending?.unknown)throw error;
-        if(pending?.draining&&!await exitWithin(pending.rpc.exited,DRAIN_WAIT))throw error;
+        if(pending?.draining&&!await exitWithin(pending.rpc.exited))throw error;
       }
     }
     if(w.owner!==peer)throw new Rejection('session_busy');
@@ -235,7 +253,8 @@ export class Host{
   private async run(peer:string,x:LocalExchange,write:boolean,signal?:AbortSignal):Promise<Native>{
     checkDeadline(signal);
     const {op,body,target}=x;
-    const {reader,pool,feeds}=this.domain;
+    const {pool,feeds}=this.domain;
+    const reader=write?preflight(this.domain.reader,signal):this.domain.reader;
     if(op.startsWith('catalog.')){
       const selected=(id:string)=>!Array.isArray(body.workspace_ids)||body.workspace_ids.includes(id);
       const entries=(await this.catalog(peer)).map(v=>v.session).filter(v=>selected(v.workspace_id)&&
@@ -250,15 +269,17 @@ export class Host{
       const create=op==='session.create',mode=create?'continue':body.mode;
       if(mode==='continue'&&!space.write.includes(peer)||create&&!space.create.includes(peer))throw new Rejection('grant_denied');
       const thread=create?(await this.open(peer,alias(peer,x.request_id),space.root,x,signal)).info.thread:
-        (await this.catalog(peer)).find(v=>v.session.native_handle===body.native_handle&&v.session.workspace_id===ws)?.thread;
+        (await this.catalog(peer,reader)).find(v=>v.session.native_handle===body.native_handle&&v.session.workspace_id===ws)?.thread;
       if(!thread)throw new Rejection('not_found');
       const id=thread.id, native=handle(this.config.host,ws,id);
       const binding_id=alias(peer,native,mode);
+      const items=create?[]:await history(reader,id);
+      if(!create)checkDeadline(signal);
       this.journal.put({id,ws,mode,provider:thread.modelProvider},'binding',peer,binding_id);
       const [where,from]=await Promise.all([this.presence(thread,pool.members.get(id)),this.forkedFrom(thread)]);
       return {receipt:receipt(x),session_id:id,binding_id,mode,session:{...entry(native,ws,thread.name??thread.preview??'',
         mode==='read',where),...(from?{forked_from:from}:{})},manifest:this.capabilities,view_id:alias(native,peer),persisted:!create,
-        head:head(create?[]:await history(reader,id))};
+        head:head(items)};
     }
     const binding=this.journal.get('binding',peer,target.session_id);
     const writable=space.write.includes(peer)&&binding?.mode==='continue'&&x.route?.mode==='continue';
@@ -277,6 +298,7 @@ export class Host{
       let turns:Native[];
       try{turns=await all(reader,'thread/turns/list',{threadId:sourceId,sortDirection:'asc',itemsView:'summary'})}
       catch(error){
+        checkDeadline(signal);
         // A thread created moments ago has no persisted history the Reader can
         // enumerate; it cannot have a completed turn either. Reject before
         // opening a writer. Other read failures keep their original code.
@@ -286,6 +308,7 @@ export class Host{
           throw new Rejection('unsupported_semantics');
         throw error;
       }
+      checkDeadline(signal);
       let anchor:Native|undefined;
       for(let i=turns.length-1;i>=0;i--){
         const turn=turns[i];
@@ -297,11 +320,14 @@ export class Host{
       const inherited=sourceTitle(source);
       let forkFeed:Feed;
       checkDeadline(signal);
-      const writer=await pool.acquire(alias('fork',peer,x.request_id),()=>new Rpc(this.install,(method,p,id)=>{
-        if(this.install.sharedEndpoint&&id!==undefined&&(!forkFeed.writer.active||
-            p.threadId!==forkFeed.writer.key||!p.turnId||p.turnId!==forkFeed.writer.turn))return;
-        forkFeed.push(method,p,id);
-      }),async w=>{
+      const writer=await pool.acquire(alias('fork',peer,x.request_id),()=>{
+        checkDeadline(signal);
+        return new Rpc(this.install,(method,p,id)=>{
+          if(this.install.sharedEndpoint&&id!==undefined&&(!forkFeed.writer.active||
+              p.threadId!==forkFeed.writer.key||!p.turnId||p.turnId!==forkFeed.writer.turn))return;
+          forkFeed.push(method,p,id);
+        });
+      },async w=>{
         forkFeed=new Feed(w,windows,!!this.install.sharedEndpoint);feeds.set(w,forkFeed);w.owner=peer;
         await (w.rpc as Rpc).initialize(true);
         checkDeadline(signal);
@@ -310,23 +336,27 @@ export class Host{
           throw new Rejection('outcome_unknown');
         return info.thread.id;
       },w=>{feeds.get(w)?.close();feeds.delete(w)});
-      const newId=writer.key;
-      const info=writer.info;
-      const fresh=info.thread as Native;
-      const native=handle(this.config.host,ws,newId);
-      const newBinding=alias(peer,native,'continue');
-      const provider=info.modelProvider??fresh.modelProvider??binding.provider;
-      this.journal.put({id:newId,ws,mode:'continue',provider},'binding',peer,newBinding);
-      this.journal.put({title:inherited||DEFAULT_FORK_TITLE,native_id:sourceId},'fork-origin',newId);
-      // A fork already owns durable history; never treat it as a fresh empty thread.
-      this.journal.put({saved:true},'persisted',newId);
-      const from=await this.forkedFrom(fresh);
-      const where=await this.presence(fresh,writer);
-      const items=await history(reader,newId);
-      return {receipt:receipt(x),session_id:newId,binding_id:newBinding,mode:'continue',
-        session:{...entry(native,ws,sourceTitle(fresh)||inherited||DEFAULT_FORK_TITLE,false,where),
-          ...(from?{forked_from:from}:{})},
-        manifest:this.capabilities,view_id:alias(native,peer),persisted:true,head:head(items),parent_session_id:sourceId};
+      // Native creation succeeded. A failed observation cannot prove that
+      // nothing happened, and a disconnected requester may still look it up.
+      try{
+        const newId=writer.key;
+        const info=writer.info;
+        const fresh=info.thread as Native;
+        const native=handle(this.config.host,ws,newId);
+        const newBinding=alias(peer,native,'continue');
+        const provider=info.modelProvider??fresh.modelProvider??binding.provider;
+        this.journal.put({id:newId,ws,mode:'continue',provider},'binding',peer,newBinding);
+        this.journal.put({title:inherited||DEFAULT_FORK_TITLE,native_id:sourceId},'fork-origin',newId);
+        // A fork already owns durable history; never treat it as a fresh empty thread.
+        this.journal.put({saved:true},'persisted',newId);
+        const from=await this.forkedFrom(fresh);
+        const where=await this.presence(fresh,writer);
+        const items=await history(this.domain.reader,newId);
+        return {receipt:receipt(x),session_id:newId,binding_id:newBinding,mode:'continue',
+          session:{...entry(native,ws,sourceTitle(fresh)||inherited||DEFAULT_FORK_TITLE,false,where),
+            ...(from?{forked_from:from}:{})},
+          manifest:this.capabilities,view_id:alias(native,peer),persisted:true,head:head(items),parent_session_id:sourceId};
+      }catch{throw new Rejection('outcome_unknown')}
     }
     if(op==='state.wait'){
       const read=()=>this.run(peer,{...x,op:'state.read'},false,signal);
@@ -352,10 +382,11 @@ export class Host{
     if(op==='session.release'){
       if(!w)throw new Rejection('release_pending');
       if(!owner)throw new Rejection('grant_denied');
-      const done=await w.release();
-      if(!done)await w.rpc.exited;
+      // The pool retains a draining writer until close. A signal or a drain
+      // deadline is not process-exit evidence.
+      if(!await w.release())throw new Rejection('release_pending');
       this.journal.put({},...key);
-      const where=await this.releasedOccupancy(id);
+      const where=await observeWithin(this.releasedOccupancy(id),RELEASE_OBSERVATION_WAIT,'external_unknown');
       return {occupancy:where,receipt:receipt(x,'completed',{evidence:{kind:'process_exit',entity_id:target.session_id,
         revision:x.request_id}})};
     }
@@ -385,6 +416,7 @@ export class Host{
     const t=fresh?w.info.thread:(await reader.call('thread/read',{threadId:id,includeTurns:false})).thread;
     if(t.id!==id||!samePath(t.cwd,space.root)||binding.provider!==t.modelProvider)throw new Rejection('stale_binding');
     const items=fresh?[]:await history(reader,id);
+    checkDeadline(signal);
     if(items.length)this.journal.put({saved:true},'persisted',id);
     if(x.route?.import)return importPage(x,items);
     const current=head(items);
@@ -416,7 +448,7 @@ export class Host{
         {model:observed,permissions,...(queue?{queue}:{}),...lineage},{...shared,can_steer:writable&&(!w||owner)});
       return status(this.capabilities,current,where,writable&&(!w||owner),
         {model:observed,permissions,...(queue?{queue}:{}),pending_interactions_summary:summary(pending),...lineage},
-        {can_steer:control,can_cancel:control,can_release:!this.install.sharedEndpoint&&!!w?.idle&&owner&&writable,can_respond:control&&!!pending.length,
+        {can_steer:control,can_cancel:control,can_release:!this.install.sharedEndpoint&&!!w?.idle&&!w.draining&&owner&&writable,can_respond:control&&!!pending.length,
           ...(control?{active_attempt_id:w.attempt,turn_id:w.turn}:{})});
     }
     if(op==='model.list')return models(reader,x,t.modelProvider);
@@ -441,7 +473,8 @@ export class Host{
       return {receipt:receipt(x,'accepted'),scope_effect:'session',current:value,revision:value.revision};
     }
     if(op==='queue.update'){
-      const queue=await readQueue(w?.rpc??reader,id);
+      const queue=await readQueue(w?preflight(w.rpc,signal):reader,id);
+      checkDeadline(signal);
       const queued=queue.items.find(i=>i.queue_id===body.item_id);
       if(queue.queue_revision!==x.if_match?.queue_revision||!queued)throw new Rejection('stale_revision');
       if(body.action==='edit'&&queued.truncated)throw new Rejection('unsupported_semantics');
@@ -452,9 +485,9 @@ export class Host{
       });
       const writer=await this.open(peer,id,space.root,x,signal,t);
       return writer.write(async()=>{
-        const latest=await readQueue(writer.rpc,id);
-        if(latest.queue_revision!==queue.queue_revision)throw new Rejection('stale_revision');
+        const latest=await readQueue(preflight(writer.rpc,signal),id);
         checkDeadline(signal);
+        if(latest.queue_revision!==queue.queue_revision)throw new Rejection('stale_revision');
         const result=await writer.rpc.call(body.action==='remove'?'thread/queue/delete':'thread/queue/update',
           {threadId:id,queuedSubmissionId:body.item_id,...(input?{input}:{})});
         if(body.action==='remove'&&!result.deleted)throw new Rejection('stale_revision');
@@ -484,9 +517,9 @@ export class Host{
     if(body.mode==='queue'){
       const writer=shared?await this.open(peer,id,space.root,x,signal,t):active(w,peer,x);
       return writer.write(async()=>{
-        const queue=await readQueue(w?.rpc??reader,id);
+        const queue=await readQueue(w?preflight(w.rpc,signal):reader,id);
         if(queue.queue_revision!==x.if_match?.queue_revision)throw new Rejection('stale_revision');
-        const now=await nativeTurn(writer.rpc,id);
+        const now=await nativeTurn(preflight(writer.rpc,signal),id);
         if(!now||now.turn_id!==x.if_match?.turn_id)throw new Rejection('stale_revision');
         checkDeadline(signal);
         const result=await writer.rpc.call('thread/queue/add',{threadId:id,input,clientUserMessageId:body.client_message_id});
@@ -500,7 +533,7 @@ export class Host{
     return writer.write(async()=>{
       if(writer.active||!fresh&&head(await history(reader,id))!==current)throw new Rejection('stale_revision');
       if(!fresh){
-        const queue=await readQueue(writer.rpc,id);
+        const queue=await readQueue(preflight(writer.rpc,signal),id);
         if(queue.items.length&&body.acknowledged_queue_revision!==queue.queue_revision)
           throw new Rejection('stale_revision');
       }

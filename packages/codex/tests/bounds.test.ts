@@ -1,6 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import cp from 'node:child_process';
+import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {PassThrough} from 'node:stream';
 import {Windows} from '@rovewire-labs/common/live-window';
 import {Feed} from '../src/live.js';
 import {policy} from '../src/permissions.js';
@@ -17,7 +21,7 @@ import {project} from '../src/projection.js';
 import {Changes} from '../src/changes.js';
 import {select} from '../src/permissions.js';
 import {models} from '../src/models.js';
-import {rpcFailure} from '../src/rpc.js';
+import {Rpc,rpcFailure} from '../src/rpc.js';
 import type {Native,Channel} from '../src/rpc.js';
 const size=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
 const fixtures=JSON.parse(readFileSync('../contract-fixtures.json','utf8'));
@@ -167,6 +171,45 @@ test('writer deadline retains ownership until the child close event',async t=>{
   rpc.drain();
   await rpc.exited;
   assert.equal(pool.size,0);
+});
+
+test('forced drain escalates only a live owned child and never treats a signal as exit',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const signals:string[]=[];
+  const child=()=>Object.assign(new EventEmitter(),{
+    stdin:new PassThrough(),stdout:new PassThrough(),exitCode:null,signalCode:null,
+    kill(signal:string){signals.push(signal);return true}
+  });
+  let current=child();
+  const spawn=t.mock.method(cp,'spawn',()=>current);
+  syncBuiltinESMExports();
+  t.after(()=>{spawn.mock.restore();syncBuiltinESMExports()});
+  for(const mode of ['stuck','exited','shared']){
+    signals.length=0;
+    current=child();
+    const rpc=new Rpc({exe:'fake',home:'fake',version:'fake',verify:()=>{},
+      ...(mode==='shared'?{sharedEndpoint:'endpoint'}:{})},()=>{});
+    const writer=new Writer('thread',rpc,9000);
+    writer.dispatch=0;
+    const release=writer.release();
+    assert.ok(current.stdin.writableEnded);
+    assert.deepEqual(signals,[]);
+    t.mock.timers.tick(3000);
+    await Promise.resolve();
+    assert.deepEqual(signals,mode==='shared'?[]:['SIGTERM']);
+    if(mode==='exited'){
+      current.emit('close');
+      assert.equal(await release,true);
+      t.mock.timers.tick(2000);
+      assert.deepEqual(signals,['SIGTERM']);
+    }else{
+      t.mock.timers.tick(2000);
+      assert.equal(await release,false);
+      assert.deepEqual(signals,mode==='shared'?[]:['SIGTERM','SIGKILL']);
+      current.emit('close');
+    }
+    await rpc.exited;
+  }
 });
 
 test('history deadlines are distinguishable from an unconfirmed mutation',async()=>{
