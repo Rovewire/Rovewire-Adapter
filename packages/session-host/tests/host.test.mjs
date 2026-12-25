@@ -2282,13 +2282,19 @@ test('a native scan checks grants again after listing and isolates a replaced pr
   const r = rig(t);
   r.native.sessions.set('first',{cwd:r.root,title:'First',history:[],config});
   r.native.sessions.set('second',{cwd:r.install.workspaces.other.root,title:'Second',history:[],config});
-  let checks = 0;
-  r.install.verify = ({catalog}) => {
+  let checks = 0, probes = 0;
+  r.install.verify = ({catalog,project}) => {
+    if (project) {
+      assert.ok(project.startsWith(join(r.install.state,'inventory-')));
+      probes++;
+      return;
+    }
     assert.deepEqual([...catalog],['project','other']);
     return ++checks === 2 ? new Set(['project']) : catalog;
   };
   await r.host.inventory();
   assert.equal(checks,2);
+  assert.equal(probes,1);
   // Even when both paths are available again, no record from the replaced
   // directory should have been attached to the previous grant.
   const {sessions} = await r.send('catalog.list');
@@ -2311,7 +2317,7 @@ test('owner disconnect aborts only the running inventory and releases its slot',
   assert.notEqual(listing, session);
   r.host.abortInventory();
   assert.equal(listing.signal.aborted, true);
-  await assert.rejects(scan, {code:'host_unavailable'});
+  await assert.rejects(scan, {message:'host_unavailable'});
   await listing.exited;
   assert.equal(session.signal.aborted, false);
   assert.equal((await s.state()).controls.can_submit, true);
