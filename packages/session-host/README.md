@@ -47,9 +47,10 @@ folder is unavailable, the request returns `workspace_unavailable`.
 For a Windows project on a WSL share, Kimi Code 2.11.0 can lose the leading
 backslash when it resolves relative tool paths. Use a full UNC file path for
 Read or Write. Rovewire passes the agent's tool arguments and permission
-decisions through unchanged. If Windows cannot monitor the selected share,
-Kimi starts with project watching disabled unless the user set
-`KIMI_CODE_WATCH`. Reopen the session to load changed project settings.
+decisions through unchanged. If Windows cannot monitor the selected share
+or Linux has exhausted its inotify quota, Kimi starts with file watching
+disabled for that process unless you set `KIMI_CODE_WATCH`. Reopen the
+session to load changed project settings.
 
 ## Native controls and history
 

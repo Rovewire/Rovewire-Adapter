@@ -128,21 +128,25 @@ function kimiCompaction() {
 }
 
 // Kimi waits for its project watchers before replying to session/new.
-// Some Windows redirectors (including WSL) cannot provide notifications.
-// Probe only the selected share. Do not edit settings or override an opt-in.
+// Windows redirectors can lack notifications. Linux (including WSL) can
+// exhaust its per-user inotify quota even with plenty of file descriptors.
 export function sessionEnvironment(agent, cwd, env, monitor = watch) {
-  if (agent !== 'kimi-code' || !cwd.startsWith('\\\\') ||
-      Object.keys(env).some(k => k.toUpperCase() === 'KIMI_CODE_WATCH')) return env;
+  if (agent !== 'kimi-code' || Object.keys(env).some(k => k.toUpperCase() === 'KIMI_CODE_WATCH')) return env;
+  const share = cwd.startsWith('\\\\');
+  if (!share && !(process.platform === 'linux' && cwd.startsWith('/'))) return env;
   try {
     // Existing skill trees use recursive watches. Missing trees require
     // a non-recursive watch on their parent before Kimi reports ready.
-    for (const recursive of [true, false]) {
+    // Avoid traversing project trees on Linux. A non-recursive watch
+    // exercises the same inotify resource that Kimi needs during startup.
+    for (const recursive of share ? [true, false] : [false]) {
       const handle = monitor(cwd, {persistent:false, recursive});
       handle.on('error', () => {});
       handle.close();
     }
   } catch (error) {
-    if (['EISDIR','ENOSYS','ENOTSUP','EINVAL'].includes(error.code)) return {...env, KIMI_CODE_WATCH:'0'};
+    if (['EMFILE','ENFILE','ENOSPC','EISDIR','ENOSYS','ENOTSUP','EINVAL'].includes(error.code))
+      return {...env, KIMI_CODE_WATCH:'0'};
   }
   return env;
 }

@@ -45,6 +45,22 @@ test('Kimi disables watching only for a selected share that cannot be monitored'
   assert.equal(closed.length,3);
 });
 
+test('Linux Kimi avoids a stalled session when the inotify quota is exhausted',
+  {skip:process.platform !== 'linux'}, () => {
+    const env = Object.freeze({HOME:'/private'});
+    for (const code of ['EMFILE','ENFILE','ENOSPC']) {
+      const monitor = (path, options) => {
+        assert.equal(path,'/project');
+        assert.deepEqual(options,{persistent:false,recursive:false});
+        throw Object.assign(Error(),{code});
+      };
+      assert.deepEqual(sessionEnvironment('kimi-code','/project',env,monitor),{...env,KIMI_CODE_WATCH:'0'});
+    }
+    const explicit = {...env,KIMI_CODE_WATCH:'1'};
+    assert.equal(sessionEnvironment('kimi-code','/project',explicit,assert.fail),explicit);
+    assert.equal(sessionEnvironment('opencode','/project',env,assert.fail),env);
+  });
+
 async function client(t, scenario = 'normal', options = {}) {
   const driver = await connect({
     command:process.execPath, args:[fixture, scenario], cwd:process.cwd(), env:{},
