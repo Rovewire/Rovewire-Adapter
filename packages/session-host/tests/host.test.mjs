@@ -2237,6 +2237,9 @@ for (const fork of [false,true]) {
     const record = [...r.native.sessions.values()].at(-1);
     record.history.push({role:'user',text:'again'}, {role:'assistant',text:'yes'});
     await r.host.inventory();
+    // An adapter restart can interrupt the gap between discovery and
+    // opening a session. A failed startup inventory must not lose the sighting.
+    if (!fork) await r.restart();
     await s.submit('do not dispatch', {match:{head},error:'stale_revision'});
     assert.equal(r.native.prompts.length,1);
     const tail = await s.history(checkpoint);
@@ -2323,4 +2326,46 @@ test('owner disconnect aborts only the running inventory and releases its slot',
   assert.equal((await s.state()).controls.can_submit, true);
   await r.host.inventory();
   assert.notEqual(r.native.connections.at(-1), listing);
+});
+
+test('a newer native listing survives an older load, restart and failed startup scan', async t => {
+  const r = rig(t, 'kimi-code', '2.11.0');
+  r.native.capabilities.readOnlyReplay = true;
+  const s = await r.create();
+  const {turn} = await s.begin('initial');
+  turn.emit({type:'text', text:'first'});
+  turn.finish();
+  const {view,checkpoint} = await s.settled();
+  await s.call('session.release');
+  const [native] = r.native.sessions.values();
+  native.history.push({role:'user', text:'again'}, {role:'assistant', text:'second'});
+  await r.host.inventory();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, open:async params => {
+      const firstLoad = await driver.open(params);
+      native.history.push({role:'user', text:'again'}, {role:'assistant', text:'third'});
+      await r.host.inventory();
+      return firstLoad;
+    }};
+  };
+  const stale = () => s.submit('do not dispatch', {match:{head:view.head},error:'stale_revision'});
+  await stale();
+  assert.equal((await s.state()).head, view.head);
+  assert.equal(r.native.prompts.length, 1);
+  await r.restart();
+  r.host.connect = async () => { throw failure('unavailable'); };
+  await assert.rejects(r.host.inventory(), {code:'unavailable'});
+  r.host.connect = connect;
+  await stale();
+  assert.equal(r.native.prompts.length, 1);
+  const tail = await s.history(checkpoint);
+  assert.deepEqual(tail.records.map(e => e.payload.blocks[0].text), ['again','second','again','third']);
+  const latest = await s.state();
+  await s.call('session.release');
+  await r.restart();
+  const opens = r.native.opens.length;
+  assert.equal((await r.bind(s.session,'read',reader)).head, latest.head);
+  assert.equal(r.native.opens.length, opens);
 });

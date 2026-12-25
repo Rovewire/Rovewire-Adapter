@@ -377,12 +377,11 @@ export class Host {
   }
 
   #refresh(s) {
-    return !!s.nativeHistory && !s.active && !s.uncertain && !this.#pool.owns(s.id) &&
-      this.#inventory.needsReplay(s.id);
+    if (s.nativeHistory && !s.active && !s.uncertain && !this.#pool.get(s.id)?.session)
+      return this.#inventory.replayVersion(this.#journal, s.id);
   }
 
   async #attach(s, {fork, initial, readOnly = false, signal, deadlineMs} = {}) {
-    const refresh = this.#refresh(s);
     const slot = await this.#pool.acquire(s.id, s.root, signal);
     if (slot.session) return slot;
     // Only this acquisition owns the opening process. A warm session must
@@ -397,6 +396,7 @@ export class Host {
       if (signal?.aborted) fault('cancelled');
       const {driver} = slot;
       const caps = driver.capabilities;
+      const refresh = this.#refresh(s);
       const replay = !!(s.imported || fork || refresh);
       if (fork && !caps.fork || replay && !fork && !caps.load ||
           s.native && !caps.load && !caps.resume) fault('unsupported_capability');
@@ -430,6 +430,9 @@ export class Host {
       }
       if (this.#closing || this.#pool.get(s.id) !== slot) fault('outcome_unknown');
       this.install.verify?.({project:s.root});
+      // A listing completed during load may already contain a newer tail.
+      // Never consume a newer sighting with the previous load's response.
+      if (refresh !== this.#refresh(s)) fault('stale_revision');
       const observed = Object.hasOwn(slot,'pendingTitle') ? slot.pendingTitle : opened.title;
       delete slot.pendingTitle;
       if (observed === null || validTitle(observed)) {
@@ -441,6 +444,7 @@ export class Host {
       this.#journal.atomic(() => {
         if (replay) {
           appendNativeHistory(this.#journal, s, fork ? opened.history ?? [] : opened.history);
+          if (refresh) this.#inventory.replayed(this.#journal, s.id);
           if (s.imported) s.nativeHistory = true;
           delete s.imported;
         }
@@ -449,7 +453,6 @@ export class Host {
         if (caps.list && caps.load && caps.readOnlyReplay) s.nativeHistory = true;
         this.#journal.save(s);
       });
-      if (replay) this.#inventory.replayed(s.id);
       slot.session = s;
       return slot;
     } catch (err) {

@@ -18,10 +18,11 @@ export class Inventory {
   #entries = new Map();
   #completeGrants;
   #controller;
-  #rediscovered = new Set();
 
-  needsReplay(id) { return this.#rediscovered.has(id); }
-  replayed(id) { this.#rediscovered.delete(id); }
+  // Keep the sighting independent of a warm slot's copy of session state.
+  // A restart, failed listing or later settings save cannot clear it.
+  replayVersion(journal, id) { return journal.find('native-replay', id)?.scan; }
+  replayed(journal, id) { journal.remember({}, 'native-replay', id); }
 
   abort() { this.#controller?.abort(); }
 
@@ -168,14 +169,15 @@ export class Inventory {
         journal.save(s);
         observed.set(item, s);
       }
+      // A workspace update can reuse this listing. Only a fresh sighting
+      // should schedule another load, never a poll or repeated grant.
+      const scan = randomUUID();
+      for (const [item, s] of observed) {
+        if (!item.observed && s.nativeHistory && !s.active && !s.uncertain)
+          journal.remember({scan}, 'native-replay', s.id);
+      }
     });
-    // A workspace update can reuse this listing. Only a fresh sighting
-    // should schedule another load, never a poll or repeated grant.
-    for (const [item, s] of observed) {
-      if (!item.observed && s.nativeHistory && !s.active && !s.uncertain)
-        this.#rediscovered.add(s.id);
-      item.observed = true;
-    }
+    for (const item of observed.keys()) item.observed = true;
     return [...found.values()];
   }
 }
