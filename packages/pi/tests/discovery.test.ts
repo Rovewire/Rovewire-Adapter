@@ -62,6 +62,12 @@ test('Pi session headers require an exact SMB grant before resolving the directo
   const visits: string[] = [];
   t.mock.property(process, 'platform', 'win32');
   t.mock.method(fs.realpathSync, 'native', (file: string) => { visits.push(file); return file; });
+  const components: string[] = [];
+  t.mock.method(fs, 'lstatSync', (file: string) => {
+    components.push(file);
+    return { isSymbolicLink: () => file.toLowerCase() === 'c:\\redirect' };
+  });
+  t.mock.method(fs, 'readlinkSync', () => '\\\\other\\project\\one');
   t.mock.method(fs, 'statSync', () => ({ isDirectory: () => true, dev: 1n, ino: 42n }));
   syncBuiltinESMExports();
   try {
@@ -69,7 +75,14 @@ test('Pi session headers require an exact SMB grant before resolving the directo
     assert.equal(inWorkspace('\\\\other\\project\\one', root), false);
     assert.equal(visits.length, 0);
     assert.ok(inWorkspace('\\\\?\\UNC\\NAS\\project\\ONE', root));
+    assert.equal(components.length, 0);
     assert.ok(inWorkspace('/mnt/c/repo', 'C:\\repo'));
+    assert.deepEqual(components.map(path => path.toLowerCase()), ['c:\\repo','c:\\repo']);
+    visits.length = 0;
+    components.length = 0;
+    assert.equal(inWorkspace('/mnt/c/redirect/nested', 'C:\\repo'), false);
+    assert.deepEqual(components, ['c:\\redirect']);
+    assert.deepEqual(visits, []);
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
