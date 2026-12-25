@@ -104,8 +104,12 @@ function checkPaths(c, grants) {
     // The Gateway describes the host before every exchange. An unrelated
     // volume going offline must not break that probe or another project.
     if (scope===false || scope?.op==='host.describe') return;
+    // For an existing binding the Gateway carries the project on its
+    // authenticated route. The public target contains only session IDs.
+    const workspace = scope?.route?.workspace_id ?? scope?.target?.workspace_id;
+    if (workspace && !projects.has(workspace)) fail('invalid_request');
     for (const [id,{path,checks}] of projects) {
-      if (scope?.target?.workspace_id && scope.target.workspace_id!==id) continue;
+      if (workspace && workspace!==id) continue;
       if (scope?.project && scope.project!==path) continue;
       for (const check of checks) check();
     }
