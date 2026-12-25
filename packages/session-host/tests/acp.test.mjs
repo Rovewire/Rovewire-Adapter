@@ -471,3 +471,18 @@ test('Hermes confirms only a marked, bounded replay before the next prompt', tim
     await driver.close();
   }
 });
+
+test('Hermes title requires both the qualified installation and the local command', timed, async t => {
+  for (const installedVersion of ['0.22.7','0.22.7+395.g36b29e8']) {
+    const driver = await client(t,'hermes-title',{agent:'hermes',installedVersion});
+    const {config} = await driver.open();
+    if (installedVersion === '0.22.7') {
+      assert.equal(config.commandRename,undefined);
+      assert.equal(driver.rename,undefined);
+    } else {
+      assert.equal(config.commandRename,'title');
+      assert.equal(await driver.rename('新标题'),'新标题');
+    }
+    await driver.close();
+  }
+});

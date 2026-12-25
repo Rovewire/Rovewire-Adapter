@@ -126,9 +126,9 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
         await command('command.invoke',{command_id:'help',arguments:''});
         assert.equal(provider.requests.length,count);
       }
-      if (agent === 'copilot') {
+      if (agent === 'copilot' || agent === 'hermes') {
         const before = provider.requests.length;
-        await command('command.invoke',{command_id:'rename',arguments:'First local title'});
+        await command('command.invoke',{command_id:agent === 'copilot' ? 'rename' : 'title',arguments:'First local title'});
         const title = 'RW imported 新标题';
         const renamed = await writer('session.rename',{title},{profile_epoch:current.profile_epoch});
         assert.equal(renamed.title,title);
@@ -153,7 +153,7 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       await writer('session.release',{},{profile_epoch:current.profile_epoch});
       await gateway.inventory();
       await bind('read');
-      if (agent === 'copilot') {
+      if (agent === 'copilot' || agent === 'hermes') {
         const {sessions} = await call('catalog.list',{host_ref});
         assert.equal(sessions.find(s => s.native_handle === native_handle)?.title,'RW imported 新标题');
       }

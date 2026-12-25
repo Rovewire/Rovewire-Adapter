@@ -71,7 +71,7 @@ export class Host {
       permission:!!config.permissions.length,
       mode:!!config.modes.length,
       commands:!!config.commands.length,
-      commandRename:config.commandRename === true,
+      commandRename:!!config.commandRename,
       compact:!!this.#compactCommand(config),
     };
   }
@@ -82,7 +82,7 @@ export class Host {
   #profile(s) {
     if (!s.config) return this.capabilities;
     const controls = this.#controls(s.config);
-    if (!s.native) controls.commandRename = false;
+    if (!s.native || !s.sequence) controls.commandRename = false;
     const missing = Object.keys(controls).filter(k => this.#flags[k] && !controls[k]);
     if (!missing.length) return this.capabilities;
     const key = missing.join(',');
@@ -115,7 +115,7 @@ export class Host {
   #options(cwd) {
     const {agent, command, args, env, verify} = this.install;
     verify?.({project:cwd});
-    return { agent, command, args, env, cwd };
+    return { agent, installedVersion:this.install.version, command, args, env, cwd };
   }
 
   async #connect(slot) {
@@ -566,7 +566,7 @@ export class Host {
       // session/load. Keep it in our journal without expecting an echo.
       const command = !input.images.length && input.text.startsWith('/') && input.text.slice(1).split(' ',1)[0];
       const compact = input.compact || this.install.agent !== 'zcode' && !!nativeCompact && command === nativeCompact;
-      const rename = slot.config.commandRename && command === 'rename';
+      const rename = slot.config.commandRename && command === slot.config.commandRename;
       if (input.images.length && (!slot.driver.capabilities.images || slot.config.imageInput === false))
         fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);
@@ -693,7 +693,7 @@ export class Host {
       if (!validTitle(body.title)) fault('invalid_request');
       const slot = await this.#attach(s);
       try {
-        if (!slot.driver.rename || !(slot.driver.capabilities.rename || s.native && slot.config.commandRename))
+        if (!slot.driver.rename || !(slot.driver.capabilities.rename || s.native && s.sequence && slot.config.commandRename))
           fault('unsupported_capability');
         const stored = await slot.driver.rename(body.title, {signal});
         if (this.#pool.get(s.id) !== slot || !validTitle(stored)) fault('outcome_unknown');

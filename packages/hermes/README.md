@@ -8,4 +8,9 @@ Rovewire starts the installed `hermes.exe` with the `acp` argument and exchanges
 
 Hermes owns the profile, gateway, credentials and tool execution. Model choices, reasoning levels and commands depend on what the installed version advertises for the session. Edit presets apply to file edits. Hermes can still ask about sensitive paths or commands. Answer each prompt using the choices Hermes supplies.
 
+After sending your first message, you can rename a saved conversation
+when Hermes exposes its built-in /title command and lists the session.
+Use /compress with an optional focus to summarize a long conversation.
+Hermes decides which messages to retain in its active context.
+
 The local acceptance profile uses a separate `HERMES_HOME` and a simulated OpenAI-compatible provider. It cannot establish that a real account, provider or optional tool works.

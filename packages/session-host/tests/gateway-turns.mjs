@@ -23,7 +23,7 @@ export async function reopenDraft(session,state,provider) {
   return true;
 }
 
-export async function verifyCopilotTitle(session,initial,provider) {
+export async function verifySavedTitle(session,initial,provider) {
   assert.ok(!initial.capabilities.operations['session.rename']?.enabled);
   const state = await session('state.read');
   assert.ok(state.capabilities.operations['session.rename']?.enabled);

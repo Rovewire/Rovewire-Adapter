@@ -898,7 +898,7 @@ test('a restricted argument replacement clears previous details in both live and
 
 test('Copilot command rename is hidden until dispatch and confirmed only once', async t => {
   const r = rig(t,'copilot','1.0.129');
-  r.native.initial.commandRename = true;
+  r.native.initial.commandRename = 'rename';
   const s = await r.create();
   const enabled = async () => (await s.state()).capabilities.operations['session.rename']?.enabled === true;
   assert.equal(await enabled(),false);

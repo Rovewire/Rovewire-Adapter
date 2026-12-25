@@ -157,7 +157,17 @@ export function startupDirectory(agent, cwd, env) {
     /^[a-z]:[\\/]/i.test(env.USERPROFILE) ? env.USERPROFILE : cwd;
 }
 
-export async function connect({ agent, command, args, env, cwd, signal, onEvent = () => {}, request }) {
+// Some agents expose local title changes before adopting session/set_title.
+// Require a qualified built-in and a native listing for confirmation.
+function titleCommand(agent, installed, reported, capabilities) {
+  if (!capabilities.list || capabilities.rename) return;
+  if (agent === 'copilot' && reported === '1.0.129')
+    return {id:'rename',description:'Rename the current session'};
+  if (agent === 'hermes' && installed === '0.22.7+395.g36b29e8' && reported === '0.22.7')
+    return {id:'title',description:'Show or set the session title'};
+}
+
+export async function connect({ agent, installedVersion, command, args, env, cwd, signal, onEvent = () => {}, request }) {
   const config = new SessionConfig(agent);
   let sessionId, opening, reading, turn, closing, selecting;
   let rpc, renaming = false;
@@ -273,13 +283,11 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
   }
 
   const version = initialized.agentInfo?.version;
-  // This Copilot version implements /rename locally but lacks session/set_title.
-  // Require the built-in command and a way to confirm the change.
-  const commandTitles = agent === 'copilot' && version === '1.0.129' && capabilities.list && !capabilities.rename;
+  const commandTitle = titleCommand(agent, installedVersion, version, capabilities);
   function snapshot(value = config.snapshot) {
     const commands = value.commands ?? [];
-    if (commandTitles && commands.some(c => c.id === 'rename' && c.description === 'Rename the current session') &&
-        !commands.some(c => c.id === 'skill:rename')) return {...value, commandRename:true};
+    if (commandTitle && commands.some(c => c.id === commandTitle.id && c.description === commandTitle.description) &&
+        !commands.some(c => c.id === 'skill:' + commandTitle.id)) return {...value, commandRename:commandTitle.id};
     return value;
   }
 
@@ -414,10 +422,10 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
   async function renameByCommand(title, signal) {
     if (!stringId(title) || !title.trim() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) throw failure('invalid_request');
     if (!snapshot().commandRename) throw failure('unsupported_capability');
-    // The CLI also acknowledges renaming drafts that it never saves.
+    // Some CLIs acknowledge renaming drafts that they never save.
     if (!await listedSession(signal)) throw failure('unsupported_semantics');
     if (!snapshot().commandRename) throw failure('stale_revision');
-    const prompt = [textBlock('/rename ' + title.trim())];
+    const prompt = [textBlock('/' + commandTitle.id + ' ' + title.trim())];
     let sent = false;
     try {
       const result = await call('session/prompt', {sessionId, prompt}, {signal, onDispatch:() => { sent = true; }});
@@ -435,7 +443,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     requireIdle();
     renaming = true;
     try {
-      if (commandTitles) return await renameByCommand(title, signal);
+      if (commandTitle) return await renameByCommand(title, signal);
       const stored = await call('session/set_title', {sessionId, title});
       if (!stringId(stored?.title)) throw failure('outcome_unknown');
       return stored.title;
@@ -539,5 +547,5 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
   }
 
   return { version:stringId(version) ? version : '', capabilities, list, open, select, prompt,
-    ...(capabilities.steer && { steer }), ...((capabilities.rename || commandTitles) && { rename }), close, exited:rpc.exited };
+    ...(capabilities.steer && { steer }), ...((capabilities.rename || commandTitle) && { rename }), close, exited:rpc.exited };
 }

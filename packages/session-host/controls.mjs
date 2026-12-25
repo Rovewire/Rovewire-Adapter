@@ -30,7 +30,7 @@ export function normalize(config = {}) {
     result[field] = options;
     if (identifier(config[kind])) result[kind] = config[kind];
   }
-  if (config.commandRename === true) result.commandRename = true;
+  if (['rename','title'].includes(config.commandRename)) result.commandRename = config.commandRename;
   if (identifier(config.provider)) result.provider = config.provider;
   // Private comparison data from SessionConfig, never an R3 field or option ID.
   if (typeof config.selectorState === 'string' && config.selectorState) result.selectorState = config.selectorState;

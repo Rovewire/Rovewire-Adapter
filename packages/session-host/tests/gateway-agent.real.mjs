@@ -9,7 +9,7 @@ import test from 'node:test';
 import { sessionAgents } from '@rovewire-labs/common/launch-contract';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
 import { startLoopbackProvider } from './loopback-provider.mjs';
-import { exerciseTurns, forkConversation, reopenDraft, scriptTurns, verifyCopilotTitle, verifyModeReset } from './gateway-turns.mjs';
+import { exerciseTurns, forkConversation, reopenDraft, scriptTurns, verifySavedTitle, verifyModeReset } from './gateway-turns.mjs';
 import { createProfile, readToolReply } from './native-profile.mjs';
 
 const agent = process.env.ROVEWIRE_AGENT;
@@ -177,8 +177,9 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
         assert.ok(switches.includes('model') && switches.includes('reasoning'));
       }
       const result = await turn(session, provider);
-      if (extended && agent === 'copilot' && version === '1.0.129') {
-        await verifyCopilotTitle(session,state,provider);
+      if (extended && (agent === 'copilot' && version === '1.0.129' ||
+          agent === 'hermes' && version === '0.22.7+395.g36b29e8')) {
+        await verifySavedTitle(session,state,provider);
         switches.push('rename');
         state = await session('state.read');
       }
