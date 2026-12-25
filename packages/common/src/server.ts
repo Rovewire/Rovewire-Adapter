@@ -41,6 +41,7 @@ async function read(socket: Socket, frameLimit: number, reserve: () => boolean):
 const loading = new Set([
   'session.create', 'session.bind', 'session.resume', 'session.fork_latest', 'session.rename',
   'model.select', 'reasoning.select', 'permission.select', 'mode.select',
+  'message.submit', 'command.invoke', 'context.compact',
   'sync.snapshot', 'sync.pull', 'state.read', 'history.page',
 ]);
 async function dispatch(host: Connector, token: Buffer, value: unknown, signal: AbortSignal, extend: () => void) {
