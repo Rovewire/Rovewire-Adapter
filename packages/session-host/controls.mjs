@@ -24,6 +24,7 @@ export function normalize(config = {}) {
     result[field] = options;
     if (identifier(config[kind])) result[kind] = config[kind];
   }
+  if (result.model && typeof config.imageInput === 'boolean') result.imageInput = config.imageInput;
   return result;
 }
 
@@ -59,7 +60,8 @@ export function choices(agent, session, live) {
   if (c.models.length || c.model) {
     result.model = {
       ...(c.model ? nativeModel(agent, c.model) : {provider_id:null, model_id:null}), source:source(c.model),
-      revision:revision(c.model, c.reasoning, c.models, c.reasoningOptions),
+      revision:revision(c.model, c.reasoning, c.models, c.reasoningOptions, c.imageInput),
+      ...(typeof c.imageInput === 'boolean' && {image_input:c.imageInput}),
       thinking_level:null, reasoning_effort:c.reasoning ?? null,
     };
   }
