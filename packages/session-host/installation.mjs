@@ -3,7 +3,7 @@ import {
   closeSync, existsSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, dirname, isAbsolute, join, parse, relative, sep, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { selectedPath } from '@rovewire-labs/common/workspace';
 import { Rejection } from '@rovewire-labs/common/session-exchange';
@@ -105,15 +105,20 @@ function local(path, allowShare = false) {
   return path;
 }
 
+function ordinary(path) {
+  if (!windows) return path;
+  return path.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\')
+    .replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
+}
+
 function share(path) {
   if (!windows) return '';
-  const root = parse(path.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\')
-    .replace(/^\\\\\?\\(?=[a-z]:\\)/i, '')).root;
+  const root = win32.parse(ordinary(path)).root;
   return root.startsWith('\\\\') ? root.toLowerCase() : '';
 }
 
 function canonical(path) {
-  const real = local(realpathSync.native(local(path, true)), true);
+  const real = local(ordinary(realpathSync.native(local(path, true))), true);
   requireValid(share(path) === share(real));
   return real;
 }
@@ -373,12 +378,12 @@ function hermesVersion(files, file) {
     if (!lstatSync(repo, { throwIfNoEntry:false })) repo = checkout;
     else requireValid(!existsSync(join(checkout, 'hermes_cli/main.py')));
   }
+  files.owned(repo, 'hermes_cli/main.py');
   const text = metadata(files.owned(repo, 'pyproject.toml'));
   const project = text.split(/^\[project\][ \t]*\r?$/m)[1]?.split(/^\[/m, 1)[0];
   const commands = text.split(/^\[project\.scripts\][ \t]*\r?$/m)[1]?.split(/^\[/m, 1)[0];
   requireValid(/^name\s*=\s*["']hermes-agent["']/m.test(project) &&
     /^hermes\s*=\s*["']hermes_cli\.main:main["']/m.test(commands));
-  files.owned(repo, 'hermes_cli/main.py');
   // Some Hermes builds keep a 0.0.0 placeholder in pyproject.toml. Follow
   // the same release stamp as the CLI without consulting Git or the network.
   if (existsSync(join(repo, 'install-stamp.json'))) {
@@ -404,10 +409,10 @@ export function qoderWindowsRelease(entry, file) {
   const dir = win32.dirname(file);
   const from = win32.dirname(entry);
   requireValid(picked === name || picked === command + '.exe');
-  if (release || win32.basename(from).toLowerCase() === command) {
+  const managed = path => /^\.qoder(?:-cn)?$/i.test(win32.basename(win32.dirname(win32.dirname(path)))) &&
+    /^bin$/i.test(win32.basename(win32.dirname(path)));
+  if (release || managed(from) || managed(dir)) {
     requireValid(win32.relative(from, dir) === '');
-  }
-  if (release) {
     const edition = command === 'qoderclicn' ? '.qoder-cn' : '.qoder';
     requireValid(win32.relative(dir, win32.join(dir, '../../..', edition, 'bin', command)) === '');
   }

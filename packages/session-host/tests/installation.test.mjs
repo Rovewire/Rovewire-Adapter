@@ -258,6 +258,10 @@ test('Qoder Windows activation is confined to one edition and exact version dire
       assert.equal(qoderWindowsRelease(active, target), '1.2.5');
       assert.equal(qoderWindowsRelease(target, target), '1.2.5');
       assert.equal(qoderWindowsRelease(active, active), undefined);
+      const otherCopy = win32.join(dir, other + '.exe');
+      assert.throws(() => qoderWindowsRelease(otherCopy, otherCopy), invalid);
+      const portable = win32.join(base, command + '.exe');
+      assert.equal(qoderWindowsRelease(portable, portable), undefined);
       for (const wrong of [
         win32.join(dir, other + '.exe'),
         win32.join(dir, other + '-1.2.5.exe'),
