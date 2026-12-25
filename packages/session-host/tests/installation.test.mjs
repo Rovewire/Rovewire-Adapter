@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
@@ -157,23 +157,66 @@ test('a package junction may be selected but a redirected dist directory cannot 
   await assert.rejects(f.resolve('kimi-code', 'npm', entry, root), invalid);
 });
 
+function miniMaxRelease(f, key, initialVersion) {
+  const base = join(f.root, '.minimax-code');
+  const root = join(base, 'releases', key, 'node_modules/@minimax-ai/code');
+  const setVersion = version => manifest(root, { name:'@minimax-ai/code', version, bin:{ mcode:'./cli.js' } });
+  setVersion(initialVersion);
+  const entry = write(join(root, 'cli.js'), 'throw Error()');
+  const resolve = (kind = 'managed_package') => f.resolve('minimax-code', kind, entry, root);
+  return { current:join(base, 'current'), root, entry, setVersion, resolve };
+}
+
+test('MiniMax qualification matches the full manifest version up to the first repair suffix', async t => {
+  const f = fixture(t);
+  for (const [key, version, wrong] of [
+    ['0.9.2', '0.9.2', '0.9.10'],
+    ['0.9.2-repair-1-a', '0.9.2', '0.9.2-repair-1-a'],
+    ['0.9.2-rc.1-repair-1-a', '0.9.2-rc.1', '0.9.2'],
+    ['0.9.2-repair-1-a-repair-2-b', '0.9.2', '0.9.2-repair-1-a'],
+  ]) {
+    const release = miniMaxRelease(f, key, version);
+    write(release.current, key + '\r\n');
+    const spec = await release.resolve();
+    assert.equal(spec.version, version);
+    spec.verify();
+    release.setVersion(wrong);
+    assert.throws(spec.verify, invalid);
+    for (const kind of ['managed_package', 'npm']) await assert.rejects(release.resolve(kind), invalid);
+  }
+});
+
 test('MiniMax managed release must remain current, including during a later session launch', async t => {
   const f = fixture(t);
-  const base = join(f.root, '.minimax-code');
-  const current = write(join(base, 'current'), '0.9.2\r\n');
-  const root = join(base, 'releases/0.9.2/node_modules/@minimax-ai/code');
-  manifest(root, { name:'@minimax-ai/code', version:'0.9.2', bin:{ mcode:'./cli.js' } });
-  const entry = write(join(root, 'cli.js'), 'throw Error()');
-  const spec = await f.resolve('minimax-code', 'managed_package', entry, root);
+  const { current, entry, resolve } = miniMaxRelease(f, '0.9.2', '0.9.2');
+  write(current, '0.9.2\r\n');
+  const spec = await resolve();
   assert.equal(spec.command, process.execPath);
   assert.deepEqual(spec.args, [entry, 'acp']);
   for (const value of ['0.9.3', '../0.9.2', '0.9.3/../0.9.2']) {
     write(current, value);
     assert.throws(spec.verify, invalid);
-    for (const kind of ['managed_package', 'npm']) {
-      await assert.rejects(f.resolve('minimax-code', kind, entry, root), invalid);
-    }
+    for (const kind of ['managed_package', 'npm']) await assert.rejects(resolve(kind), invalid);
   }
+});
+
+test('MiniMax reconnect rejects a switched repair or a replacement package at the same path', async t => {
+  const f = fixture(t);
+  const original = miniMaxRelease(f, '0.9.2', '0.9.2');
+  const key = '0.9.2-repair-1-a';
+  const repair = miniMaxRelease(f, key, '0.9.2');
+  write(original.current, '0.9.2');
+  const before = await original.resolve();
+  write(original.current, key);
+  assert.throws(before.verify, invalid);
+  await assert.rejects(original.resolve(), invalid);
+  const repaired = await repair.resolve();
+  repaired.verify();
+  renameSync(repair.root, repair.root + '.previous');
+  miniMaxRelease(f, key, '0.9.2');
+  assert.throws(repaired.verify, invalid);
+  const replacement = await repair.resolve();
+  replacement.verify();
 });
 
 // A stand-in for the addon loader. The selected CLI and the installer's

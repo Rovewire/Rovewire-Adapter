@@ -262,13 +262,15 @@ function platformEntry(files, agent, root, entry, pkg, prefix) {
   throw new Rejection('invalid_host_binary');
 }
 
-function release(files, root, kind) {
+function release(files, root, kind, packageVersion) {
   const dir = join(root, '../../..');
   const releases = dirname(dir);
   if (kind === 'npm' && basename(releases).toLowerCase() !== 'releases') return;
   requireValid(basename(releases).toLowerCase() === 'releases' && same(root, join(dir, 'node_modules/@minimax-ai/code')));
   const current = metadata(files.owned(dirname(releases), 'current')).trim();
-  requireValid(/^\d[\w.-]{0,127}$/.test(current) && current === basename(dir));
+  requireValid(/^\d[\w.-]{0,127}$/.test(current) && !current.endsWith('.') && current === basename(dir));
+  // A repair changes the release directory, but keeps the original package version.
+  requireValid(packageVersion === current.split('-repair-', 1)[0]);
 }
 
 // MCode's verify-native-install.mjs can download and replace bindings. Only
@@ -316,7 +318,7 @@ function packageEntry(files, agent, kind, root, entry) {
     const file = files.owned(root, script);
     const selected = { file, js:true, version:pkg.version };
     if (agent === 'minimax-code') {
-      release(files, root, kind);
+      release(files, root, kind, pkg.version);
       const sqlite = pkg.optionalDependencies?.['better-sqlite3'] ?? pkg.dependencies?.['better-sqlite3'];
       if (sqlite !== undefined) selected.sqlite = sqliteDependency(files, file, sqlite);
     }
