@@ -7,18 +7,24 @@ on:
       - packages/**
       - schemas/**
       - catalog.json
+      - keys/adapter-index-public.pem
+      - release.config.json
       - scripts/*.mjs
       - LICENSE
       - .github/workflows/common.yml
+      - .github/workflows/release.yml
   push:
     branches: [main]
     paths:
       - packages/**
       - schemas/**
       - catalog.json
+      - keys/adapter-index-public.pem
+      - release.config.json
       - scripts/*.mjs
       - LICENSE
       - .github/workflows/common.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
@@ -26,11 +32,11 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        node: ['22.14.0', '24']
+        node: ['22.14.0', '24.17.0']
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,26 +46,49 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: packages/common/package-lock.json
-      - name: Check discovery, package, catalog and ZIP contracts
+      - name: Check discovery, package and catalog contracts
+        run: node scripts/validate-contracts.mjs
+      - name: Test contract validation on the minimum common runtime
+        if: matrix.node == '22.14.0'
+        run: node --test --test-concurrency=1 scripts/validate-contracts.test.mjs
+      - name: Check distribution, updates and release compatibility
+        if: matrix.node == '24.17.0'
+        run: node --test --test-concurrency=1 scripts/*.test.mjs
+      - name: Rebuild adapters, compare frozen artifacts and verify updates with an ephemeral key
+        if: matrix.node == '24.17.0'
         run: |
-          node scripts/validate-contracts.mjs
-          node --test scripts/validate-contracts.test.mjs
-      - name: Rebuild independent adapters and compare frozen artifact metadata
-        if: matrix.node == '24'
-        run: |
-          for id in codex claude-code antigravity dsh pi; do
-            node scripts/build-adapter.mjs --adapter "$id" --platform windows --arch x64 --out dist
-          done
+          node scripts/build-adapter.mjs --all --platform windows --arch x64 --out dist
           node scripts/build-catalog.mjs
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
+          import { generateKeyPairSync } from 'node:crypto';
+          import { buildUpdates } from './scripts/build-updates.mjs';
           import { ids, json } from './scripts/validate-contracts.mjs';
+          import { verifyIndex } from './scripts/verify-index.mjs';
           const frozen = json('catalog.json');
           const built = json('dist/catalog.json');
-          for (const id of ids) assert.deepEqual(built.adapters[id].artifacts, frozen.adapters[id].artifacts);
+          const plan = {};
+          for (const id of ids) {
+            assert.deepEqual(built.adapters[id].artifacts, frozen.adapters[id].artifacts);
+            plan[id] = { version: built.catalog_version, notes: 'CI verification for ' + id };
+          }
+          const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+          buildUpdates('dist', plan, 'dist/updates', privateKey);
+          const index = verifyIndex({
+            indexPathOrObject: 'dist/updates/index.json',
+            publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }),
+            zipDir: 'dist/updates', freshDir: 'dist',
+          });
+          assert.deepEqual(Object.keys(index.adapters), ids);
           JS
       - name: Test common and verify extracted integration archive
         run: node scripts/build-integration.mjs
+      - name: Test shared session host with the compiled common package
+        if: matrix.node == '24.17.0'
+        working-directory: packages/session-host
+        run: |
+          npm ci --ignore-scripts
+          npm test
       - name: Check ZIP digest
         working-directory: dist
         run: sha256sum -c *.zip.sha256

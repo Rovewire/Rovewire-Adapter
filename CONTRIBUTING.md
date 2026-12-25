@@ -7,40 +7,52 @@ Thank you for contributing to `Rovewire-Adapter`. This repository hosts first-pa
 ```text
 Rovewire-Adapter/
 ├── packages/
-│   ├── common/                              # Gateway transport, R3 contracts, live windows and shared tests
+│   ├── common/                              # Gateway transport, R3 contracts, live windows, server and journal
 │   ├── operations.json                      # Synchronized R3 operation registry
 │   ├── host-session-r3-{request,response}.schema.json
 │   ├── contract-fixtures.json               # Shared cross-repo contract fixtures
 │   ├── prepare.mjs                          # Copies CLI host sources for Claude Code and Antigravity
 │   ├── pi/                                  # Pi coding agent adapter (@rovewire-labs/pi-rovewire)
 │   ├── dsh/                                 # DeepSeek Harness adapter (@rovewire-labs/dsh-rovewire)
-│   ├── cli-host/                            # Shared R3 server and journal for text CLI connectors
+│   ├── cli-host/                            # Shared TypeScript host for the two CLI connectors
 │   ├── claude-code/                         # Claude Code CLI connector
 │   ├── antigravity/                         # Antigravity CLI connector
-│   └── codex/                               # OpenAI Codex CLI / Desktop adapter (@rovewire-labs/codex-rovewire)
+│   ├── codex/                               # OpenAI Codex CLI / Desktop adapter (@rovewire-labs/codex-rovewire)
+│   ├── session-host/                        # Shared Node 24 ES modules, native drivers and tests
+│   └── <agent-id>/                          # Each session-host candidate owns adapter.json, discovery.json and README.md
+├── scripts/                                 # Adapter IDs, managed launcher, packaging and verification
 ├── docs/
 │   ├── adapter-authoring-guide.md           # Full guide to authoring and qualifying an R3 adapter
 │   ├── acceptance.md                        # Real-Gateway and real-host local acceptance steps
+│   ├── managed-host-control.md              # Private owner commands and host lifecycle
+│   ├── release-contracts.md                 # Discovery, archives and catalog
 │   └── migration.md                         # Import history and R3 cutover notes
-└── .github/workflows/                       # Independent CI workflows per package + dependency policy
+└── .github/workflows/                       # Shared and package CI, dependency policy and release workflow
 ```
 
 ## Key engineering rules
 
-1. **Single source of truth for shared R3 code:** Always edit shared files under `packages/common/src/` and `packages/*.json`. The build generates `contract-data.ts` from the registry and schemas.
-2. **No workspace hoisting:** Each package under `packages/<name>/` keeps its own `package.json`, `package-lock.json`, and `tsconfig*.json`. Do not add a root `package.json` or a runtime dependency on another adapter. Use `file:../common` for the shared runtime.
-3. **Pure R3, capability-driven:** Do not add legacy R1/R2 fallback paths, compatibility switches, or host-name conditionals. Declare real capabilities honestly in your adapter's `Manifest` and fail closed on unsupported operations or incompatible host binaries.
-4. **Official host interfaces only:** Never directly mutate another host's private SQLite databases, UI state stores, lock files, or user configuration files. Interact strictly through official host protocols, RPCs, or SDKs.
-5. **Deterministic tests (no fixed `sleep`):** Synchronize asynchronous test steps with protocol events, barriers, or condition gates rather than fixed timers so results remain deterministic across operating systems and hardware.
-6. **Cross-platform compatibility:** Consider Windows, macOS, and Linux path normalization, process termination, file locking, and binary discovery rules. Avoid shell string interpolation when spawning native host executables.
-7. **Zero secrets and self-contained public docs:** Never commit credentials, tokens, private host directories, or real private user transcripts. Documentation and comments in this repository must be self-contained or link only to public `Rovewire` documentation (`https://github.com/Rovewire/Rovewire`).
+1. Edit shared R3 helpers in `packages/common/src/`. Keep the JSON registry, schemas and fixtures in `packages/` synchronized with [Rovewire](https://github.com/Rovewire/Rovewire). The build generates `contract-data.ts`.
+2. Keep installs local to each npm package. Use `file:../common` for the shared runtime. The ten session-host candidates share one test package and use Node built-ins and common at runtime. Keep their driver modules in `packages/session-host/` and avoid dependencies on other adapters.
+3. Route R3 capabilities by manifest and live state. Declare the 52 required entries even when disabled. Omit unsupported optional mode controls. Keep host-specific translation in the driver.
+4. Use official host protocols, RPCs or SDKs. Preserve native presets, approval choices and user responses. Never add a tool policy, answer for the user, change global defaults or edit private host stores and locks. Keep transport authentication, grant checks and read-only routing intact.
+5. Synchronize tests with events, barriers or observed conditions. Avoid fixed sleeps.
+6. Account for Windows, macOS and Linux paths, process termination, locks and binary discovery. Spawn executables directly with argument arrays.
+7. Keep credentials, tokens, private paths and user transcripts out of the repository. Use self-contained explanations or public documentation.
 
 ## Local development and verification
 
-Run checks inside each affected package (or all five when changing shared `packages/*` files):
+Use Node 24.17.0 or later in the Node 24 line. Start at the repository root.
+Rebuild common after editing its sources or contract inputs. Run the affected
+suites in sequence. Shared R3 changes require both the session-host suite and
+the five compiled adapters.
 
 ```sh
 node scripts/build-common.mjs
+
+# One shared suite for all ten session-host candidates
+npm --prefix packages/session-host ci --ignore-scripts
+npm --prefix packages/session-host test
 
 # Pi
 npm --prefix packages/pi ci
@@ -71,12 +83,16 @@ for package in claude-code antigravity; do
 done
 ```
 
-For real-host and paired Gateway qualification (using isolated temporary homes and loopback mock models), follow [docs/acceptance.md](docs/acceptance.md).
+For archive changes, follow [release contracts](docs/release-contracts.md).
+For native installations and paired Gateway runs, follow
+[local acceptance](docs/acceptance.md). Record simulated providers and
+real accounts separately.
 
 ## Pull request checklist
 
-- [ ] Shared `packages/common/src/` or schema edits have been verified across **all five** packages (`pi`, `dsh`, `codex`, `claude-code`, `antigravity`).
-- [ ] Any new capability is reflected in the adapter `Manifest`, schema/fixtures, negative authorization/rejection tests, and package `README.md`.
+- [ ] Shared changes cover both runtime paths and the [full candidate registry](scripts/adapter-ids.mjs).
+- [ ] New capabilities have manifest, schema, fixture and setup documentation coverage, including tests for unsupported operations, stale revisions and unauthorized writes.
+- [ ] Permission and interaction changes preserve native choices and send only the user's selected response.
 - [ ] No credentials, private paths, or fixed `sleep` synchronization were introduced.
 - [ ] `git diff --check` passes cleanly and CI workflows (`.github/workflows/{common,pi,dsh,codex,cli-hosts,dependency-policy}.yml`) pass.
 - [ ] For new adapters, read and satisfy all requirements in [docs/adapter-authoring-guide.md](docs/adapter-authoring-guide.md).
@@ -107,22 +123,28 @@ Examples with `base_version` set to `0.0.1`:
 Rules:
 
 - Only edit `base_version` in `release.config.json` when you want to advance positions 1–3. Positions 4–6 are computed by the GitHub Actions release workflow; never edit or hardcode dates or daily counters manually.
-- Sequence number `N` is counted from existing release tags for the current date, so releases on different days never collide and re-running a release on the same day never reuses a published version.
+- Set `N` to one more than the highest tagged sequence for that Shanghai date. Start at 1 when there are no matching tags.
 - Release tags are immutable once published. If a release has a defect, publish a new release with the next sequence number instead of overwriting an existing tag or release.
 
 ### Adapter package versions and release tags
 
-All adapter-facing versions use one complete six-part numeric version: `adapter.json` `version`, `package.json` `version`, `catalog.json` `catalog_version` and artifact URLs, the signed update index payload `version`, update ZIP names, and manifest `adapter_version` all equal `release_version`. Each component has 1–6 digits and the launcher accepts 1–6 numeric components; the normal form is `<super-major>.<major>.<minor>.<YY>.<MMDD>.<N>`, for example `0.0.1.26.1224.1`. No trailing version fragment is truncated or reused.
+All adapter-facing versions use the same complete six-part `release_version`.
+This covers `adapter.json`, the runtime `package.json`, the catalog version and
+artifact URLs, the signed update index, ZIP names and manifest `adapter_version`.
+The builder generates the runtime package metadata for session-host candidates
+from each adapter descriptor. The shared test package has its own version.
+Each component has 1–6 digits and the launcher accepts 1–6 numeric components.
 
 - `release_version` and `adapter_version` are the same complete six-part value (`0.0.1.26.1224.1`), shown on the release page and recorded in `release-manifest.json`.
-- The only release tag is v<release_version>. Installation and updates use the same five immutable archives. The signed index is attached to this release. See [Adapter updates](ADAPTER-UPDATES.md).
-- Release archives are flat: each adapter ZIP unpacks directly to `launch.mjs`, `adapter.json`, `dist/`, and `node_modules/` without nested ZIP archives. The release asset list also includes `release-manifest.json` (indexing every file name, size, SHA-256, URL, and version) and `SHA256SUMS.txt`.
+- Use the tag `v<release_version>`. Installation and updates use the same immutable ZIP for each adapter. See [Adapter updates](ADAPTER-UPDATES.md).
+- Each ZIP places `launch.mjs` and `adapter.json` at its root. The [archive layout](docs/release-contracts.md#archive-layout) depends on the runtime. Keep the manifest and checksums consistent with the exact files staged.
 
 ### Release workflow safety
 
 - Release workflow: `.github/workflows/release.yml` (manual `workflow_dispatch` for production releases with `dry_run=false`; pushes that change `release.config.json` only run a dry-run build and verification).
 - Signing key: the Ed25519 private key for `index.json` lives only in the GitHub Actions secret `ADAPTER_INDEX_SIGNING_KEY`. Never commit private keys or print them in logs. The public verification key is stored in `keys/adapter-index-public.pem`.
 - The release workflow builds one draft first, downloads the uploaded assets back from GitHub to verify their SHA-256 digests, and only publishes them after verification succeeds.
+
 ### Automated release notes
 
 Write Conventional Commit subjects in English. The workflow groups them into CHANGELOG.md with short hashes and available PR links. The same text appears on the release page.

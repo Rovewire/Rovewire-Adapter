@@ -2,31 +2,59 @@
 
 This guide explains how to design, implement, and qualify a Host Session revision 3 (`host_session_v1_r3`) adapter for a local coding agent or harness in `Rovewire-Adapter`.
 
-The canonical protocol design and compiled JSON Schemas live in the public [`Rovewire`](https://github.com/Rovewire/Rovewire) repository (`docs/design/host-session-r3.md` and `docs/schemas/host-session-r3/`). Shared TypeScript helpers in this repository (`packages/common/src/session-exchange.ts`, `packages/common/src/live-window.ts`, `packages/common/src/manifest.ts`) implement the common wire, windowing, and manifest validation layers.
+The public [Rovewire](https://github.com/Rovewire/Rovewire) repository defines the protocol in `docs/design/host-session-r3.md` and `docs/schemas/host-session-r3/`. Use the [local registry](../packages/operations.json) and the [common package exports](../packages/common/package.json) to implement it.
 
 ---
 
 ## 1. Responsibility boundary
 
-Rovewire separates responsibilities strictly across four layers:
+- The **native host** owns its sessions, execution, tool runs, approvals, native files and durable history.
+- The **adapter** supplies discovery rules, validates the selected installation, translates between R3 and native protocols, manages its own processes and reports bounded live events and receipts.
+- **Core and Gateway** handle peer authentication, capability intersection, grants, durable request ledgers, idempotency, view cursors and resource transfer.
+- The **client** presents capabilities and state from `Manifest` and `State` without branching on host names.
 
-- **Native host (DSH, Pi, Codex, Claude Code, etc.):** Authoritative owner of native sessions, execution, tool runs, approvals, native files, and durable history.
-- **Adapter (this repository):** Discovers and qualifies native binaries, translates between R3 `host_exchange` (revision 3) and native host protocols, manages host processes and writer locks, enforces bounded in-flight live windows, and supplies read-only admission/completion evidence.
-- **Core & Gateway (`Rovewire`):** Owns peer authentication, capability intersection, workspace/operation grants, durable request ledgers, idempotency, view cursors, and resource transfer.
-- **Workbench / Client UI:** Projects state and capabilities dynamically from `Manifest` and `State`, never branching on host names.
-
-Adapters must **never** bypass Core authorization, fabricate capabilities the host does not natively provide, or directly edit a host's private SQLite databases, UI state stores, or user `config.toml` files.
+Keep transport authentication, workspace grants and binding checks independent
+of native tool permissions. A writable binding lets an authorized peer submit
+a request. The agent decides whether a tool runs. Adapters must never add a
+tool filter, fabricate a capability or edit a host's private stores or global
+configuration.
 
 ---
 
 ## 2. Protocol handshake and Capability Manifest
 
-1. **Single wire contract:** Negotiate `capability: "host_session_v1_r3"`, `method: "host_exchange"`, and integer `revision: 3` over authenticated local transport. Reject wrong revisions, unknown fields, and retired operations before dispatch with `unsupported_capability` or `invalid_request`.
-2. **Closed Capability Manifest:** Advertise every operation in `packages/operations.json` explicitly via `Manifest.operations` (using `packages/common/src/manifest.ts`).
-   - Only set `enabled: true` when the native host version and active runtime services actually support that operation.
+1. Negotiate `capability: "host_session_v1_r3"`, `method: "host_exchange"` and integer `revision: 3` over authenticated local transport. Reject wrong revisions, unknown fields and retired operations before dispatch.
+2. Use `manifest()` from `@rovewire-labs/common/manifest` to build `Manifest.operations`. The registry contains **52 mandatory entries and two optional operations**. Every manifest must include each mandatory entry, with `enabled: false` where unsupported.
+   - Advertise `mode.list` and `mode.select` only when the corresponding native operation is available. The helper omits disabled optional entries so existing manifests keep their shape and profile epoch. Consumers must handle absent keys.
    - Declare exact `directions`, `modes`, `kinds`, `scopes`, `preconditions`, `receipts`, `placements`, and hard `limits`.
-   - Use first-class R3 operations for permissions (`permission.list`/`permission.select`), turn file changes (`changes.summary`/`changes.diff`), model/reasoning selection (`model.list`/`model.select`/`reasoning.select`), interactions (`interaction.claim`/`interaction.read`/`interaction.respond`), and writer release (`session.release`). Do **not** smuggle core session features into `extension.invoke`.
-3. **Provider identity:** Treat `provider_id` as a first-class native identifier. Never inject temporary custom provider aliases into real user sessions that would break continuation in the host's native desktop client.
+   - Use the registered operations for session controls, changes, models, interactions and writer release. Reserve `extension.invoke` for declared extensions.
+3. Preserve native `provider_id` values so sessions remain usable in the original host. Keep temporary provider aliases out of real user sessions.
+
+### Native permissions and session modes
+
+Map each selector by its native meaning. Kimi Code can expose permission
+presets through the Agent Client Protocol (ACP) mode field. OpenCode uses
+that field for agent choices such as Build and Plan. Preserve the complete
+set of native IDs, labels and choices.
+Never split one selector into two, infer tool rights from a workflow label
+or supply a fallback preset.
+
+| Native control | Read | Session selection | State |
+| --- | --- | --- | --- |
+| Permission preset | `permission.list` | `permission.select` with `selection.preset_id` | `session.permissions` → `permissions` |
+| Independent session mode | `mode.list` | `mode.select` with `mode_id` | `session.mode` → `mode` |
+
+Both list operations are reads. The Gateway's managed control path still
+requires a registered managed installation and workspace write access.
+Never infer that access from the agent ID or a native permission preset.
+
+For the shared session host, page through `items` and use the matching
+`current.revision` as `if_match.entity_revision` alongside
+`if_match.profile_epoch`. Submit `scope: "session"` on a writable, idle binding.
+Refresh after a stale revision. A completed mode change returns
+`scope_effect: "session"`, the confirmed `current` value and its new
+`revision`. Distinguish cached or unknown state from an effective native
+value. Leave global defaults untouched.
 
 ---
 
@@ -55,8 +83,8 @@ native host's ownership rules.
 4. Serialize competing starts per native session and storage domain. Preserve
    native ownership across aliases. Reject excess work before dispatch.
    Do not evict active writers or signal another process. Claim an external
-   lock only from a real native ownership probe, never from a file name or
-   process presence; a residual lock file does not prove occupancy.
+   lock only from a real native ownership probe. A process name or residual
+   lock file does not prove occupancy.
 5. A tab disconnect detaches its view. It does not cancel work or hand back
    a session. A connector shutdown must stop only its own processes.
 
@@ -68,6 +96,14 @@ native host's ownership rules.
 | [Pi](../packages/pi/src/host.ts) | Session discovery and JSONL projection. An existing RPC can answer live questions. | A continue open may acquire an adapter lease. Creation, explicit resume and authorized mutations can open a per-session RPC. After nine idle seconds, verify the durable leaf, close the child and release the lease. |
 | [DSH](../packages/dsh/src/dsh-host.ts) | Observe through the native query service and controller. | Keep the shared controller. Route mutations to the addressed session. Pending input or queued work keeps the session occupied even between turns. Never terminate the controller to release one session. |
 | [Claude Code and Antigravity](../packages/cli-host/host.ts) | Read the installation journal. Optional discovery indexes native transcripts or ACP sessions within granted roots. | Reserve the turn durably before starting a fresh CLI. Resume with the exact recorded conversation ID. Require matching output and clean exit. Allow one active writer per session and four per installation. |
+| [Shared session host](../packages/session-host/host.mjs) | Use the installation journal for passive reads. Import only from a matching workspace. A read binding requires safe replay for a new import. | Reserve a slot before startup. Each native child serves one session. Reuse an idle child or reload the exact native ID. Retire only recoverable idle children and wait for exit before reusing a slot. |
+
+The [session pool](../packages/session-host/pool.mjs) holds up to two
+children per installation, including cooling writers. An idle child with
+native load or resume support can retire after nine seconds, on explicit
+release or when another session needs a slot. A child without a recovery
+path stays resident. Report backpressure when no slot can be reclaimed.
+Keep an interrupted journal turn with an uncertain outcome read-only.
 
 Pi's command completion returns no live commands when the RPC is absent.
 A cold `model.list` reads Pi's effective model directory from the installed
@@ -100,8 +136,8 @@ until exclusive continuation is established.
 - Recheck the runtime identity and timer after asynchronous observations.
   A new write invalidates an older retirement check. Once draining starts,
   exclude new writes until exit. A failed close must retain the lease.
-- Only advertise explicit release with native evidence. For Codex,
-  `completed` requires `process_exit`. A timeout with an `accepted` receipt
+- Only advertise explicit release with native evidence. For Codex and the
+  shared session host, `completed` requires `process_exit`. A timeout with an `accepted` receipt
   still needs confirmation. A completed release proves that our writer exited.
   Another application may have acquired the thread immediately.
 - Resume the original thread under the same home, workspace and provider.
@@ -127,7 +163,7 @@ Report session ownership honestly instead of collapsing everything into `busy | 
 | `occupancy` | Derived `state` | Meaning | Required adapter behavior |
 | --- | --- | --- | --- |
 | `managed_active` | `busy` | This adapter instance owns an active turn, pending interaction, or active queue | Maintain live baseline/frames; expose only supported live controls |
-| `managed_cooling` | `idle` | This adapter recently finished a turn and still holds an exclusive writer lock during the short cooling window | Allow instant follow-up or explicit `session.release` |
+| `managed_cooling` | `idle` | This adapter retains an idle writer | Allow follow-up or explicit `session.release` when advertised and safe |
 | `external_locked` | `unknown` | A real ownership probe finds a live external writer (for example, a native desktop app) holding the native writer lock | Keep read-only; reject writes without queueing or waiting; suppress misleading cold-read `interrupted` states; forbid fake cancel/approval actions; permit retry after release or a fork that leaves the source untouched |
 | `detached_idle` | `idle` | No adapter writer owns the session and a real ownership probe confirms that no external writer holds it; for Codex, an absent or unheld lock file, including a residual file | Permit authorized write intents |
 | `external_unknown` | `unknown` | External occupancy cannot be proven (for example, an uncoordinated terminal process, an absent ownership mechanism, or a failed or unavailable OS lock probe) | Never silently report `idle` on probe failure; allow explicit user recheck or safe continuation attempt |
@@ -183,8 +219,9 @@ Every adapter uses `packages/common/src/live-window.ts` to support seamless mid-
 
 ## 6. Interactions, idempotency, and recovery
 
-- **Separate read-only summary from exclusive claim:** `state.read` and `catalog.list` must return only `pending_interactions_summary` and must **never** claim exclusive response ownership (for example, DSH's 60-second claim). Require explicit `interaction.claim` when `claim_mode: "explicit"`.
-- **Exact decision sets and semantics:** Intersect runtime-offered decisions (such as Codex `availableDecisions`) with authorized, losslessly encodable choices. Keep `decline` (reject action, turn continues) distinct from `cancel` (reject and request turn interrupt).
+- In `state.read` and `catalog.list`, expose only the pending summary for interactions. These reads never claim a question. Use `interaction.claim` when `claim_mode: "explicit"`, then `interaction.read` for the pending details.
+- Relay the native question and every offered choice, preserving IDs, labels, scope and meaning. For a shared session-host approval with distinct native choices, return the selected option ID in `answer.value`. Never collapse a persistent option into a session choice or treat cancellation as a decline.
+- Match `interaction.respond` to the authorized peer, binding, live request, interaction ID, revision and claim where required. Forward the user's answer once. Do not infer an answer from a preset, a timeout, a disconnect or a previous response. Surface unsupported encodings or withdrawn requests without inventing an approval or denial.
 - **Receipt honesty (`accepted` vs `completed`):** Return `completed` / `applied` only after verifying matched native terminal evidence (for example, matched `turn/completed` with `status: "interrupted"` for cancellation). If a write's outcome is ambiguous after disconnect or crash, report `outcome_unknown` (`effect: "unknown"`) and resolve via read-only `request.lookup` evidence—never auto-replay ambiguous writes.
 - **Non-monotonic history recovery:** When external writes, reverts, or branch changes invalidate a view cursor, return structured `{ resync_required: true, reason, view_id, head, restart: "history.page" }` so clients resynchronize cleanly without error banners.
 
@@ -192,7 +229,7 @@ Every adapter uses `packages/common/src/live-window.ts` to support seamless mid-
 
 ## 7. Binary discovery and compatibility gates
 
-1. **Deterministic discovery order:** `explicit user override -> native desktop-bundled binary -> official PATH CLI`. If an explicit override is invalid, fail immediately instead of silently falling back.
+1. Use the candidate's `discovery.json` for read-only discovery. Resolve shims and package metadata without running them. Qualify only the selected entry. An invalid explicit choice must fail without falling back to another installation.
 2. **Identity and version verification:** Verify actual package name/publisher and native version before touching any user home directory (for example, verify `@earendil-works/pi-coding-agent` for Pi; reject incompatible legacy Codex CLIs such as `0.141.0` against newer stores with a clear `incompatible_kernel` / `incompatible_store` error and remedy instead of returning an empty session list).
 3. **Cross-platform safety:** Spawn native executables directly with argument arrays (`shell: false`), normalize paths per OS, and never mix WSL and Windows home directories or lock domains.
 
@@ -200,18 +237,36 @@ Every adapter uses `packages/common/src/live-window.ts` to support seamless mid-
 
 ## 8. Package skeleton and qualification checklist
 
-Create a new package under `packages/<host>/` mirroring `packages/codex/`:
+Each `packages/<agent-id>/` owns its `adapter.json`, `discovery.json` and
+setup guide. Keep the [build registry](../scripts/adapter-ids.mjs), launch
+contract, discovery and catalog schemas, launcher and Gateway registration
+in sync. Choose the implementation that fits the native interface.
 
-- `package.json` (`@rovewire-labs/common` dependency set to `file:../common`, independent `package-lock.json`, `typecheck`, `build`, `test`, `test:real`)
-- `src/{discovery,compatibility,rpc,reader,writer-pool,occupancy,host,catalog,history,projection,live,interactions,controls,models,permissions,changes,server,cli,index}.ts`
-- `tests/` covering:
-  - Discovery and incompatible binary/store fail-closed rejection;
-  - Reader write-method allowlist enforcement (zero writer spawns during read flows);
-  - Writer pool concurrency, idle cooling release, interaction protection, and `session.release` exit proof;
-  - Native writer-lock probe tests for occupied, free, residual-lock and probe-failure states where the host exposes a per-thread writer lock, including a fork of the latest completed turn while the source is externally locked;
-  - Mid-turn live baseline join, hard byte/frame budget boundary checks, and post-settlement zero retention;
-  - Interaction decision validation, race/withdrawal handling, and cancel/unknown recovery;
-  - Isolated real-host tests (`test:real`) against a temporary home and loopback mock model without secrets or fixed `sleep` waits.
-- `.github/workflows/<host>.yml` running `node ../../scripts/build-common.mjs` from the adapter directory before `npm ci`, `typecheck`, `build`, and `test`.
+- **Shared session host** — put runtime ES modules directly in
+  [packages/session-host](../packages/session-host/) and tests in its
+  `tests/` directory. Reuse the ACP driver where applicable. The launcher
+  loads `startSessionHost` from `./session-host/index.mjs`. All sibling
+  `.mjs` files travel together. Use only Node 24 built-ins and common.
+- **Compiled package** — keep the package manifest, lockfile, TypeScript
+  configuration, sources and tests with the adapter. Link common through
+  `file:../common`. Claude Code and Antigravity also share
+  [cli-host](../packages/cli-host/README.md) through `prepare.mjs --cli`.
 
-Before claiming support, complete the paired Gateway qualification in [docs/acceptance.md](acceptance.md).
+Import common through its public exports. The root includes transport, wire,
+JSON, manifest, session exchange, live window, contract data, workspace and
+launch helpers. Use the dedicated subpaths for the authenticated loopback
+server and the installation journal.
+
+```js
+import { manifest, validRequest, validReply } from '@rovewire-labs/common';
+import { serve } from '@rovewire-labs/common/server';
+import { Journal } from '@rovewire-labs/common/journal';
+```
+
+Cover these cases in deterministic tests and the relevant CI workflow.
+
+- Reject incompatible binaries and stores. Prove passive reads leave writer ownership unchanged.
+- Exercise startup races, cooling, pending work, process exit and uncertain recovery. Where available, test occupied, free, residual and unavailable locks and forks that leave the source untouched.
+- Join mid-turn, reach the live byte and frame limits and confirm settlement frees the window.
+- Validate both a manifest without modes and one with native controls. Check preset fidelity, stale revisions, concurrent or withdrawn questions and exact native answers.
+- Follow [local acceptance](acceptance.md) with isolated profiles and a paired Gateway. Report each installation and provider separately before claiming support.

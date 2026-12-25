@@ -6,36 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildUpdates } from './build-updates.mjs';
 import { verifyIndex } from './verify-index.mjs';
-import { encode, inspect, pack, publish, sha256 } from './archive.mjs';
+import { inspect, pack, publish, sha256 } from './archive.mjs';
+import { fixtureFiles, writeSourceZip } from './adapter-fixture.mjs';
+import { ids, sessionHostIds } from './adapter-ids.mjs';
 import { filename, readAdapter } from './validate-contracts.mjs';
-
-function writeSourceZip(dir, id) {
-  const adapter = readAdapter(id);
-  const name = filename(id, adapter.version);
-  const files = new Map([
-    ['adapter.json', encode(adapter)],
-    ['package.json', encode({ version: adapter.version })],
-    ['launch.mjs', Buffer.from('export {};')],
-    ['licenses/Apache-2.0.txt', Buffer.from('test')],
-    ['node_modules/@rovewire-labs/common/package.json', encode({})],
-  ]);
-  publish(dir, name, pack(files));
-}
 
 test('sign original bytes and refuse modified input', t => {
   const dir = mkdtempSync(join(tmpdir(), 'release-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  const adapterVersion = readAdapter('pi').version;
+  const adapterVersion = writeSourceZip(dir, 'pi').version;
   const name = filename('pi', adapterVersion);
-  const files = new Map([
-    ['adapter.json', encode(readAdapter('pi'))],
-    ['package.json', encode({ version: adapterVersion })],
-    ['launch.mjs', Buffer.from('export {};')],
-    ['licenses/Apache-2.0.txt', Buffer.from('test')],
-    ['node_modules/@rovewire-labs/common/package.json', encode({})],
-  ]);
-  publish(dir, name, pack(files));
   const plan = { pi: { version: adapterVersion, notes: '连接修复' } };
   const out = join(dir, 'out');
   buildUpdates(dir, plan, out, privateKey);
@@ -105,4 +86,60 @@ test('verifyIndex matches source and target version bytes against fresh-dist dir
   assert.throws(() => verifyIndex({
     indexPathOrObject: join(out, 'index.json'), publicKeyPem, zipDir: out, freshDir: source,
   }), /differs from initial/);
+});
+
+test('all adapter types sign identically in different plan orders and retain their original ZIP bytes', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'all-updates-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const plan = ids.map(id => [id, { version: writeSourceZip(dir, id).version, notes: 'Update ' + id }]);
+  const out = join(dir, 'updates');
+  const reversed = join(dir, 'reversed');
+  buildUpdates(dir, Object.fromEntries(plan), out, privateKey);
+  buildUpdates(dir, Object.fromEntries(plan.toReversed()), reversed, privateKey);
+  const index = join(out, 'index.json');
+  assert.deepEqual(readFileSync(index), readFileSync(join(reversed, 'index.json')));
+  const result = verifyIndex({
+    indexPathOrObject: index, publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }),
+    zipDir: out, freshDir: dir,
+  });
+  assert.deepEqual(Object.keys(result.adapters), ids);
+  for (const id of sessionHostIds) {
+    const name = filename(id, result.adapters[id].version);
+    const files = inspect(readFileSync(join(out, name)), ['session-host/index.mjs']);
+    assert.equal(JSON.parse(files.get('adapter.json')).agent_id, id);
+  }
+});
+
+test('signing rejects a substituted session module even with a recomputed sidecar', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'substituted-host-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { privateKey } = generateKeyPairSync('ed25519');
+  const adapter = readAdapter('qoder');
+  const files = fixtureFiles(adapter);
+  files.set('session-host/index.mjs', Buffer.from('export {};'));
+  publish(dir, filename('qoder', adapter.version), pack(files));
+  const out = join(dir, 'updates');
+  assert.throws(() => buildUpdates(dir, { qoder: { version: adapter.version, notes: 'Update' } },
+    out, privateKey), /Session host source mismatch/);
+  assert.equal(existsSync(join(out, 'index.json')), false);
+});
+
+test('even a correctly signed index cannot supply launch directives, URLs or unknown IDs', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'invalid-index-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const entry = { version: '0.0.1.26.1225.1', notes: 'Test', sha256: 'a'.repeat(64), size_bytes: 5 };
+  for (const [adapters, reason] of [
+    [{ 'qoder-cn': entry }, /Unknown adapter/],
+    [{ cursor: { ...entry, command: 'run' } }, /Unexpected index fields/],
+    [{ hermes: { ...entry, url: 'https://example.org' } }, /Unexpected index fields/],
+    [{ cline: { ...entry, size_bytes: 64 * 1024 * 1024 + 1 } }, /Invalid size_bytes/],
+    [{ copilot: entry, cline: { ...entry, version: '0.0.1.26.1225.2' } }, /Mixed release versions/],
+  ]) {
+    const payload = JSON.stringify({ format: 'rovewire-windows-x64-r3-v1', adapters });
+    const signature = sign(null, Buffer.from(payload), privateKey).toString('base64');
+    assert.throws(() => verifyIndex({ indexPathOrObject: { payload, signature }, publicKeyPem, zipDir: dir }), reason);
+  }
 });
