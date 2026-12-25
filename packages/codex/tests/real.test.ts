@@ -129,7 +129,16 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
   try{
     await reader.initialize(true);
     const result=await reader.call('thread/read',{threadId:opened.session_id,includeTurns:true});
-    assert.equal(result.thread.turns.length,3);
+    const markers=['adapter-first','native-middle','adapter-last'];
+    // The paired requester contributes one more turn before the independent
+    // reader reopens the native store.
+    if(process.env.ROVEWIRE_GATEWAY_TEST_BASE)markers.push('gateway-fourth');
+    assert.equal(result.thread.turns.length,markers.length);
+    for(const [index,marker] of markers.entries()){
+      const user=result.thread.turns[index].items.filter((item:Native)=>item.type==='userMessage');
+      assert.equal(user.length,1);
+      assert.equal(JSON.stringify(user).split(marker).length,2,marker);
+    }
   }finally{reader.drain();await reader.exited}
 });
 
