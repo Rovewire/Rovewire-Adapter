@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import childProcess, { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { HostError } from '../errors.js';
 import type {
@@ -35,6 +35,9 @@ interface Pending {
   timer: NodeJS.Timeout;
 }
 
+type ExitStatus = { code: number | null; signal: NodeJS.Signals | null };
+const PIPE_DRAIN_MS = 500;
+
 export class PiRpcProcess extends EventEmitter {
   readonly child: ChildProcessWithoutNullStreams;
   private buffer = '';
@@ -49,9 +52,10 @@ export class PiRpcProcess extends EventEmitter {
   }> = [];
   private settledCount = 0;
   lastSettledRecord: PiRpcRecord | undefined;
-  private exited = false;
-  private resolveExit!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void;
-  private readonly exitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  private exitStatus?: ExitStatus;
+  private exitError?: Error;
+  private resolveExit!: (value: ExitStatus) => void;
+  private readonly exitPromise: Promise<ExitStatus>;
 
   constructor(readonly options: PiProcessOptions) {
     super();
@@ -75,7 +79,7 @@ export class PiRpcProcess extends EventEmitter {
     if (managedTools(options)) childEnv.PI_ROVEWIRE_TOOLS = options.tools?.join(',') ?? '';
     if (options.offline !== false) childEnv.PI_OFFLINE = '1';
     try {
-      this.child = spawn(command, finalArgs, {
+      this.child = childProcess.spawn(command, finalArgs, {
         cwd: options.cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: childEnv
@@ -89,34 +93,63 @@ export class PiRpcProcess extends EventEmitter {
       );
     }
 
-    this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', (chunk: string) => this.onStdout(chunk));
-    this.child.stderr.setEncoding('utf8');
-    this.child.stderr.on('data', (chunk: string) => {
+    // Node can report a spawn failure asynchronously without creating pipes.
+    const child = this.child;
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => this.onStdout(chunk));
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
       this.stderrBuffer = (this.stderrBuffer + chunk).slice(-65536);
       this.emit('stderr', chunk);
     });
+    // A failed write also reaches its callback. Neither it nor a diagnostic
+    // pipe error invalidates a reply already on stdout.
+    child.stdin?.on('error', (error) => this.emit('pipe_error', error));
+    child.stderr?.on('error', (error) => this.emit('pipe_error', error));
+    child.stdout?.on('error', (error) => this.failAll(error));
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
     });
-    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (this.exited) return;
-      this.exited = true;
+    let drainTimer: NodeJS.Timeout | undefined;
+    const finish = (cause?: Error) => {
+      if (!this.exitStatus || this.exitError) return;
+      clearTimeout(drainTimer);
+      const { code, signal } = this.exitStatus;
       const reason = signal ? `signal ${signal}` : `exit code ${code}`;
-      const error = new HostError('execution_failed', `Pi process exited (${reason})`);
-      this.failAll(error);
-      for (const waiter of this.settledWaiters.splice(0)) {
-        clearTimeout(waiter.timer);
-        waiter.reject(error);
-      }
-      this.resolveExit({ code, signal });
+      this.exitError = cause ?? new HostError('execution_failed', `Pi process exited (${reason})`);
+      this.buffer = '';
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      this.failAll(this.exitError);
+      this.resolveExit(this.exitStatus);
       this.emit('exit', { code, signal });
     };
-    this.child.on('exit', (code, signal) => finish(code, signal));
-    this.child.on('close', (code, signal) => finish(code, signal));
-    this.child.on('error', (error) => {
-      this.failAll(error);
-      finish(null, null);
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.exitStatus) return;
+      this.exitStatus = { code, signal };
+      // Complete frames can arrive between exit and close. A descendant may
+      // hold either output pipe open indefinitely, so bound that interval.
+      if (child.stdout?.readable || child.stderr?.readable) {
+        drainTimer = setTimeout(() => finish(), PIPE_DRAIN_MS);
+      } else {
+        finish();
+      }
+    };
+    child.once('exit', onExit);
+    child.once('close', (code, signal) => {
+      this.exitStatus ??= { code, signal };
+      finish();
+    });
+    child.on('error', (error) => {
+      // Failed spawn has no PID. For a live child a failed kill also emits
+      // error, so only a recorded exit status can start draining its pipes.
+      if (!child.pid) {
+        this.exitStatus ??= { code: child.exitCode ?? null, signal: child.signalCode ?? null };
+        finish(error);
+      } else if (child.exitCode != null || child.signalCode != null) {
+        onExit(child.exitCode, child.signalCode);
+      }
     });
   }
 
@@ -132,7 +165,7 @@ export class PiRpcProcess extends EventEmitter {
     return this.settledCount;
   }
 
-  exit(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  exit(): Promise<ExitStatus> {
     return this.exitPromise;
   }
 
@@ -273,6 +306,10 @@ export class PiRpcProcess extends EventEmitter {
         resolve(this.lastSettledRecord);
         return;
       }
+      if (this.exitError) {
+        reject(this.exitError);
+        return;
+      }
       const timer = setTimeout(() => {
         const index = this.settledWaiters.findIndex((waiter) => waiter.timer === timer);
         if (index >= 0) this.settledWaiters.splice(index, 1);
@@ -287,36 +324,35 @@ export class PiRpcProcess extends EventEmitter {
     });
   }
 
-  async close(graceMs = 5000): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-    if (this.exited) return this.exitPromise;
+  async close(graceMs = 5000): Promise<ExitStatus> {
+    if (this.exitStatus) return this.exitPromise;
     try {
-      this.child.stdin.end();
+      this.child.stdin?.end();
     } catch {
       // already closed
     }
-    let graceTimer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<'timeout'>((resolve) => {
-      graceTimer = setTimeout(() => resolve('timeout'), graceMs);
-    });
-    const result = await Promise.race([this.exitPromise, timeout]);
-    if (graceTimer) clearTimeout(graceTimer);
-    if (result !== 'timeout') return result;
+    await this.waitForExit(graceMs);
+    if (this.exitStatus) return this.exitPromise;
     try {
       this.child.kill('SIGKILL');
     } catch {
-      // already gone
+      // A signal failure does not establish whether the process has exited.
     }
-    let killTimer: NodeJS.Timeout | undefined;
-    const killTimeout = new Promise<'timeout'>((resolve) => {
-      killTimer = setTimeout(() => resolve('timeout'), 1000);
+    await this.waitForExit(1000);
+    return this.exitStatus ? this.exitPromise : { code: null, signal: null };
+  }
+
+  private async waitForExit(timeoutMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
     });
-    const killed = await Promise.race([this.exitPromise, killTimeout]);
-    if (killTimer) clearTimeout(killTimer);
-    return killed === 'timeout' ? { code: null, signal: null } : killed;
+    await Promise.race([this.exitPromise, timeout]);
+    clearTimeout(timer);
   }
 
   private async command(command: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
-    if (this.exited) throw new HostError('execution_failed', 'Pi process has exited');
+    if (this.exitStatus) throw new HostError('execution_failed', 'Pi process has exited');
     const id = `pi-rovewire-${++this.sequence}`;
     const framed = JSON.stringify({ ...command, id }) + '\n';
     return new Promise((resolve, reject) => {
@@ -325,6 +361,8 @@ export class PiRpcProcess extends EventEmitter {
         reject(new HostError('execution_failed', `timed out waiting for ${String(command.type)}`));
       }, timeoutMs);
       this.pending.set(id, { command: String(command.type), resolve, reject, timer });
+      // Let the spawn error reject the request with the native failure reason.
+      if (!this.child.pid) return;
       this.write(framed).catch((error) => {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -335,7 +373,7 @@ export class PiRpcProcess extends EventEmitter {
 
   private write(value: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      if (!this.child.stdin.writable) {
+      if (this.exitStatus || !this.child.stdin?.writable) {
         reject(new HostError('execution_failed', 'Pi stdin is closed'));
         return;
       }
@@ -415,6 +453,10 @@ export class PiRpcProcess extends EventEmitter {
       pending.reject(error);
     }
     this.pending.clear();
+    for (const waiter of this.settledWaiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
   }
 }
 
