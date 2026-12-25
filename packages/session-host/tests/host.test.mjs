@@ -1069,6 +1069,31 @@ const imagePrompt = (s,error='unsupported_semantics') => s.call('message.submit'
     {type:'image',id:'asset',resource_id:'gateway-resource'}],
 },{match:{head:s.head},resources:{asset:{media_type:'image/png',data:'YWJj'}},error});
 
+test('Cline 3.0.77 exposes Plan and Act on drafts and keeps live approval choices on saved tasks', async t => {
+  const r = rig(t,'cline','3.0.77');
+  const s = await r.create();
+  const draft = await s.state();
+  const selectMode = (state,mode_id,opts) => s.call('mode.select',{scope:'session',mode_id},
+    {match:{entity_revision:state.mode.revision},...opts});
+  await selectMode(draft,'build');
+  const {turn} = await s.begin('Start a task');
+  turn.finish();
+  const {view} = await s.settled();
+  assert.equal(view.mode.mode_id,'build');
+  assert.ok(!view.capabilities.operations['mode.select']?.enabled);
+  assert.ok((await s.call('mode.list')).items.every(v => !v.selectable));
+  await selectMode(view,'plan',{error:'unsupported_capability'});
+  assert.deepEqual(r.native.selections,[['mode','build']]);
+  await s.call('permission.select',permission('all'),{match:{entity_revision:view.permissions.revision}});
+  assert.equal((await s.state()).permissions.preset_id,'all');
+  await s.call('session.release');
+  await s.call('session.resume');
+  await selectMode(await s.state(),'plan',{error:'unsupported_capability'});
+  const other = await r.create();
+  assert.equal((await other.state()).capabilities.operations['mode.select'].enabled,true);
+  assert.equal((await r.send('host.describe')).hosts[0].operations['mode.select'].enabled,true);
+});
+
 test('Cline 3.0.77 does not advertise or silently drop images even after cached discovery', async t => {
   const r = rig(t,'cline','3.0.77');
   const { Journal } = await import('@rovewire-labs/common/journal');

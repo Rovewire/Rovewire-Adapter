@@ -85,10 +85,14 @@ export class Host {
     const controls = this.#controls(s.config);
     if (!s.native || !s.sequence) controls.commandRename = false;
     const missing = Object.keys(controls).filter(k => this.#flags[k] && !controls[k]);
-    if (!missing.length) return this.capabilities;
-    const key = missing.join(',');
+    // In Cline 3.0.77 first prompt and load both start the core task.
+    // A later mode setter only changes the picker. Tool approval and
+    // model setters, in contrast, still reach the running task.
+    const fixedMode = this.install.agent === 'cline' && this.install.version === '3.0.77' && !!s.native;
+    if (!missing.length && !fixedMode) return this.capabilities;
+    const key = (fixedMode ? 'fixedMode:' : '') + missing.join(',');
     if (!this.#profiles.has(key)) {
-      const flags = {...this.#flags};
+      const flags = {...this.#flags, fixedMode};
       for (const k of missing) delete flags[k];
       this.#profiles.set(key, {...profile(this.install, flags),
         profile_epoch:this.capabilities.profile_epoch});
@@ -819,8 +823,12 @@ export class Host {
         !body.interaction_id || c.interaction_id === body.interaction_id)};
     }
     if (op === 'changes.summary' || op === 'changes.diff') return readChanges(this.#journal, s, x);
-    if (['model.list','permission.list','mode.list','input.candidates'].includes(op))
-      return directory(this.install.agent, s, !!this.#pool.get(s.id)?.session, op, body);
+    if (['model.list','permission.list','mode.list','input.candidates'].includes(op)) {
+      const result = directory(this.install.agent, s, !!this.#pool.get(s.id)?.session, op, body);
+      if (op === 'mode.list' && !sessionOperations['mode.select']?.enabled)
+        for (const item of result.items) item.selectable = false;
+      return result;
+    }
     fault('unsupported_capability');
   }
 

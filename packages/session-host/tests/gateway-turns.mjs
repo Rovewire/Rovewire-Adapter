@@ -135,6 +135,28 @@ export async function verifyModeReset(session, provider) {
   assert.equal((await session('state.read')).mode.mode_id,'act');
 }
 
+export async function verifyStartedMode(session) {
+  const {profile_epoch,mode,capabilities:{operations}} = await session('state.read');
+  assert.ok(!operations['mode.select']?.enabled);
+  assert.ok(operations['permission.select']?.enabled);
+  const {current,items} = await session('mode.list');
+  assert.equal(current.mode_id,'act');
+  assert.ok(items.length && items.every(item => !item.selectable));
+  await assert.rejects(session('mode.select',{scope:'session',mode_id:'plan'},
+    {profile_epoch,entity_revision:mode.revision}), {code:'unsupported_capability'});
+  assert.equal((await session('state.read')).mode.mode_id,'act');
+  const presets = await session('permission.list');
+  const other = presets.items.find(item => item.selectable && item.id !== presets.current.preset_id);
+  assert.ok(other);
+  for (const preset_id of [other.id, presets.current.preset_id]) {
+    const live = await session('state.read');
+    const result = await session('permission.select',{scope:'session',selection:{preset_id}},
+      {profile_epoch:live.profile_epoch,entity_revision:live.permissions.revision});
+    assert.equal(result.current.preset_id,preset_id);
+    assert.equal((await session('state.read')).permissions.preset_id,preset_id);
+  }
+}
+
 export async function exerciseTurns(session, script) {
   const before = await session('state.read');
   const {operations, content} = before.capabilities;

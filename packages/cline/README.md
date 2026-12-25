@@ -21,9 +21,11 @@ provider, configure it in Cline and start a new session.
 
 With Cline CLI 3.0.77, choose **Plan** or **Act** before sending the first
 message. Cline [starts the session with that mode](https://github.com/cline/cline/blob/cli-v3.0.77/apps/cli/src/acp/acpAgent.ts#L694-L793).
-A [later mode change](https://github.com/cline/cline/blob/cli-v3.0.77/apps/cli/src/acp/acpAgent.ts#L536-L546)
-updates the selector, but the running session keeps its initial mode.
-To change modes, start a new session and choose the mode before sending.
+The [native mode setter](https://github.com/cline/cline/blob/cli-v3.0.77/apps/cli/src/acp/acpAgent.ts#L536-L546)
+cannot change the mode of an existing task. Rovewire shows that mode as
+read-only after the first prompt and on reopened tasks. You can still
+change the model and Auto-approve tools setting. To use a different mode,
+start a new session and choose the mode before sending.
 
 ## Reopening a task
 

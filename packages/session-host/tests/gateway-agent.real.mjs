@@ -9,7 +9,7 @@ import test from 'node:test';
 import { sessionAgents } from '@rovewire-labs/common/launch-contract';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
 import { startLoopbackProvider } from './loopback-provider.mjs';
-import { exerciseTurns, forkConversation, reopenDraft, scriptTurns, verifyEmptyCompaction, verifySavedTitle, verifyModeReset } from './gateway-turns.mjs';
+import { exerciseTurns, forkConversation, reopenDraft, scriptTurns, verifyEmptyCompaction, verifySavedTitle, verifyModeReset, verifyStartedMode } from './gateway-turns.mjs';
 import { createProfile, readToolReply } from './native-profile.mjs';
 
 const agent = process.env.ROVEWIRE_AGENT;
@@ -173,6 +173,7 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
       const draftReopened = extended && await reopenDraft(session,state,provider);
       if (draftReopened && agent === 'copilot' && version === '1.0.129')
         await verifyEmptyCompaction(session,provider);
+      if (clineDraft) await verifyModeReset(session,provider);
       const switches = await controls(session);
       if ((agent === 'copilot' && version === '1.0.129') ||
           (agent === 'opencode' && version === '1.19.6') || (agent === 'kilo' && version === '7.11.3')) {
@@ -187,8 +188,10 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
       }
       if (draftReopened) result.draftReopened = true;
       if (clineDraft) {
-        await verifyModeReset(session,provider);
+        await verifyStartedMode(session);
         result.resetPreventedDispatch = true;
+        result.livePermissionChange = true;
+        state = await session('state.read');
       }
       if (extended) Object.assign(result, await exerciseTurns(session,script));
       if (state.capabilities.operations['session.release']?.enabled) {

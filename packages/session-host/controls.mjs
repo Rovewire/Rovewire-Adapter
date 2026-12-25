@@ -237,6 +237,7 @@ export function profile(install, flags) {
       keys.push(key === 'permission' ? 'session.permissions' : 'session.' + key);
       enabled.push(key + '.list');
     }
+    if (key === 'mode' && flags.fixedMode) continue;
     enabled.push(key + '.select');
     features[key + '.select'] = { scopes:['session'] };
   }
