@@ -896,6 +896,27 @@ test('a restricted argument replacement clears previous details in both live and
   }
 });
 
+test('Copilot command rename is hidden until dispatch and confirmed only once', async t => {
+  const r = rig(t,'copilot','1.0.129');
+  r.native.initial.commandRename = true;
+  const s = await r.create();
+  const enabled = async () => (await s.state()).capabilities.operations['session.rename']?.enabled === true;
+  assert.equal(await enabled(),false);
+  await s.call('session.rename',{title:'Draft'},{error:'unsupported_capability'});
+  const {turn} = await s.begin('first turn');
+  turn.finish();
+  await s.settled();
+  assert.equal(await enabled(),true);
+  const opts = {request_id:randomUUID()};
+  const rename = () => s.call('session.rename',{title:'新标题'},opts);
+  const response = await rename();
+  assert.equal(response.title,'新标题');
+  assert.deepEqual(await rename(),response);
+  assert.deepEqual(r.native.titles,['新标题']);
+  const draft = await r.create();
+  assert.ok(!(await draft.state()).capabilities.operations['session.rename']?.enabled);
+});
+
 test('native session rename stores the returned title and never replays the operation', async t => {
   const r = rig(t);
   r.native.capabilities.rename = true;

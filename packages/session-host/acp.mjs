@@ -1,4 +1,5 @@
 import { watch } from 'node:fs';
+import { workspaceIdentity } from '@rovewire-labs/common/workspace';
 import { StdioRpc } from './rpc.mjs';
 import { kimiBuiltin } from './controls.mjs';
 import { SessionConfig, failure } from './acp-config.mjs';
@@ -185,8 +186,8 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     if (settings.has(update.sessionUpdate)) {
       config.apply(update);
       if (selecting) selecting.published = config.control(selecting.kind);
-      onEvent({ type:'config', config:config.snapshot });
-    } else if (update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
+      onEvent({ type:'config', config:snapshot() });
+    } else if (!renaming && update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
       onEvent({type:'title', title:update.title});
     } else if (turn) {
       // In Kimi 2.11.0 model deltas carry an ID, unlike retry notices.
@@ -257,11 +258,22 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     throw err;
   }
 
-  async function list({ cursor, cwd:root } = {}) {
+  const version = initialized.agentInfo?.version;
+  // This Copilot version implements /rename locally but lacks session/set_title.
+  // Require the built-in command and a way to confirm the change.
+  const commandTitles = agent === 'copilot' && version === '1.0.129' && capabilities.list && !capabilities.rename;
+  function snapshot(value = config.snapshot) {
+    const commands = value.commands ?? [];
+    if (commandTitles && commands.some(c => c.id === 'rename' && c.description === 'Rename the current session') &&
+        !commands.some(c => c.id === 'skill:rename')) return {...value, commandRename:true};
+    return value;
+  }
+
+  async function list({ cursor, cwd:root, signal } = {}) {
     if (closing) throw failure('unavailable');
     if (reading) throw failure('unsupported_semantics');
     if (!capabilities.list) throw failure('unsupported_capability');
-    const result = await call('session/list', { cursor, cwd:root });
+    const result = await call('session/list', { cursor, cwd:root }, {signal});
     if (!Array.isArray(result?.sessions)) throw failure('unavailable');
     const items = result.sessions.filter(s => stringId(s?.sessionId) && stringId(s.cwd)).map(s => ({
       id:s.sessionId, cwd:s.cwd, title:typeof s.title === 'string' ? s.title : '',
@@ -292,7 +304,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
       if (reading.interrupted || !result || typeof result !== 'object' || Array.isArray(result) ||
           result.sessionId != null && result.sessionId !== id) throw failure('history_unavailable');
       if (replay.overflow) throw failure('payload_too_large');
-      return { id, history:replay.items, config:config.snapshot };
+      return { id, history:replay.items, config:snapshot() };
     } catch (error) {
       if (reading.interrupted) throw failure('history_unavailable');
       throw error;
@@ -355,7 +367,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
         }
       }
       sessionId = actual;
-      return { id:sessionId, config:config.snapshot, ...(opening.replay && { history:opening.replay.items }) };
+      return { id:sessionId, config:snapshot(), ...(opening.replay && { history:opening.replay.items }) };
     } finally {
       opening = undefined;
     }
@@ -367,10 +379,48 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     if (turn || selecting || renaming) throw failure('session_busy');
   }
 
-  async function rename(title) {
+  async function listedSession(signal) {
+    const seen = new Set();
+    let cursor;
+    do {
+      seen.add(cursor);
+      const {items, next} = await list({cwd, cursor, signal});
+      const current = items.find(item => item.id === sessionId);
+      if (current) {
+        if (current.cwd === cwd) return current;
+        const project = workspaceIdentity(cwd,[cwd]);
+        if (project && workspaceIdentity(current.cwd,[cwd]) === project) return current;
+        throw failure('unsupported_semantics');
+      }
+      cursor = next;
+    } while (cursor && !seen.has(cursor) && seen.size < 16);
+  }
+
+  async function renameByCommand(title, signal) {
+    if (!stringId(title) || !title.trim() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) throw failure('invalid_request');
+    if (!snapshot().commandRename) throw failure('unsupported_capability');
+    // The CLI also acknowledges renaming drafts that it never saves.
+    if (!await listedSession(signal)) throw failure('unsupported_semantics');
+    if (!snapshot().commandRename) throw failure('stale_revision');
+    const prompt = [textBlock('/rename ' + title.trim())];
+    let sent = false;
+    try {
+      const result = await call('session/prompt', {sessionId, prompt}, {signal, onDispatch:() => { sent = true; }});
+      if (result?.stopReason !== 'end_turn') throw failure('outcome_unknown');
+      const current = await listedSession(signal);
+      if (current?.title !== title.trim()) throw failure('outcome_unknown');
+      return current.title;
+    } catch (err) {
+      if (sent) throw failure('outcome_unknown');
+      throw err;
+    }
+  }
+
+  async function rename(title, {signal} = {}) {
     requireIdle();
     renaming = true;
     try {
+      if (commandTitles) return await renameByCommand(title, signal);
       const stored = await call('session/set_title', {sessionId, title});
       if (!stringId(stored?.title)) throw failure('outcome_unknown');
       return stored.title;
@@ -382,13 +432,13 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     const previous = config.control(kind);
     selecting = { kind, published:previous };
     try {
-      return await config.select(kind, id, (method, params, onResult) =>
-        call(method, { sessionId, ...params }, { onResult }, kind));
+      return snapshot(await config.select(kind, id, (method, params, onResult) =>
+        call(method, { sessionId, ...params }, { onResult }, kind)));
     } catch (error) {
       // A rejected choice can still come back with a different active model,
       // preset or picker list. Keep the host in sync with that native state.
       const current = config.control(kind);
-      if (current !== selecting.published) onEvent({ type:'config', config:config.snapshot });
+      if (current !== selecting.published) onEvent({ type:'config', config:snapshot() });
       // The setter outcome may be unknown even though a later observation
       // already establishes the active setting. Carry no native data here.
       if (error.code === 'outcome_unknown' && current !== previous && stringId(current?.current)) {
@@ -463,7 +513,6 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     })();
   }
 
-  const version = initialized.agentInfo?.version;
   return { version:stringId(version) ? version : '', capabilities, list, open, select, prompt,
-    ...(capabilities.steer && { steer }), ...(capabilities.rename && { rename }), close, exited:rpc.exited };
+    ...(capabilities.steer && { steer }), ...((capabilities.rename || commandTitles) && { rename }), close, exited:rpc.exited };
 }

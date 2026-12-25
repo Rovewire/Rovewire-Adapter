@@ -23,6 +23,20 @@ export async function reopenDraft(session,state,provider) {
   return true;
 }
 
+export async function verifyCopilotTitle(session,initial,provider) {
+  assert.ok(!initial.capabilities.operations['session.rename']?.enabled);
+  const state = await session('state.read');
+  assert.ok(state.capabilities.operations['session.rename']?.enabled);
+  const {records} = await session('history.page');
+  const before = provider.requests.length;
+  const title = 'RW paired 新标题';
+  const renamed = await session('session.rename',{title},{profile_epoch:state.profile_epoch});
+  assert.equal(renamed.receipt.state,'completed');
+  assert.equal(renamed.title,title);
+  assert.equal(provider.requests.length,before);
+  assert.deepEqual((await session('history.page')).records,records);
+}
+
 export function scriptTurns(read) {
   const started = Promise.withResolvers();
   let action = 'read', imageReceived = false, afterCancelRequests = 0;

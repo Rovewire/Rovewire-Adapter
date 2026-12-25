@@ -17,5 +17,8 @@ relays approval prompts and your answers. Copilot decides what runs.
 
 If models are missing, check provider access and your organization's
 Copilot CLI settings. For older sessions, select the original workspace.
+Copilot CLI 1.0.129 can rename a saved session after its first prompt
+when the built-in /rename command is available. An empty draft has no
+permanent title in the CLI.
 A title can appear even if the CLI cannot replay the messages. Imports
 include user and assistant text only.

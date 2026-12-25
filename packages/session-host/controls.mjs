@@ -30,6 +30,7 @@ export function normalize(config = {}) {
     result[field] = options;
     if (identifier(config[kind])) result[kind] = config[kind];
   }
+  if (config.commandRename === true) result.commandRename = true;
   if (identifier(config.provider)) result.provider = config.provider;
   // Private comparison data from SessionConfig, never an R3 field or option ID.
   if (typeof config.selectorState === 'string' && config.selectorState) result.selectorState = config.selectorState;
@@ -241,7 +242,7 @@ export function profile(install, flags) {
   }
   if (flags.resume || flags.load) enabled.push('session.resume', 'session.release');
   if (flags.fork) enabled.push('session.fork_latest');
-  if (flags.rename) enabled.push('session.rename');
+  if (flags.rename || flags.commandRename) enabled.push('session.rename');
   if (flags.commands) {
     enabled.push('input.candidates','command.invoke');
     features['input.candidates'] = { kinds:['command'] };

@@ -65,7 +65,10 @@ Kimi starts with project watching disabled unless the user set
 - Session rename is available when the ACP agent advertises
   [session titles](https://agentclientprotocol.com/announcements/session-titles-stabilized).
   ZCode uses its native v4 title update and reads back the stored title.
-  The stored response determines the resulting title.
+  Copilot CLI 1.0.129 supports renaming saved sessions through its
+  built-in `/rename` command. Rovewire checks the native session in the
+  same workspace before and after the change. An unconfirmed change
+  returns `outcome_unknown` and is never replayed automatically.
 - Read native slash commands with `input.candidates` and `kind: "command"`.
   Invoke a listed command with `command.invoke`. ZCode v4 uses
   typed requests for `/compact`, `/goal <objective>` and `/goal resume`.

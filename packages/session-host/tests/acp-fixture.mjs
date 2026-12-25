@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { createInterface } from 'node:readline';
 
 const scenario = process.argv[2];
+const copilot = scenario.startsWith('copilot-');
+let storedTitle = 'Before';
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc:'2.0', ...value }) + '\n');
 const reply = (id, result) => send({ id, result });
 const error = (id, code) => send({ id, error:{ code, message:'native private diagnostic',
@@ -132,7 +134,7 @@ for await (const line of createInterface({ input:process.stdin })) {
       assert.equal(p.clientCapabilities.fs, undefined);
       assert.equal(p.clientCapabilities.terminal, undefined);
       assert.deepEqual(p.clientCapabilities.elicitation, { form:{} });
-      reply(id, { protocolVersion:scenario === 'version' ? 2 : 1, agentInfo:{ name:'Fixture', version:'2.11.0' },
+      reply(id, { protocolVersion:scenario === 'version' ? 2 : 1, agentInfo:{ name:'Fixture', version:copilot ? '1.0.129' : '2.11.0' },
         agentCapabilities:scenario === 'limited' ? { loadSession:true } :
           scenario === 'resume-only' ? { sessionCapabilities:{ resume:{} } } : {
           loadSession:true, sessionCapabilities:{ list:{}, resume:{}, fork:{}, close:{},
@@ -141,6 +143,18 @@ for await (const line of createInterface({ input:process.stdin })) {
         }, _meta:{ steering:{ supported:scenario === 'steer' } } });
       break;
     case 'session/list':
+      if (copilot) {
+        assert.equal(p.cwd,process.cwd());
+        if (scenario === 'copilot-withdrawn') update('available_commands_update',{availableCommands:[]});
+        if (!p.cursor || scenario === 'copilot-missing') {
+          reply(id,{sessions:[{sessionId:'other',cwd:p.cwd,title:'新标题'}], nextCursor:'next'});
+        } else {
+          assert.equal(p.cursor,'next');
+          const cwd = scenario === 'copilot-foreign' ? p.cwd + '/unrelated-project' : p.cwd;
+          reply(id,{sessions:[{sessionId,cwd,title:storedTitle}]});
+        }
+        break;
+      }
       if (scenario.startsWith('compact-')) {
         reply(id, {sessions:[]});
         if (scenario === 'compact-success')
@@ -189,7 +203,12 @@ for await (const line of createInterface({ input:process.stdin })) {
         reply(id, { sessionId:'different' });
         break;
       }
-      update('available_commands_update', {availableCommands:scenario.startsWith('compact-')
+      if (copilot) {
+        const commands = [{name:'rename', description:'Rename the current session'}];
+        if (scenario === 'copilot-shadow') commands.push({name:'skill:rename'});
+        if (scenario === 'copilot-custom') commands[0].description = 'Custom command';
+        update('available_commands_update',{availableCommands:commands});
+      } else update('available_commands_update', {availableCommands:scenario.startsWith('compact-')
         ? [{name:'compact'}] : [{name:'init', description:'Initialize'}]});
       update('available_commands_update', { availableCommands:[{ name:'foreign' }] }, 'foreign');
       if (method === 'session/load') {
@@ -229,6 +248,15 @@ for await (const line of createInterface({ input:process.stdin })) {
       assert.equal(p.sessionId, sessionId);
       assert.equal(active, undefined);
       active = id;
+      if (copilot) {
+        assert.ok(['copilot-title','copilot-no-ack'].includes(scenario));
+        assert.deepEqual(p.prompt,[{type:'text',text:'/rename 新标题'}]);
+        update('session_info_update',{title:'新标题'});
+        chunk('Renamed');
+        if (scenario === 'copilot-title') storedTitle = '新标题';
+        done();
+        break;
+      }
       handlePrompt(p.prompt);
       break;
     case 'session/cancel':

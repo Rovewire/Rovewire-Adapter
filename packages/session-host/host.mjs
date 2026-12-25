@@ -71,6 +71,7 @@ export class Host {
       permission:!!config.permissions.length,
       mode:!!config.modes.length,
       commands:!!config.commands.length,
+      commandRename:config.commandRename === true,
       compact:!!this.#compactCommand(config),
     };
   }
@@ -81,6 +82,7 @@ export class Host {
   #profile(s) {
     if (!s.config) return this.capabilities;
     const controls = this.#controls(s.config);
+    if (!s.native) controls.commandRename = false;
     const missing = Object.keys(controls).filter(k => this.#flags[k] && !controls[k]);
     if (!missing.length) return this.capabilities;
     const key = missing.join(',');
@@ -681,8 +683,9 @@ export class Host {
       if (!validTitle(body.title)) fault('invalid_request');
       const slot = await this.#attach(s);
       try {
-        if (!slot.driver.capabilities.rename || !slot.driver.rename) fault('unsupported_capability');
-        const stored = await slot.driver.rename(body.title);
+        if (!slot.driver.rename || !(slot.driver.capabilities.rename || s.native && slot.config.commandRename))
+          fault('unsupported_capability');
+        const stored = await slot.driver.rename(body.title, {signal});
         if (this.#pool.get(s.id) !== slot || !validTitle(stored)) fault('outcome_unknown');
         return {commit:() => {
           s.title = stored;

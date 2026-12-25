@@ -9,7 +9,7 @@ import test from 'node:test';
 import { sessionAgents } from '@rovewire-labs/common/launch-contract';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
 import { startLoopbackProvider } from './loopback-provider.mjs';
-import { exerciseTurns, forkConversation, reopenDraft, scriptTurns, verifyModeReset } from './gateway-turns.mjs';
+import { exerciseTurns, forkConversation, reopenDraft, scriptTurns, verifyCopilotTitle, verifyModeReset } from './gateway-turns.mjs';
 import { createProfile, readToolReply } from './native-profile.mjs';
 
 const agent = process.env.ROVEWIRE_AGENT;
@@ -164,7 +164,7 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
       const opened = await create();
       const target = {session_id:opened.session_id, binding_id:opened.binding_id};
       const session = (op, body, match) => call(op, target, body, match);
-      const state = await session('state.read');
+      let state = await session('state.read');
       for (const op of ['model.select','reasoning.select','mode.select','permission.select']) {
         assert.equal(opened.manifest.operations[op]?.enabled, state.capabilities.operations[op]?.enabled, op);
       }
@@ -177,6 +177,11 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
         assert.ok(switches.includes('model') && switches.includes('reasoning'));
       }
       const result = await turn(session, provider);
+      if (extended && agent === 'copilot' && version === '1.0.129') {
+        await verifyCopilotTitle(session,state,provider);
+        switches.push('rename');
+        state = await session('state.read');
+      }
       if (draftReopened) result.draftReopened = true;
       if (clineDraft) {
         await verifyModeReset(session,provider);

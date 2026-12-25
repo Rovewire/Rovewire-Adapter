@@ -429,3 +429,25 @@ test('Kimi marks the model stream separately from local status notices for repla
     {type:'text',text:'Retrying'},{type:'text',text:'reply',tagged:true},
   ]);
 });
+
+test('Copilot rename checks the durable ID on both sides of one slash command', timed, async t => {
+  for (const scenario of ['title','no-ack','withdrawn','missing','foreign','shadow','custom']) {
+    const events = [];
+    const driver = await client(t,'copilot-' + scenario,{agent:'copilot',onEvent:e => events.push(e)});
+    const {config} = await driver.open();
+    const enabled = !['shadow','custom'].includes(scenario);
+    assert.equal(!!config.commandRename,enabled);
+    if (scenario === 'title') {
+      await assert.rejects(driver.rename('first\nsecond'), {code:'invalid_request'});
+      await assert.rejects(driver.rename('first\u2028second'), {code:'invalid_request'});
+      await assert.rejects(driver.rename('cancelled',{signal:AbortSignal.abort()}), {code:'cancelled'});
+      assert.equal(await driver.rename(' 新标题 '),'新标题');
+    } else {
+      const code = {'no-ack':'outcome_unknown',withdrawn:'stale_revision',missing:'unsupported_semantics',
+        foreign:'unsupported_semantics'}[scenario];
+      await assert.rejects(driver.rename('新标题'),{code:code ?? 'unsupported_capability'});
+    }
+    assert.ok(!events.some(e => ['title','text'].includes(e.type)));
+    await driver.close();
+  }
+});
