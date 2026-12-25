@@ -1731,3 +1731,63 @@ test('only a confirmed ZCode guide from this conversation stays ephemeral on rep
   const different = await r.bind(other);
   assert.deepEqual((await different.history()).records.map(row=>row.payload.blocks[0].text), ['check']);
 });
+
+test('an installation can serve two conversations with different active controls', async t => {
+  const r = rig(t,'kimi-code','2.11.0');
+  r.native.initial.commands = [{id:'compact'}];
+  const full = await r.create();
+  const limited = {models:config.models, model:'local/small'};
+  r.native.initial = structuredClone(limited);
+  const s = await r.create();
+  const optional = ['permission.list','mode.select','reasoning.select','input.candidates','context.compact'];
+  const check = (manifest,visible) => {
+    for (const name of optional) assert.equal(!!manifest.operations[name]?.enabled,visible,name);
+    assert.equal(manifest.operations['model.list'].enabled,true);
+    for (const name of ['state.read','state.wait']) {
+      const fields = manifest.operations[name].kinds;
+      assert.equal(fields.includes('session.permissions'),visible);
+      assert.equal(fields.includes('session.mode'),visible);
+      assert.ok(fields.includes('session.model'));
+    }
+  };
+  check(s.manifest,false);
+  check((await s.state()).capabilities,false);
+  check((await full.state()).capabilities,true);
+  check((await r.send('host.describe')).hosts[0],true);
+  await s.call('permission.list',{}, {error:'unsupported_capability'});
+  await s.call('state.read',{keys:['session.mode']},{error:'unsupported_capability'});
+  await s.call('context.compact',{}, {match:{head:s.head},error:'unsupported_capability'});
+  const {turn} = await s.begin('wait for updates',{match:{profile_epoch:s.manifest.profile_epoch}});
+  const first = await s.state();
+  const all = {...config,commands:[{id:'compact'}]};
+  turn.emit({type:'config',config:all});
+  const current = await s.call('state.wait',{after:first.revision,timeout_ms:1000});
+  check(current.capabilities,true);
+  assert.equal(current.profile_epoch,current.capabilities.profile_epoch);
+  turn.emit({type:'config',config:limited});
+  turn.finish();
+  const {view} = await s.settled();
+  check(view.capabilities,false);
+  assert.equal(view.profile_epoch,current.profile_epoch);
+  assert.equal(view.permissions,undefined);
+  await s.call('session.release',{}, {match:{profile_epoch:view.profile_epoch}});
+  await r.restart();
+  check((await s.state()).capabilities,false);
+  check((await full.state()).capabilities,true);
+});
+
+test('a withdrawal cannot change a committed selection receipt or advertise orphaned effort choices', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const before = await s.state();
+  const opts = {request_id:randomUUID(), match:{entity_revision:before.permissions.revision}};
+  const receipt = await s.call('permission.select',permission('all'),opts);
+  const {turn} = await s.begin('selectors withdrawn');
+  turn.emit({type:'config',config:{models:config.models,model:'unlisted',reasoningOptions:config.reasoningOptions}});
+  turn.finish();
+  const {view} = await s.settled();
+  assert.equal(view.capabilities.operations['permission.select'].enabled,false);
+  assert.equal(view.capabilities.operations['reasoning.select'].enabled,false);
+  assert.deepEqual(await s.call('permission.select',permission('all'),opts),receipt);
+  assert.equal(r.native.selections.length,1);
+});

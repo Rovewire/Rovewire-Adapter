@@ -26,6 +26,7 @@ export class Host {
   #journal;
   #pool;
   #flags = {};
+  #profiles = new Map();
   #writes = new Map();
   #active = new Map();
   #signals = new Map();
@@ -63,6 +64,35 @@ export class Host {
     return compactCommand(this.install.agent, this.install.version, config);
   }
 
+  #controls(config) {
+    return {
+      model:!!config.models.length,
+      reasoning:!!config.reasoningOptions.length && config.models.some(m => m.id === config.model),
+      permission:!!config.permissions.length,
+      mode:!!config.modes.length,
+      commands:!!config.commands.length,
+      compact:!!this.#compactCommand(config),
+    };
+  }
+
+  // Discovery is the union observed in this installation. Individual
+  // conversations may have different selectors or withdraw a command.
+  // Writes still match the installation epoch plus the setting revision.
+  #profile(s) {
+    if (!s.config) return this.capabilities;
+    const controls = this.#controls(s.config);
+    const missing = Object.keys(controls).filter(k => this.#flags[k] && !controls[k]);
+    if (!missing.length) return this.capabilities;
+    const key = missing.join(',');
+    if (!this.#profiles.has(key)) {
+      const flags = {...this.#flags};
+      for (const k of missing) delete flags[k];
+      this.#profiles.set(key, {...profile(this.install, flags),
+        profile_epoch:this.capabilities.profile_epoch});
+    }
+    return this.#profiles.get(key);
+  }
+
   #observe(features, config) {
     const updates = { ...this.#flags };
     for (const key of ['load','resume','fork','rename','steer','images','changes']) {
@@ -70,15 +100,12 @@ export class Host {
       if (features?.[key] === true) updates[key] = true;
     }
     if (config) {
-      if (config.models.length) updates.model = true;
-      if (config.reasoningOptions.length && config.models.length) updates.reasoning = true;
-      if (config.permissions.length) updates.permission = true;
-      if (config.modes.length) updates.mode = true;
-      if (config.commands.length) updates.commands = true;
-      if (this.#compactCommand(config)) updates.compact = true;
+      for (const [key, enabled] of Object.entries(this.#controls(config)))
+        if (enabled) updates[key] = true;
     }
     if (Object.keys(updates).length === Object.keys(this.#flags).length) return;
     this.#flags = updates;
+    this.#profiles.clear();
     this.capabilities = profile(this.install, updates);
     this.#journal.remember(updates, 'features', this.install.version);
   }
@@ -240,7 +267,7 @@ export class Host {
     const supported = !!slot || (!this.#pool.owns(s.id) && (!s.native || !!this.#flags.load || !!this.#flags.resume));
     const ready = writable && !s.uncertain && supported && !this.#locks.has(s.id) &&
       (!slot?.pending || slot.pending.peer === peer);
-    return status(this.capabilities, head(s), this.#occupancy(s), ready, {
+    return status(this.#profile(s), head(s), this.#occupancy(s), ready, {
       ...choices(this.install.agent, s, !!slot?.session),
       ...(s.origin && {forked_from:s.origin}),
       ...(waiting && {pending_interactions_summary:waiting.summary}),
@@ -314,7 +341,7 @@ export class Host {
     const binding_id = alias(this.install.host, peer, s.id, mode, s.workspace);
     this.#journal.remember({id:s.id, workspace:s.workspace, mode}, 'binding', this.install.host, peer, binding_id);
     return { receipt:receipt(x), session_id:s.id, binding_id, mode,
-      session:this.#entry(s, mode === 'read'), manifest:this.capabilities, persisted:true,
+      session:this.#entry(s, mode === 'read'), manifest:this.#profile(s), persisted:true,
       view_id:alias(this.install.host, s.id, peer), head:head(s),
       ...(parent && {parent_session_id:parent}) };
   }
@@ -698,6 +725,11 @@ export class Host {
     const s = this.#session(b.id, ws.root);
     if (s.workspace !== b.workspace) fault('grant_denied');
     const writable = ws.write.includes(peer) && b.mode === 'continue' && x.route?.mode === 'continue';
+    const sessionOperations = this.#profile(s).operations;
+    const available = () => {
+      if (!sessionOperations[op]?.enabled || x.requires?.some(name => !sessionOperations[name]?.enabled))
+        fault('unsupported_capability');
+    };
     if (write) {
       if (!writable) fault('grant_denied');
       // A native steer may wait for the current turn. Cancellation targets
@@ -705,9 +737,11 @@ export class Host {
       const lock = op === 'attempt.cancel' ? undefined : s.id;
       return this.#decide(peer, x, lock, () => {
         check();
+        available();
         return this.#mutate(peer, x, s, signal);
       });
     }
+    available();
     if (x.route?.import === true && ['history.page','sync.snapshot','sync.pull'].includes(op))
       return this.#journal.history(s, x.route);
     const run = this.#active.get(s.id);
@@ -717,7 +751,7 @@ export class Host {
     if (op === 'live.pull') return run ? run.window.wait(body, signal) :
       {rebaseline_required:true, reason:'turn_ended'};
     if (op === 'state.read' || op === 'state.wait') {
-      if (body.keys?.some(k => !manifest.operations[op].kinds.includes(k))) fault('unsupported_capability');
+      if (body.keys?.some(k => !sessionOperations[op].kinds.includes(k))) fault('unsupported_capability');
       const state = this.#state(s, writable, peer);
       if (op !== 'state.wait' || state.revision !== body.after || state.state !== 'busy' ||
           state.pending_interactions_summary.blocking) return state;
