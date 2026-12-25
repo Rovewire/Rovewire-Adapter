@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { sha256 } from './archive.mjs';
-import { ADAPTER_VERSION_RE, filename, json } from './validate-contracts.mjs';
+import { RELEASE_VERSION_RE, ids, filename, json } from './validate-contracts.mjs';
 
 export function verifyIndex({
   indexPathOrObject,
@@ -33,7 +33,9 @@ export function verifyIndex({
   const entries = Object.entries(payload.adapters);
   assert.ok(entries.length > 0, 'Index contains no adapters');
   for (const [id, entry] of entries) {
-    assert.match(entry.version, ADAPTER_VERSION_RE, 'Invalid adapter version in index for ' + id);
+    assert.ok(ids.includes(id), 'Unknown adapter ' + id);
+    assert.equal(entry.version, entries[0][1].version, 'Mixed release versions');
+    assert.match(entry.version, RELEASE_VERSION_RE, 'Invalid adapter version in index for ' + id);
     assert.ok(Number.isInteger(entry.size_bytes) && entry.size_bytes > 0, 'Invalid size_bytes for ' + id);
     assert.match(entry.sha256, /^[a-f0-9]{64}$/, 'Invalid sha256 for ' + id);
     const name = filename(id, entry.version);

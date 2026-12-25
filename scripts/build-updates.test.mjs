@@ -22,7 +22,7 @@ function writeSourceZip(dir, id) {
   publish(dir, name, pack(files));
 }
 
-test('sign independent releases and refuse modified input', t => {
+test('sign original bytes and refuse modified input', t => {
   const dir = mkdtempSync(join(tmpdir(), 'release-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -36,17 +36,20 @@ test('sign independent releases and refuse modified input', t => {
     ['node_modules/@rovewire-labs/common/package.json', encode({})],
   ]);
   publish(dir, name, pack(files));
-  const plan = { pi: { version: '0.0.1.26.1224.1', notes: '连接修复' } };
+  const plan = { pi: { version: adapterVersion, notes: '连接修复' } };
   const out = join(dir, 'out');
   buildUpdates(dir, plan, out, privateKey);
   const { payload, signature } = JSON.parse(readFileSync(join(out, 'index.json'), 'utf8'));
   assert.ok(verify(null, Buffer.from(payload), publicKey, Buffer.from(signature, 'base64')));
   const { adapters } = JSON.parse(payload);
   assert.deepEqual(Object.keys(adapters), ['pi']);
-  const bytes = readFileSync(join(out, 'pi-windows-x64-v0.0.1.26.1224.1.zip'));
+  const bytes = readFileSync(join(out, name));
   assert.equal(sha256(bytes), adapters.pi.sha256);
   assert.equal(bytes.length, adapters.pi.size_bytes);
-  assert.equal(JSON.parse(inspect(bytes, ['adapter.json']).get('adapter.json')).version, '0.0.1.26.1224.1');
+  assert.equal(JSON.parse(inspect(bytes, ['adapter.json']).get('adapter.json')).version, adapterVersion);
+  assert.deepEqual(bytes, readFileSync(join(dir, name)));
+  assert.throws(() => buildUpdates(dir, { pi: { version: '1.2.3.4.5.6', notes: 'wrong' } },
+    join(dir, 'mismatch'), privateKey), /Plan version/);
   writeFileSync(join(dir, name), 'damaged');
   assert.throws(() => buildUpdates(dir, plan, join(dir, 'bad'), privateKey));
 });
@@ -57,7 +60,8 @@ test('buildUpdates supports complete six-part versions and verifyIndex verifies 
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' });
   writeSourceZip(dir, 'pi');
-  for (const version of ['0.0.1.26.0105.1', '0.0.1.26.1224.1']) {
+  const version = readAdapter('pi').version;
+  {
     const out = join(dir, 'out-' + version);
     buildUpdates(dir, { pi: { version, notes: '版本 ' + version } }, out, privateKey);
     const checked = verifyIndex({ indexPathOrObject: join(out, 'index.json'), publicKeyPem, zipDir: out });
