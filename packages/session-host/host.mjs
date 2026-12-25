@@ -210,7 +210,7 @@ export class Host {
       if (!ws.read.includes(peer) || body.workspace_ids && !body.workspace_ids.includes(id)) continue;
       workspaces.push({workspace_id:id, label:id});
       for (const s of this.#journal.sessions(ws.root)) {
-        if (s.workspace === id && s.title.toLowerCase().includes(query)) {
+        if (!s.inventoryMissing && s.workspace === id && s.title.toLowerCase().includes(query)) {
           sessions.push(this.#entry(s, !ws.write.includes(peer)));
         }
       }
@@ -376,6 +376,7 @@ export class Host {
       {id:randomUUID(), workspace, root, title:source?.title ?? 'New conversation',
         sequence:0, config:normalize(), ...(source && {origin:{title:source.title}})};
     if (s.workspace !== workspace) fault('grant_denied');
+    if (s.inventoryMissing) fault('not_found');
     if (s.uncertain && mode === 'continue') fault('outcome_unknown');
     if (source && (!source.native || source.uncertain)) fault('unsupported_semantics');
     if (source?.active) fault('session_busy');
