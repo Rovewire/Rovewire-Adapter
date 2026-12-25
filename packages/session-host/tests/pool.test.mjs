@@ -135,6 +135,45 @@ test('a late startup rejection releases the slot without failing a new acquisiti
   assert.equal(pool.size, 0);
 });
 
+test('an abort-aware connector can reject during cancellation without changing its cause', limit, async () => {
+  const entered = Promise.withResolvers();
+  const pool = new SessionPool(slot => new Promise((_, reject) => {
+    slot.lifetime.signal.addEventListener('abort', () => reject(new Error('transport closed')), {once:true});
+    entered.resolve();
+  }), () => {});
+  const turn = new AbortController();
+  const pending = pool.acquire('a', cwd, turn.signal);
+  await entered.promise;
+  turn.abort();
+  await assert.rejects(pending, /cancelled/);
+  assert.equal(pool.owns('a'), false);
+  assert.equal(getEventListeners(turn.signal, 'abort').length, 0);
+  await pool.close();
+});
+
+test('a failed close still holds the slot until exit and shares the failure with waiters', limit, async () => {
+  const peer = processFixture(true);
+  const pool = new SessionPool(() => ({
+    exited:peer.driver.exited,
+    close() { throw new Error('close failed'); },
+  }), () => {});
+  const slot = await pool.acquire('a', cwd);
+  slot.recoverable = true;
+  pool.idle(slot);
+  const stopped = Promise.withResolvers();
+  slot.lifetime.signal.addEventListener('abort', stopped.resolve, {once:true});
+  const release = assert.rejects(pool.release('a'), /close failed/);
+  const waiter = new AbortController();
+  const pending = assert.rejects(pool.acquire('a', cwd, waiter.signal), /close failed/);
+  await stopped.promise;
+  assert.equal(pool.owns('a'), true);
+  assert.equal(pool.get('a'), undefined);
+  peer.exit();
+  await Promise.all([release, pending]);
+  assert.equal(getEventListeners(waiter.signal, 'abort').length, 0);
+  assert.equal(pool.size, 0);
+});
+
 test('pool shutdown during startup disposes the late child before reporting closed', limit, async () => {
   const opening = Promise.withResolvers(), late = processFixture(true);
   const pool = new SessionPool(() => opening.promise, () => {});
