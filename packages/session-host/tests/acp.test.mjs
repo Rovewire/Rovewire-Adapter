@@ -1,10 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { connect } from '../acp.mjs';
+import { connect, sessionEnvironment } from '../acp.mjs';
 
 const fixture = fileURLToPath(new URL('acp-fixture.mjs', import.meta.url));
 const timed = { timeout:15000 };
+
+test('Kimi disables watching only for a selected share that cannot be monitored', () => {
+  const unc = '\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo';
+  const env = Object.freeze({HOME:'user'});
+  const unavailable = code => () => { throw Object.assign(new Error(), {code}); };
+  for (const code of ['EISDIR','ENOSYS','ENOTSUP','EINVAL']) {
+    assert.deepEqual(sessionEnvironment('kimi-code',unc,env,unavailable(code)), {...env,KIMI_CODE_WATCH:'0'});
+  }
+  let probes = 0;
+  const count = () => { probes++; };
+  for (const explicit of [{Kimi_Code_Watch:'1'},{KIMI_CODE_WATCH:'0'}]) {
+    assert.equal(sessionEnvironment('kimi-code',unc,explicit,count),explicit);
+  }
+  assert.equal(sessionEnvironment('kimi-code','C:\\repo',env,count),env);
+  assert.equal(sessionEnvironment('cline',unc,env,count),env);
+  assert.equal(probes,0);
+  assert.equal(sessionEnvironment('kimi-code',unc,env,unavailable('EACCES')),env);
+  let closed = false;
+  const watch = (path, options) => {
+    assert.equal(path,unc);
+    assert.deepEqual(options,{persistent:false,recursive:true});
+    return {on() {}, close() { closed = true; }};
+  };
+  assert.equal(sessionEnvironment('kimi-code',unc,env,watch),env);
+  assert.equal(closed,true);
+});
 
 async function client(t, scenario = 'normal', options = {}) {
   const driver = await connect({

@@ -20,3 +20,12 @@ missing, run `kimi doctor` to check Kimi's configuration.
 Let any running turn finish before reopening a session in its original
 folder. Loading it can interrupt the turn. Imports include only the user
 and assistant text Kimi replays.
+
+### Network projects on Windows
+
+If a selected share cannot provide file notifications, Rovewire starts
+that Kimi process with the native file watcher disabled. Initial settings
+and skills still load. To pick up later configuration or skill changes,
+release and reopen the session. Local projects and shares that support
+notifications keep their normal behavior. An explicit `KIMI_CODE_WATCH`
+setting takes precedence.

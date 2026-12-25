@@ -1,3 +1,4 @@
+import { watch } from 'node:fs';
 import { StdioRpc } from './rpc.mjs';
 import { SessionConfig, failure } from './acp-config.mjs';
 import { messageText, TurnEvents } from './acp-events.mjs';
@@ -72,6 +73,22 @@ class Replay {
     else this.items.push({ role, text });
     this.#id = update.messageId;
   }
+}
+
+// Kimi waits for its project watchers before replying to session/new.
+// Some Windows redirectors (including WSL) cannot provide notifications.
+// Probe only the selected share. Do not edit settings or override an opt-in.
+export function sessionEnvironment(agent, cwd, env, monitor = watch) {
+  if (agent !== 'kimi-code' || !cwd.startsWith('\\\\') ||
+      Object.keys(env).some(k => k.toUpperCase() === 'KIMI_CODE_WATCH')) return env;
+  try {
+    const handle = monitor(cwd, {persistent:false, recursive:true});
+    handle.on('error', () => {});
+    handle.close();
+  } catch (error) {
+    if (['EISDIR','ENOSYS','ENOTSUP','EINVAL'].includes(error.code)) return {...env, KIMI_CODE_WATCH:'0'};
+  }
+  return env;
 }
 
 export async function connect({ agent, command, args, env, cwd, signal, onEvent = () => {}, request }) {
@@ -163,7 +180,8 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
 
   let initialized, capabilities;
   try {
-    rpc = new StdioRpc({ command, args, env, cwd, signal, onNotification, onRequest });
+    rpc = new StdioRpc({ command, args, env:sessionEnvironment(agent,cwd,env), cwd, signal,
+      onNotification, onRequest });
     initialized = await call('initialize', {
       protocolVersion:1, clientInfo:{ name:'rovewire', version:'1.0.0' },
       clientCapabilities:{ elicitation:{ form:{} }, session:{ configOptions:{ boolean:{} } }, plan:{} },

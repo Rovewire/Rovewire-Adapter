@@ -21,7 +21,7 @@ const agents = {
       'ZCODE_BUILTIN_PROVIDER_CONFIG_FILE'] },
   'kimi-code': {
     commands:['kimi', 'kimi-code-' + process.platform + '-' + process.arch],
-    keys:['KIMI_CODE_HOME', 'KIMI_CODE_TELEMETRY', 'KIMI_CODE_REGION_MARKER', 'KIMI_SHELL_PATH', 'KIMI_API_KEY', 'KIMI_BASE_URL'],
+    keys:['KIMI_CODE_HOME', 'KIMI_CODE_WATCH', 'KIMI_CODE_TELEMETRY', 'KIMI_CODE_REGION_MARKER', 'KIMI_SHELL_PATH', 'KIMI_API_KEY', 'KIMI_BASE_URL'],
   },
   opencode: { commands:['opencode', 'opencode-cli'], keys:['OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_API_KEY'] },
   copilot: {
@@ -508,6 +508,8 @@ export async function qualify({ agent, installation, home, state, env = process.
       requireValid(share(root) === share(entry));
       selected = kind === 'npm' ? packageEntry(files, agent, kind, root, entry) : managedEntry(files, agent, root, entry);
     }
+    // Revalidate the bundled runtime as well as the JS entry on every spawn.
+    if (selected.js) files.file(process.execPath, canonical(process.execPath));
     const command = selected.js ? process.execPath : selected.file;
     const prefix = selected.js ? [selected.file] : [];
     if (selected.sqlite || !selected.version) files.verify();
