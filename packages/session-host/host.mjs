@@ -571,8 +571,9 @@ export class Host {
         fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);
       this.install.verify?.({project:s.root});
-      if (slot.draftId) {
-        s.native = slot.draftId;
+      const draft = slot.draftId;
+      if (draft) {
+        s.native = draft;
         this.#journal.save(s);
       }
       // Uploading an attachment or validating a frame cannot start a task.
@@ -584,7 +585,16 @@ export class Host {
       }});
       replay = reply.replay ?? (compact || rename ? 'local' : undefined);
       if (verifyCompression) compressed = reply.compressed;
-      if (reply.stopReason === 'end_turn') outcome = 'completed';
+      if (reply.stopReason === 'end_turn') {
+        outcome = 'completed';
+        // Copilot acknowledges local commands on an empty session without
+        // saving its ID. Keep the output, never replay the command. A lost
+        // response or an ordinary prompt must retain the dispatched ID.
+        if (draft && this.install.agent === 'copilot' && (compact || rename)) {
+          delete s.native;
+          slot.draftId = draft;
+        }
+      }
       else if (reply.stopReason === 'cancelled') outcome = 'interrupted';
       else if (['refusal','max_tokens','max_turn_requests','error','failed'].includes(reply.stopReason)) {
         gap = reply.stopReason === 'refusal' ? 'provider_denied' : 'execution_incomplete';

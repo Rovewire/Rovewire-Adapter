@@ -23,6 +23,19 @@ export async function reopenDraft(session,state,provider) {
   return true;
 }
 
+export async function verifyEmptyCompaction(session,provider) {
+  const before = provider.requests.length;
+  const {head, profile_epoch} = await session('state.read');
+  const {receipt} = await session('context.compact',{},{head,profile_epoch});
+  const records = await finish(session,receipt,'completed');
+  const state = await session('state.read');
+  assert.ok(!state.capabilities.operations['session.rename']?.enabled);
+  await session('session.release',{},{profile_epoch:state.profile_epoch});
+  await session('session.resume',{},{profile_epoch:state.profile_epoch});
+  assert.deepEqual((await session('history.page')).records,records);
+  assert.equal(provider.requests.length,before);
+}
+
 export async function verifySavedTitle(session,initial,provider) {
   assert.ok(!initial.capabilities.operations['session.rename']?.enabled);
   const state = await session('state.read');

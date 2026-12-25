@@ -896,6 +896,33 @@ test('a restricted argument replacement clears previous details in both live and
   }
 });
 
+test('Copilot local compaction cannot turn an empty draft into a lost native task', async t => {
+  const r = rig(t,'copilot','1.0.129');
+  r.native.initial.commands = [{id:'compact'}];
+  const s = await r.create();
+  const start = r.native.started.promise;
+  await s.call('context.compact',{},{match:{head:s.head}});
+  const compact = await start;
+  compact.emit({type:'text',text:'Nothing to compact.'});
+  compact.finish();
+  const before = await s.settled();
+  await s.call('session.release');
+  r.native.sessions.clear();
+  await r.restart();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const restored = await r.bind(item);
+  await restored.call('session.resume');
+  assert.equal(r.native.opens.at(-1).id,undefined);
+  assert.deepEqual((await restored.history()).records,before.records);
+  const {turn} = await restored.begin('first prompt');
+  turn.finish();
+  await restored.settled();
+  await restored.call('session.release');
+  r.native.sessions.clear();
+  await restored.call('session.resume',{}, {error:'not_found'});
+  assert.equal(r.native.prompts.length,2);
+});
+
 test('Copilot command rename is hidden until dispatch and confirmed only once', async t => {
   const r = rig(t,'copilot','1.0.129');
   r.native.initial.commandRename = 'rename';
@@ -1539,6 +1566,12 @@ test('an old writer cannot dispatch over an unseen native tail after a managed t
   history.splice(-1, 1, {role:'assistant',text:'one'}, {role:'assistant',text:'two'},
     {role:'user',text:'outside'}, {role:'assistant',text:'new'});
   await r.host.inventory();
+  // A later scan can omit this session (for example, native pagination).
+  // Its absence cannot undo the earlier sighting and permit a stale write.
+  const prior = r.native.sessions.get('local');
+  r.native.sessions.delete('local');
+  await r.host.inventory();
+  r.native.sessions.set('local',prior);
   await s.submit('stale', {match:{head:view.head},error:'stale_revision'});
   assert.equal(r.native.prompts.length,1);
   assert.deepEqual((await s.history(checkpoint)).records.map(e => e.payload.blocks[0].text),['outside','new']);

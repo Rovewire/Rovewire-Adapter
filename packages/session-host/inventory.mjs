@@ -90,7 +90,8 @@ export class Inventory {
     }
     if (signal.aborted) throw new Rejection('host_unavailable');
     this.#entries = entries;
-    this.#rediscovered.clear();
+    // A partial or later listing cannot discharge a previously observed
+    // change. Only a successful replay clears the pending check.
     if (complete) this.#completeGrants = scope;
     return driver.capabilities;
   }
