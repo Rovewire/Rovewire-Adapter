@@ -2,7 +2,7 @@ import { realpath, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { selectedPath, workspaceIdentity } from '@rovewire-labs/common/workspace';
+import { localPath, selectedPath, workspaceIdentity } from '@rovewire-labs/common/workspace';
 import { boundedText, oneLine, safeLabel } from '../canonical.js';
 import { HostError } from '../errors.js';
 import type { PiSessionEntry, PiSessionFile, PiSessionSummary } from '../types.js';
@@ -31,8 +31,10 @@ interface SessionManagerModule {
 let cached: { key: string; manager: SessionManagerLike } | undefined;
 
 // Only an explicit package selection may initiate a Windows share lookup.
-function installationPath(path:string, explicit:boolean) {
-  if (process.platform === 'win32' ? !explicit && !/^[a-z]:[\\/]/i.test(path) : /^\/mnt\/[a-z]\//i.test(path)) return;
+function installationPath(path: string, explicit: boolean) {
+  if (process.platform === 'win32') {
+    if (!explicit && !/^[a-z]:[\\/]/i.test(path)) return;
+  } else if (/^\/mnt\/[a-z](?:\/|$)/i.test(path)) return;
   return selectedPath(path);
 }
 
@@ -144,12 +146,14 @@ export async function findSessionPath(
   const canonical = await canonicalWorkspace(workspace);
   if(!sessionDir){
     const match=(await manager.listAll()).find(s=>s.id===nativeSessionId&&inWorkspace(s.cwd,canonical));
-    if(match)return match.path;
+    // A granted cwd does not authorize an unrelated network transcript.
+    const path=match&&localPath(match.path);
+    if(path)return path;
     throw new HostError('not_found','session not found in this workspace');
   }
   try {
-    const path = await manager.findById(canonical, nativeSessionId, sessionDir);
-    if (path) return path;
+    const path = selectedPath(await manager.findById(canonical, nativeSessionId, sessionDir));
+    if (path && (localPath(path) || samePath(dirname(path), sessionDir))) return path;
   } catch (error) {
     if (error instanceof HostError) throw error;
   }
@@ -267,6 +271,7 @@ export async function isSessionFile(path: string): Promise<boolean> {
     return false;
   }
 }
+
 /** Read-only enumeration. A version directory is never proof of package identity. */
 export async function discoverPi(roots=(process.env.PATH??'').split(delimiter),
   releases=join(homedir(),'.pi','agent','install','releases')){

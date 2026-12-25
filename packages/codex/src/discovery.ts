@@ -25,6 +25,7 @@ function standalone(add:(exe:string)=>void) {
     "  $k=$hive+'\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\codex.exe'",
     "  if(Test-Path -LiteralPath $k){(Get-Item -LiteralPath $k).GetValue('')}",
     "}",
+    "if($env:LOCALAPPDATA -notmatch '^[a-z]:[\\\\/]'){return}",
     "$base=Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Packages'",
     "if(Test-Path -LiteralPath $base){",
     "  Get-ChildItem -LiteralPath $base -Directory -Filter 'OpenAI.Codex_*' | ForEach-Object {",
@@ -50,10 +51,13 @@ function signed(exe:string){
 }
 // A PATH, registry or package discovery result is never a network selection.
 function automatic(path:string){
-  return win?/^[a-z]:[\\/]/i.test(path):isAbsolute(path)&&!/^\/(?:\/|mnt\/[a-z]\/)/i.test(path);
+  return win?/^[a-z]:[\\/]/i.test(path):isAbsolute(path)&&!/^\/(?:\/|mnt\/[a-z](?:\/|$))/i.test(path);
 }
 function candidate(path:string,base?:string,explicit=false){
-  const native=(p:string)=>win&&explicit?selectedPath(p,true):automatic(p)?p:undefined;
+  const native=(p:string)=>{
+    if(win&&explicit)return selectedPath(p,true);
+    return automatic(p)?p:undefined;
+  };
   const entry=native(path);
   if(!entry)throw invalid();
   const exe=native(realpathSync.native(entry));

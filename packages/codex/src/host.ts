@@ -132,16 +132,16 @@ export class Host{
       ...projects.flatMap(p=>p.roots.map((r:Native)=>({path:r.path,count:0})))];
   }
   private async catalog(peer:string){
-    const cwd=Object.values(this.config.workspaces).filter(w=>w.read.includes(peer)).map(w=>w.root);
-    if(!cwd.length)return [];
+    if(!Object.values(this.config.workspaces).some(w=>w.read.includes(peer)))return [];
     const threads=await all(this.domain.reader,'thread/list',{
       archived:false,currentAccountOnly:true,modelProviders:[]
     });
     this.inconsistent=this.config.known?.some(id=>!threads.some(t=>t.id===id))??false;
     if(this.inconsistent)throw new Rejection('catalog_inconsistent');
+    const roots=Object.values(this.config.workspaces).filter(w=>w.read.includes(peer)).map(w=>w.root);
     const identities=new Map<string,string|undefined>();
     const keyFor=(path:string)=>{
-      if(!identities.has(path))identities.set(path,workspaceIdentity(path,cwd));
+      if(!identities.has(path))identities.set(path,workspaceIdentity(path,roots));
       return identities.get(path);
     };
     const byId=new Map<string,Native>(threads.map(t=>[String(t.id),t]));

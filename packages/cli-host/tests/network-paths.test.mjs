@@ -27,7 +27,8 @@ test('the selected CLI and project can use shares while state and authentication
   const lookups = [];
   let ino = 1n;
   const real = file => { lookups.push(file); return file; };
-  t.mock.property(fs, 'realpathSync', Object.assign(real, { native: real }));
+  t.mock.method(fs.realpathSync, 'native', real);
+  t.mock.method(fs, 'realpathSync', Object.assign(real, { native: real }));
   t.mock.method(fs, 'statSync', file => ({
     isDirectory: () => file !== exe, isFile: () => file === exe || file === config.token_file,
     dev: 1n, ino, size: 64, mtimeNs: 1n,

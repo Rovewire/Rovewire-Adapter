@@ -39,7 +39,7 @@ test('Pi checks an explicitly selected share package without scanning network di
     for (const bad of ['\\\\nas\\tools', '\\\\.\\pipe\\index.js', root + '\\..\\dist\\index.js']) {
       await assert.rejects(packageIdentity(bad), { code: 'invalid_host_binary' });
     }
-    assert.deepEqual(visits, []);
+    assert.equal(visits.length, 0);
     const selected = await packageIdentity('\\\\?\\UNC\\nas\\tools\\pi\\dist\\index.js', cli);
     assert.equal(selected.source, entry);
     assert.equal(selected.version, '1.8.0');
@@ -67,7 +67,7 @@ test('Pi session headers require an exact SMB grant before resolving the directo
   try {
     assert.equal(inWorkspace(root + '\\sub', root), false);
     assert.equal(inWorkspace('\\\\other\\project\\one', root), false);
-    assert.deepEqual(visits, []);
+    assert.equal(visits.length, 0);
     assert.ok(inWorkspace('\\\\?\\UNC\\NAS\\project\\ONE', root));
     assert.ok(inWorkspace('/mnt/c/repo', 'C:\\repo'));
   } finally {

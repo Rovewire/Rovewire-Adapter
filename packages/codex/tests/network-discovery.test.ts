@@ -15,8 +15,11 @@ test('only explicitly selected, signed, stable Windows kernels can come from a s
     await import(new URL('../src/discovery.js?windows',import.meta.url).href);
   const paths:string[]=[];
   const signatures:string[]=[];
-  let ino=1n, valid=true, replace=false, pe=true;
-  t.mock.method(fs.realpathSync,'native',(path:string)=>{paths.push(path);return path});
+  let ino=1n, valid=true, replace=false, pe=true, redirect=false;
+  t.mock.method(fs.realpathSync,'native',(path:string)=>{
+    paths.push(path);
+    return redirect?'\\\\other\\tools\\codex.exe':path;
+  });
   t.mock.method(fs,'readFileSync',(path:string)=>{paths.push(path);throw Error()});
   t.mock.method(fs,'statSync',()=>({isFile:()=>true,dev:1n,ino,size:128n,mtimeNs:1n}));
   t.mock.method(fs,'openSync',()=>42);
@@ -44,10 +47,13 @@ test('only explicitly selected, signed, stable Windows kernels can come from a s
     assert.deepEqual(installations([folder,'\\\\wsl$\\Ubuntu\\tools']).candidates,[]);
     for(const bad of ['\\\\nas\\tools','\\\\.\\pipe\\codex.exe',folder+'\\..\\codex.exe'])
       assert.throws(()=>discover(bad),/invalid_host_binary/);
-    assert.deepEqual(paths,[]);
+    assert.equal(paths.length,0);
     assert.equal(discover('\\\\?\\UNC\\nas\\tools\\openai\\codex.exe'),exe);
     assert.deepEqual(signatures,[exe]);
     assert.deepEqual(paths,[exe,exe]);
+    redirect=true;
+    assert.throws(()=>discover(exe),/invalid_host_binary/);
+    redirect=false;
     pe=false;
     assert.throws(()=>discover(exe),/invalid_host_binary/);
     assert.equal(signatures.length,1);
@@ -69,7 +75,7 @@ test('Codex only resolves the exact granted project and recognizes WSL aliases',
   try{
     for(const other of [root+'\\child','\\\\other\\team\\repo','\\\\nas\\team\\sibling'])
       assert.equal(samePath(other,root),false);
-    assert.deepEqual(paths,[]);
+    assert.equal(paths.length,0);
     assert.ok(samePath('\\\\?\\UNC\\NAS\\team\\REPO',root));
     assert.ok(samePath('\\\\wsl$\\Ubuntu\\home\\me\\repo','\\\\wsl.localhost\\Ubuntu\\home\\me\\repo'));
     assert.ok(!samePath('\\\\wsl$\\Debian\\home\\me\\repo','\\\\wsl.localhost\\Ubuntu\\home\\me\\repo'));

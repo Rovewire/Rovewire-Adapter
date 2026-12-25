@@ -306,11 +306,14 @@ export class PiHostService {
     const workspaces = [];
     const sessions = [];
     const managed=this.instanceId.startsWith('managed-');
+    const inventory=managed&&this.config.workspaces.some(w=>this.canRead(peer,w))?
+      await (await loadSessionManager(this.config.piPackageEntry)).listAll():[];
     const readable=this.config.workspaces.filter(w=>this.canRead(peer,w));
     const roots=readable.map(w=>w.path);
-    const inventory=managed&&readable.length?
-      await (await loadSessionManager(this.config.piPackageEntry)).listAll():[];
-    const keys=new Map(inventory.map(info=>[info.cwd,workspaceIdentity(info.cwd,roots)]));
+    const keys=new Map<string,string|undefined>();
+    for(const {cwd} of inventory){
+      if(!keys.has(cwd))keys.set(cwd,workspaceIdentity(cwd,roots));
+    }
     for (const workspace of readable) {
       workspaces.push({
         workspace_id: workspace.id,
@@ -319,7 +322,7 @@ export class PiHostService {
         can_continue: this.canContinue(peer, workspace),
         can_create: this.canCreate(peer, workspace)
       });
-      const key=workspaceIdentity(workspace.path,roots);
+      const key=managed?workspaceIdentity(workspace.path,roots):undefined;
       const list = managed ? inventory.filter(info=>key&&keys.get(info.cwd)===key)
         : await listSessions(workspace.path,this.config.sessionDir,this.config.piPackageEntry);
       for (const info of list) {

@@ -48,6 +48,12 @@ On Windows the data root is `%LOCALAPPDATA%\Rovewire`. Keep the token
 under that root. Use distinct private paths per installation. Credential
 roots, state and authorized projects must remain separate. Never grant
 the user's home directory or an ancestor. Discovery reads metadata only.
+On Windows, a user can select an installed CLI or a project folder below
+a UNC share root, including a WSL distribution. The state directory and
+token file remain local. Never use a history entry to discover an unknown
+SMB share. A disconnected project can be dropped from the grant snapshot
+without reopening that directory.
+
 Qualification runs after selection. Revalidate resolved paths at launch
 and when changing grants. Use the actual user environment for native history.
 

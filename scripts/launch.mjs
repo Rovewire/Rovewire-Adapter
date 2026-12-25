@@ -176,7 +176,10 @@ async function start(c, instanceId, verify) {
   await once(server,'listening');
   return {version:install.version,port:server.address().port,busy:()=>host.busy,
     async inventory(){
-      const items=agent==='claude-code'?claudeHistory(home,undefined,install.env.CLAUDE_CONFIG_DIR):await antigravityHistory(install);
+      const roots=Object.values(install.workspaces).map(w=>w.root);
+      const items=agent==='claude-code'
+        ? claudeHistory(home,undefined,install.env.CLAUDE_CONFIG_DIR,roots)
+        : await antigravityHistory(install,undefined,roots);
       return items.map(s=>({path:s.cwd,count:1}));
     },
     async update(g){install.workspaces=table(g);await host.discoverHistory();},stop:()=>server.shutdown()};
