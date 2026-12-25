@@ -1419,3 +1419,26 @@ test('only an explicit command can submit a typed ZCode invocation', async t => 
   goal.finish();
   await s.settled();
 });
+
+test('only an observed native ZCode compact command enables context.compact', async t => {
+  const r = rig(t,'zcode','0.18.4');
+  assert.equal(r.host.capabilities.operations['context.compact'].enabled,false);
+  r.native.initial.commands = [{id:'/compact',label:'Compact'}];
+  const s = await r.create();
+  assert.equal(s.manifest.operations['context.compact'].enabled,true);
+  const match = {head:s.head};
+  await s.call('context.compact',{instructions:'preserve this'},{match,error:'unsupported_semantics'});
+  assert.equal(r.native.prompts.length,0);
+  const started = r.native.started.promise;
+  const request_id = randomUUID();
+  const response = await s.call('context.compact',{},{match,request_id});
+  const turn = await started;
+  assert.equal(turn.commandId,'/compact');
+  assert.equal(turn.commandArgs,'');
+  assert.equal(response.receipt.state,'accepted');
+  assert.equal(response.command_id,undefined);
+  assert.deepEqual(await s.call('context.compact',{},{match,request_id}),response);
+  turn.finish();
+  await s.settled();
+  assert.equal(r.native.prompts.length,1);
+});

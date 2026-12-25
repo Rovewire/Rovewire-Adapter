@@ -56,6 +56,12 @@ new shares. If a folder moves, select it again to establish its identity.
   [session titles](https://agentclientprotocol.com/announcements/session-titles-stabilized).
   ZCode uses its native v4 title update and reads back the stored title.
   The stored response determines the resulting title.
+- ZCode v4 exposes native commands through `command.list`. The adapter uses
+  typed requests for `/compact`, `/goal <objective>` and `/goal resume`.
+  When ZCode allows compaction, `context.compact` uses the same native
+  operation. Nonempty instructions return `unsupported_semantics`.
+  A cancellation without a scoped execution ID returns `outcome_unknown`
+  and leaves unrelated native work alone.
 - History discovery uses native session listings. An authorized project must
   match before a session can be imported. A read-only import uses a separate
   process when replay is supported. Imported history carries user and

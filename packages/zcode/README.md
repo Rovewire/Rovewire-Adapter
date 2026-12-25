@@ -15,6 +15,11 @@ Plan mode is separate. Rovewire relays approval prompts and your answers.
 ZCode decides whether to run each tool. If you see only the current model,
 check which models are available in ZCode for that project.
 
+If ZCode offers **compact**, use it to shorten the current context. The
+native action takes no extra instructions. When **goal** is available,
+supply an objective. Use **goal resume** to continue a paused goal when
+ZCode offers that option.
+
 Read-only history requires app server support for loading saved messages
 without activating the session. Imports include user and assistant text only.
 If older messages are missing, open the original project in ZCode.

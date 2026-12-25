@@ -50,6 +50,11 @@ test('ZCode v4 handles a native compact after a completed exchange',{timeout:165
       const compact = items.find(c=>c.id.replace(/^\//,'')==='compact');
       assert.ok(compact,'No compact command published');
       await submit('command.invoke',{command_id:compact.id,arguments:''});
+      const refreshed = await session('state.read');
+      assert.ok(refreshed.capabilities.operations['context.compact'].enabled);
+      await submit('message.submit',{mode:'start',client_message_id:randomUUID(),
+        content:[{id:'followup',type:'text',text:'Summarize a second temporary task.'}]});
+      await submit('context.compact',{});
       const state = await session('state.read');
       assert.ok(state.controls.can_submit);
     });

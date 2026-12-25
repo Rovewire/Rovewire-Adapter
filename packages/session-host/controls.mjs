@@ -174,6 +174,7 @@ export function profile(install, flags) {
     enabled.push('input.candidates','command.invoke');
     features['input.candidates'] = { kinds:['command'] };
   }
+  if (flags.compact) enabled.push('context.compact');
   if (flags.changes) enabled.push('changes.summary','changes.diff');
   const content = ['text'];
   if (flags.images) {

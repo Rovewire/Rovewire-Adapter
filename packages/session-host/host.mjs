@@ -59,6 +59,11 @@ export class Host {
     return this.install.agent !== 'cline' || this.install.version !== '3.0.77';
   }
 
+  #compactCommand(config) {
+    if (this.install.agent !== 'zcode') return;
+    return config?.commands.find(item => /^\/?(?:compact|compress)$/i.test(item.id))?.id;
+  }
+
   #observe(features, config) {
     const updates = { ...this.#flags };
     for (const key of ['load','resume','fork','rename','steer','images','changes']) {
@@ -71,6 +76,7 @@ export class Host {
       if (config.permissions.length) updates.permission = true;
       if (config.modes.length) updates.mode = true;
       if (config.commands.length) updates.commands = true;
+      if (this.#compactCommand(config)) updates.compact = true;
     }
     if (Object.keys(updates).length === Object.keys(this.#flags).length) return;
     this.#flags = updates;
@@ -457,15 +463,19 @@ export class Host {
   #start(peer, x, s) {
     const warm = this.#pool.get(s.id);
     if (warm?.pending && warm.pending.peer !== peer) fault('session_busy');
-    const command = x.op === 'command.invoke';
+    const compact = x.op === 'context.compact';
+    const command = compact || x.op === 'command.invoke';
+    const commandId = compact ? this.#compactCommand(s.config) : x.body.command_id;
+    const commandArgs = compact ? '' : x.body.arguments;
+    if (compact && x.body.instructions) fault('unsupported_semantics');
     if (x.if_match.head !== head(s)) fault('stale_revision');
     if (x.body.acknowledged_queue_revision !== undefined) fault('unsupported_semantics');
     if (this.#active.size >= 2) fault('backpressure');
-    if (command && !s.config.commands.some(item => item.id === x.body.command_id))
+    if (command && !s.config.commands.some(item => item.id === commandId))
       fault('unsupported_capability');
     const input = command
-      ? {text:('/' + x.body.command_id.replace(/^\//,'') + ' ' + x.body.arguments).trimEnd(), images:[],
-        commandId:x.body.command_id, commandArgs:x.body.arguments}
+      ? {text:('/' + commandId.replace(/^\//,'') + ' ' + commandArgs).trimEnd(), images:[],
+        commandId, commandArgs}
       : prompt(x, this.#flags.images && s.config?.imageInput !== false);
     if (!this.#pool.get(s.id) && s.native && !this.#flags.resume && !this.#flags.load)
       fault('history_unavailable');
@@ -480,7 +490,7 @@ export class Host {
         this.#journal.event(s, 'turn.changed', turn, { turn_id:turn, status:'running' });
         this.#journal.message(s, 'user', input.text, x.body.client_message_id);
         this.#journal.save(s);
-        return { receipt:receipt(x,'accepted',ids), ...(command && {command_id:x.body.command_id}) };
+        return { receipt:receipt(x,'accepted',ids), ...(x.op === 'command.invoke' && {command_id:commandId}) };
       },
       after:() => {
         if (warm?.pending) {
@@ -595,7 +605,7 @@ export class Host {
       })};
     }
     if (run || s.active) fault('session_busy');
-    if (op === 'message.submit' || op === 'command.invoke') return this.#start(peer, x, s);
+    if (op === 'message.submit' || op === 'command.invoke' || op === 'context.compact') return this.#start(peer, x, s);
     if (op.endsWith('.select')) return this.#select(x, s);
     if (op === 'session.fork_latest') return this.#open(peer, x, s.root, s);
     if (op === 'session.rename') {
