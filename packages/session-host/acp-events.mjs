@@ -8,8 +8,10 @@ const available = value => toolArguments(value, true).arguments_state === 'avail
 function display(value) {
   if (value == null || !available(value)) return;
   if (typeof value === 'string') return value;
-  return JSON.stringify(value, (k, v) =>
+  const rendered = JSON.stringify(value, (k, v) =>
     /^(?:_meta|signature|headers|authorization|credentials|token|api[_-]?key|env|base64)$/i.test(k) ? undefined : v);
+  // Escaping the rendered JSON as tool text can exceed the wire budget.
+  return available(rendered) ? rendered : undefined;
 }
 
 function toolInput(raw, previous) {
@@ -18,7 +20,7 @@ function toolInput(raw, previous) {
   // string in the live window as well as in the next approval prompt.
   if (raw == null) return previous;
   const input = display(raw);
-  if (input === undefined || !available(input)) {
+  if (input === undefined) {
     return previous?.inputRestricted ? previous : { inputRestricted:true };
   }
   return previous?.input === input ? previous : { input };
@@ -48,25 +50,29 @@ function toolContent(parts) {
       }
     } else {
       const text = textOf(part?.type === 'content' ? part.content : part);
-      if (text) lines.push(text);
+      if (text !== undefined) lines.push(text);
     }
   }
-  return { diffs, output:lines.length ? display(lines.join('\n')) : undefined };
+  return { diffs, text:lines.length ? lines.join('\n') : undefined };
 }
 
 function toolSnapshot(update, previous = {}) {
-  const { diffs, output } = toolContent(update.content);
+  const { diffs, text } = toolContent(update.content);
   const title = display(update.title) || previous.title;
   const name = display(update.name) || previous.name || title || display(update.kind) || 'tool';
   const status = update.status === 'in_progress' ? 'running' :
     ['pending','running','completed','failed','cancelled'].includes(update.status) ? update.status :
     previous.status ?? 'pending';
   const args = toolInput(update.rawInput, previous.args);
-  const result = output ?? display(update.rawOutput) ?? previous.output;
+  // Kimi initially sends the arguments as content. Only a sparse patch
+  // inherits that text. An empty or withheld replacement must also clear
+  // the live window, which retains its previous output on omission.
+  const output = Array.isArray(update.content) || update.rawOutput != null
+    ? display(text ?? update.rawOutput) ?? '' : previous.output;
   const paths = Array.isArray(update.locations) && available(update.locations)
     ? update.locations.flatMap(v => nonempty(v?.path) ? [v.path] : []) : previous.paths;
   const hasDiff = Array.isArray(update.content) && update.content.some(part => part?.type === 'diff');
-  return { title, name, status, args, output:result, paths, diffs:hasDiff ? diffs : previous.diffs };
+  return { title, name, status, args, output, paths, diffs:hasDiff ? diffs : previous.diffs };
 }
 
 // Tool updates are patches. In particular request_permission may carry only
@@ -91,7 +97,14 @@ export class TurnEvents {
   approvalDetails(tool) {
     const previous = this.#tools.get(tool.toolCallId);
     const item = toolSnapshot(tool, previous);
-    if (previous && item.args !== previous.args) {
+    // Kilo and OpenCode may send a write's only diff with the permission
+    // request, even before tool_call. Keep the sanitized preview separate
+    // from the prompt text until a native status confirms completion.
+    if (previous) previous.diffs = item.diffs;
+    else if (item.diffs?.length && nonempty(tool.toolCallId) && this.#tools.size < 256) {
+      this.#tools.set(tool.toolCallId, { diffs:item.diffs });
+    }
+    if (previous?.status && item.args !== previous.args) {
       // request_permission itself can carry a newer argument patch.
       previous.args = item.args;
       this.emit({ type:'tool', id:tool.toolCallId, name:previous.name, status:previous.status, ...item.args });
@@ -140,14 +153,16 @@ export class TurnEvents {
       case 'plan':
       case 'plan_update': {
         const plan = update.plan ?? update;
-        this.#planId = plan.planId;
+        let items;
         if (Array.isArray(plan.entries)) {
-          const items = plan.entries.filter(v => nonempty(v?.content))
+          items = plan.entries.filter(v => nonempty(v?.content))
             .map(v => ({ text:v.content, state:v.status }));
-          this.emit({ type:'plan', items });
+          if (plan.entries.length && !items.length) break;
         } else if (nonempty(plan.content)) {
-          this.emit({ type:'plan', items:[{ text:plan.content, state:'pending' }] });
-        }
+          items = [{ text:plan.content, state:'pending' }];
+        } else break;
+        this.#planId = plan.planId;
+        this.emit({ type:'plan', items });
         break;
       }
       case 'plan_removed':

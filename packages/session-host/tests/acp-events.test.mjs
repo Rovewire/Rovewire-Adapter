@@ -1,13 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Journal } from '@rovewire-labs/common/journal';
 import { TurnEvents } from '../acp-events.mjs';
 import { respond } from '../acp-interactions.mjs';
+import { Turn } from '../turn.mjs';
 
 const turn = () => {
   const events = [];
   return { events, stream:new TurnEvents(event => events.push(event)) };
 };
 const text = value => ({ type:'content', content:{ type:'text', text:value } });
+
+function sessionTurn(t) {
+  const journal = new Journal(':memory:');
+  const session = { id:'session', root:process.cwd(), workspace:'project', title:'Test', sequence:0, active:'turn' };
+  const run = new Turn({ peer:'owner', attempt:'attempt', turn:session.active, root:session.root, changed() {} });
+  const stream = new TurnEvents(event => run.event(event));
+  t.after(() => {
+    run.close();
+    journal.close();
+  });
+  function commit() {
+    journal.atomic(() => run.settle(journal, session, 'completed'));
+    return journal.session(session.id, session.root);
+  }
+  return { stream, run, journal, session, commit };
+}
 
 test('approval includes the native command and context even if the request is a sparse patch', async () => {
   const { stream } = turn();
@@ -56,6 +74,63 @@ test('pending diffs become changes only on completion, never on denial or failur
   assert.doesNotMatch(JSON.stringify(events), /sensitive value/);
 });
 
+test('a write preview supplied only with request_permission survives a text-only completion', async t => {
+  const { stream, run, journal, session, commit } = sessionTurn(t);
+  const toolCallId = 'write';
+  const preview = { type:'diff', path:'file.txt', oldText:'before\n', newText:'after\n' };
+  stream.update({ sessionUpdate:'tool_call', toolCallId, title:'Write', status:'pending',
+    rawInput:{ filePath:preview.path, content:preview.newText } });
+  const response = await respond('session/request_permission', {
+    toolCall:{ toolCallId, title:'Write', content:[preview], rawInput:{ filepath:preview.path, diff:'patch' } },
+    options:[{ optionId:'once', name:'Allow once', kind:'allow_once' },
+      { optionId:'reject', name:'Reject', kind:'reject_once' }],
+  }, stream, async card => {
+    assert.match(card.description, /Before\nbefore\n\nAfter\nafter/);
+    return 'once';
+  });
+  assert.deepEqual(response, { outcome:{ outcome:'selected', optionId:'once' } });
+  stream.update({ sessionUpdate:'tool_call_update', toolCallId, status:'in_progress' });
+  stream.update({ sessionUpdate:'tool_call_update', toolCallId, status:'completed',
+    content:[text('Wrote file successfully.')] });
+  commit();
+  const changes = journal.find('changes', session.id, run.window.turn);
+  assert.deepEqual(changes.files.map(file => file.path), ['file.txt']);
+  assert.match(changes.files[0].diff, /-before\n\+after\n/);
+  assert.equal(run.window.baseline().blocks[0].tool.output, 'Wrote file successfully.');
+});
+
+test('early approval previews stay scoped to their tool and are replaced by newer native diffs', () => {
+  const { stream, events } = turn();
+  const preview = { type:'diff', path:'one.txt', oldText:'old', newText:'proposal' };
+  const second = { ...preview, path:'two.txt' };
+  stream.approvalDetails({ toolCallId:'patch', content:[text('Approve patch?'), preview, second] });
+  stream.approvalDetails({ toolCallId:'edit', content:[preview] });
+  assert.deepEqual(events, []);
+  stream.update({ sessionUpdate:'tool_call', toolCallId:'patch', title:'Apply patch', status:'in_progress' });
+  assert.equal(events.at(-1).output, undefined);
+  const final = { ...preview, newText:'actual' };
+  stream.update({ sessionUpdate:'tool_call_update', toolCallId:'edit', status:'completed', content:[final] });
+  stream.update({ sessionUpdate:'tool_call_update', toolCallId:'patch', status:'completed', content:[text('Done')] });
+  assert.deepEqual(events.filter(e => e.type === 'diff'), [final, preview, second]);
+});
+
+test('failed, cancelled or superseded approval previews cannot become committed edits', () => {
+  const { stream, events } = turn();
+  const preview = { type:'diff', path:'file.txt', oldText:'before', newText:'proposal' };
+  for (const status of ['failed','cancelled','completed']) {
+    const toolCallId = status;
+    stream.update({ sessionUpdate:'tool_call', toolCallId, title:'Edit', status:'pending' });
+    stream.approvalDetails({ toolCallId, content:[preview] });
+    if (status === 'completed') {
+      stream.approvalDetails({ toolCallId, content:[{ ...preview, newText:'password = confidential' }] });
+    }
+    stream.update({ sessionUpdate:'tool_call_update', toolCallId, status, content:[text('Done')] });
+    stream.update({ sessionUpdate:'tool_call', toolCallId, status:'completed', title:'Reused ID' });
+  }
+  assert.equal(events.some(e => e.type === 'diff'), false);
+  assert.doesNotMatch(JSON.stringify(events), /proposal|confidential/);
+});
+
 for (const [reason, rawInput] of [
   ['restricted', { command:'new command', password:'confidential value' }],
   ['oversized', { command:'new command', payload:'x'.repeat(32769) }],
@@ -92,6 +167,54 @@ for (const [reason, rawInput] of [
     assert.doesNotMatch(approval().description, /withheld/i);
   });
 }
+
+test('Kimi argument text cannot survive a withheld result in the live window or committed history', t => {
+  const { stream, run, journal, session, commit } = sessionTurn(t);
+  const toolCallId = 'read';
+  const rawInput = { path:'notes.txt' };
+  const args = JSON.stringify(rawInput);
+  stream.update({ sessionUpdate:'tool_call', toolCallId, title:'Read', status:'in_progress',
+    rawInput, content:[text(args)] });
+  stream.update({ sessionUpdate:'tool_call_update', toolCallId, content:null, rawOutput:null });
+  const before = run.window.baseline();
+  assert.equal(before.blocks[0].tool.output, args);
+  const result = 'password = confidential';
+  stream.update({ sessionUpdate:'tool_call_update', toolCallId, status:'completed',
+    content:[text(result)], rawOutput:result });
+  const live = run.window.baseline().blocks[0].tool;
+  assert.equal(live.status, 'completed');
+  assert.equal(live.arguments, args);
+  assert.equal(live.output, '');
+  const { frames } = run.window.pull({ epoch:before.epoch, after:before.after });
+  assert.deepEqual(frames.at(-1).payload.tool, live);
+  commit();
+  const { records } = journal.history(session, { view_id:'owner' });
+  const message = records.find(record => record.kind === 'message.committed');
+  assert.deepEqual(message.payload.blocks[0].tool, live);
+  assert.doesNotMatch(JSON.stringify(records), /confidential/);
+});
+
+test('explicit empty or unrenderable outputs replace prior text while sparse updates preserve it', () => {
+  for (const replacement of [
+    { content:[] }, { content:[text('')], rawOutput:{ metadata:'internal' } },
+    { content:[text('x'.repeat(32769))] }, { rawOutput:{ password:'confidential' } },
+    { rawOutput:{ body:'"'.repeat(9000) } },
+  ]) {
+    const { stream, events } = turn();
+    const toolCallId = 'cmd';
+    const patch = fields => stream.update({ sessionUpdate:'tool_call_update', toolCallId, ...fields });
+    stream.update({ sessionUpdate:'tool_call', toolCallId, title:'Shell', content:[text('old output')] });
+    patch({ status:'in_progress' });
+    assert.equal(events.at(-1).output, 'old output');
+    patch(replacement);
+    assert.equal(events.at(-1).output, '');
+    patch({ status:'in_progress' });
+    assert.equal(events.at(-1).output, '');
+    assert.equal(stream.approvalDetails({ toolCallId }).description, undefined);
+    patch({ status:'completed', rawOutput:'final result' });
+    assert.equal(events.at(-1).output, 'final result');
+  }
+});
 
 test('a restricted argument patch on the permission request also updates the pending tool', () => {
   const { stream, events } = turn();
@@ -148,6 +271,39 @@ test('native updates retain stream order, plan replacement and zero usage withou
     { type:'plan', items:[{ text:'Read', state:'in_progress' }] },
     { type:'plan', items:[] }, { type:'usage', used:0, total:12000 },
   ]);
+});
+
+test('a turn without a plan preserves the previous session plan', t => {
+  const { stream, run, session, commit } = sessionTurn(t);
+  const previous = { plan_id:'previous', revision:'one', items:[{ text:'Continue', state:'pending' }] };
+  session.plan = previous;
+  stream.update({ sessionUpdate:'agent_message_chunk', content:{ type:'text', text:'Continuing' } });
+  assert.equal(run.plan, undefined);
+  assert.deepEqual(commit().plan, previous);
+});
+
+test('an explicit empty plan immediately clears the previous plan and removes it on commit', t => {
+  const { stream, run, session, commit } = sessionTurn(t);
+  session.plan = { plan_id:'previous', revision:'one', items:[{ text:'Old task', state:'pending' }] };
+  stream.update({ sessionUpdate:'plan', entries:[] });
+  assert.equal(run.plan, null);
+  assert.equal(Object.hasOwn(commit(), 'plan'), false);
+  assert.equal(Object.hasOwn(session, 'plan'), false);
+});
+
+test('only an explicit removal clears a valid plan and a later plan replaces it', t => {
+  const { stream, run, commit } = sessionTurn(t);
+  const plan = { planId:'p', entries:[{ content:'Read', status:'in_progress' }] };
+  stream.update({ sessionUpdate:'plan_update', plan });
+  assert.deepEqual(run.plan.items, [{ text:'Read', state:'in_progress' }]);
+  stream.update({ sessionUpdate:'plan_update', plan:{ planId:'other', entries:[{ content:'', status:'pending' }] } });
+  stream.update({ sessionUpdate:'plan_removed', planId:'other' });
+  assert.equal(run.plan.items[0].text, 'Read');
+  stream.update({ sessionUpdate:'plan_removed', planId:'p' });
+  assert.equal(run.plan, null);
+  stream.update({ sessionUpdate:'plan', entries:[{ content:'Write', status:'pending' }] });
+  assert.deepEqual(run.plan.items, [{ text:'Write', state:'pending' }]);
+  assert.deepEqual(commit().plan, run.plan);
 });
 
 test('form answers use raw enum IDs and typed values, including safe handling of arbitrary property names', async () => {
