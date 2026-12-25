@@ -9,7 +9,7 @@ import test from 'node:test';
 import { sessionAgents } from '@rovewire-labs/common/launch-contract';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
 import { startLoopbackProvider } from './loopback-provider.mjs';
-import { exerciseTurns, forkConversation, scriptTurns } from './gateway-turns.mjs';
+import { exerciseTurns, forkConversation, scriptTurns, verifyModeReset } from './gateway-turns.mjs';
 import { createProfile, readToolReply } from './native-profile.mjs';
 
 const agent = process.env.ROVEWIRE_AGENT;
@@ -168,8 +168,19 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
       for (const op of ['model.select','reasoning.select','mode.select','permission.select']) {
         assert.equal(opened.manifest.operations[op]?.enabled, state.capabilities.operations[op]?.enabled, op);
       }
+      const clineDraft = extended && agent === 'cline' && version === '3.0.77';
+      if (clineDraft) {
+        assert.deepEqual(state.capabilities.content,['text']);
+        const match = {profile_epoch:state.profile_epoch};
+        await session('session.release',{},match);
+        await session('session.resume',{},match);
+      }
       const switches = await controls(session);
       const result = await turn(session, provider);
+      if (clineDraft) {
+        await verifyModeReset(session,provider);
+        result.draftReopened = result.resetPreventedDispatch = true;
+      }
       if (extended) Object.assign(result, await exerciseTurns(session,script));
       if (state.capabilities.operations['session.release']?.enabled) {
         const {profile_epoch} = await session('state.read');

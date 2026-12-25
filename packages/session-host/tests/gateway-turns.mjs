@@ -2,22 +2,30 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 
-// Single-pixel PNG. The real Gateway decodes the image before dispatching it.
-const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC';
+// 32 x 32 RGB PNG. MiniMax Code rejects images under eight pixels per side.
+// The real Gateway decodes the image before dispatching it.
+const png = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAHklEQVR4AWMYBaNgFIyCUTAKRsEoGAWjYBSMAigAAAwgAAH7Inz/AAAAAElFTkSuQmCC';
 
 export function scriptTurns(read) {
   const started = Promise.withResolvers();
-  let action = 'read';
+  let action = 'read', imageReceived = false, afterCancelRequests = 0;
   return {
     set phase(value) { action = value; },
     started:started.promise,
+    get delivery() { return {imageReceived,afterCancelRequests}; },
     reply(info) {
       if (action === 'read') return read(info);
       if (action === 'hold' && (info.stream || info.toolCount)) {
         started.resolve();
         return {hold:true};
       }
-      if (action === 'image') return info.hasImage ? 'RW_IMAGE' : 'RW_MISSING';
+      if (action === 'image' || action === 'again') afterCancelRequests++;
+      if (action === 'image') {
+        imageReceived ||= !!info.hasImage;
+        // Hermes routes the image to a vision request and feeds its
+        // description into the main text request within this same turn.
+        return imageReceived ? 'RW_IMAGE' : 'RW_MISSING';
+      }
       return 'RW_AGAIN';
     },
   };
@@ -65,6 +73,24 @@ async function upload(session, profile_epoch) {
   return ready.resource_id;
 }
 
+// Cline 3.0.77 resets its Plan/Act selection on load. The adapter must
+// expose the resulting selection without executing the stale request.
+export async function verifyModeReset(session, provider) {
+  const {profile_epoch,mode} = await session('state.read');
+  assert.equal(mode.mode_id,'act');
+  await session('mode.select',{scope:'session',mode_id:'plan'},
+    {profile_epoch,entity_revision:mode.revision});
+  assert.equal((await session('state.read')).mode.mode_id,'plan');
+  await session('session.release',{},{profile_epoch});
+  const prompts = () => provider.requests.filter(row => row.toolCount).length;
+  const before = prompts();
+  const receipt = await send(session,'Do not send this after the mode changes.');
+  const records = await finish(session,receipt,'failed');
+  assert.ok(records.some(row => row.kind === 'gap.recorded' && row.payload.code === 'stale_revision'));
+  assert.equal(prompts(),before);
+  assert.equal((await session('state.read')).mode.mode_id,'act');
+}
+
 export async function exerciseTurns(session, script) {
   const before = await session('state.read');
   const {operations, content} = before.capabilities;
@@ -96,8 +122,10 @@ export async function exerciseTurns(session, script) {
   const now = await send(session,'Reply to the resumed conversation.',image);
   const records = await finish(session,now,'completed');
   const assistant = records.findLast(row => row.payload.role === 'assistant');
-  assert.ok(assistant.payload.blocks.some(block => block.text?.includes(image ? 'RW_IMAGE' : 'RW_AGAIN')),
-    'The local provider did not receive the expected input');
+  assert.ok(script.delivery.afterCancelRequests, 'The resumed turn did not reach the local provider');
+  if (image) assert.ok(script.delivery.imageReceived, 'The local provider did not receive an image');
+  assert.ok(assistant?.payload.blocks.some(block => block.text?.includes(image ? 'RW_IMAGE' : 'RW_AGAIN')),
+    'The resumed turn did not record the expected assistant text');
   result.afterCancel = true;
   if (image) result.image = true;
   return result;

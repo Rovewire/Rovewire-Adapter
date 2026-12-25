@@ -15,7 +15,7 @@ export async function clineProfile({ settings, provider }) {
   const directory = join(config, 'data', 'settings');
   await mkdir(config, { mode:0o700 });
   await mkdir(directory, { recursive:true, mode:0o700 });
-  const capabilities = ['tools', 'streaming', 'reasoning'];
+  const capabilities = ['tools', 'streaming', 'reasoning', 'images'];
   const catalog = {
     version:1,
     providers:{

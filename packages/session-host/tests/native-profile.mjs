@@ -82,11 +82,12 @@ export async function createProfile({agent, entry, root, provider}) {
     ].join('\n'));
     args.push('acp');
   } else if (agent === 'opencode' || agent === 'kilo') {
+    const vision = {attachment:true, modalities:{input:['text','image'],output:['text']}};
     const config = {
       model:'test/' + model, enabled_providers:['test'],
       provider:{test:{npm:'@ai-sdk/openai-compatible', name:'Test',
         options:{baseURL:provider.openAIBaseURL, apiKey:'{env:' + agent.toUpperCase() + '_API_KEY}'},
-        models:{[model]:{name:'Primary'}, [other]:{name:'Other'}}}},
+        models:{[model]:{name:'Primary',...vision}, [other]:{name:'Other',...vision}}}},
       permission:{read:'ask',bash:'deny'},
     };
     const prefix = agent.toUpperCase() + '_';
