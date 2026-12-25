@@ -813,7 +813,7 @@ export async function connect(options) {
     const ack = await command('sendText', { text, requestedDelivery: 'guide' }, { commandId: id });
     // Older 0.18 servers call both guided and queued admissions "queue".
     // Check the ledger or a promoted guided row before reporting success.
-    if (ack.result?.delivery === 'guide') return;
+    if (ack.result?.delivery === 'guide') return {commandId:id};
     const delivered = () => [...state.rows.values()].some(row =>
       row.kind === 'userInput' && row.guided && (row.sourceCommandId === id || row.rootSourceCommandId === id)) ||
       state.queue?.items.some(item => item.sourceCommandId === id && item.delivery?.admitted === 'guide');
@@ -822,6 +822,7 @@ export async function connect(options) {
       catch { throw failure('outcome_unknown'); }
     }
     if (!delivered()) throw failure('outcome_unknown');
+    return {commandId:id};
   }
 
   // runtime/capabilities is a feature handshake, not a CLI version endpoint.

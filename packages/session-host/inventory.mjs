@@ -7,7 +7,7 @@ import { identifier, normalize } from './controls.mjs';
 
 const limit = 4096;
 const placeholder = s => s.imported === true && s.sequence === 0 &&
-  !s.active && !s.uncertain && !s.origin && !s.settingsRevision && !s.nativeTitle;
+  !s.active && !s.uncertain && !s.origin && !s.settingsRevision && !s.settingsRevisions && !s.nativeTitle;
 export const title = text => Array.from(String(text ?? '').replace(/[\x00-\x1f\x7f-\x9f\s]+/gu, ' ').trim())
   .slice(0, 100).join('') || 'New conversation';
 
@@ -221,6 +221,8 @@ export function appendNativeHistory(journal, session, history) {
   for (const item of history) {
     if (!['user','assistant'].includes(item?.role) || typeof item.text !== 'string') unavailable();
     if (Buffer.byteLength(item.text) > 384 * 1024) throw new Rejection('payload_too_large');
+    if (item.role === 'user' && identifier(item.guide) &&
+        journal.find('zcode-guide', session.id, item.guide)?.guided === true) continue;
     if (item.text) messages.push(item);
   }
   const start = session.sequence ? prefix(journal, session, messages) : 0;

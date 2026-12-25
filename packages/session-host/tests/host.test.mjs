@@ -1681,3 +1681,53 @@ test('reconnection detects a change outside the focused native permission picker
   turn.finish();
   await s.settled();
 });
+
+test('only a confirmed ZCode guide from this conversation stays ephemeral on replay', async t => {
+  const r = rig(t,'zcode','0.18.4');
+  const history = [{role:'user',text:'original'}];
+  r.native.sessions.set('local', {cwd:r.root,title:'Local',config,history});
+  const connect = r.host.connect, commandId = randomUUID();
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, async steer(text) {
+      await driver.steer(text);
+      return {commandId};
+    }};
+  };
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const s = await r.bind(item);
+  const {receipt,turn} = await s.begin('Go');
+  const {head} = await s.state();
+  turn.emit({type:'text',text:'one'});
+  const message = {mode:'steer',client_message_id:randomUUID(),content:[textPart('check')]};
+  const reply = await s.call('message.submit',message,{match:{...matchTurn(receipt),head}});
+  assert.equal(reply.persistence,'ephemeral');
+  assert.ok(!JSON.stringify(reply).includes(commandId));
+  assert.equal((await s.state()).head,head);
+  turn.emit({type:'text',text:'two'});
+  turn.finish();
+  const first = await s.settled();
+  await s.call('session.release');
+  // The CLI stores the guide between the two fragments of this answer.
+  const guide = {role:'user',text:'check',guide:commandId};
+  history.splice(-1,1,{role:'assistant',text:'one'},guide,{role:'assistant',text:'two'});
+  await r.restart();
+  await r.host.inventory();
+  const current = await r.bind(item);
+  assert.equal(current.head,first.view.head);
+  await current.call('session.release');
+  history.push({...guide,guide:randomUUID()},{...guide,guide:undefined});
+  r.native.sessions.set('other', {cwd:r.root,title:'Other',config,history:[guide]});
+  await r.host.inventory();
+  const next = await r.bind(item);
+  const tail = await next.history(first.checkpoint);
+  assert.deepEqual(tail.records.map(row=>row.payload.blocks[0].text),['check','check']);
+  await next.call('session.release');
+  await r.restart();
+  await r.host.inventory();
+  assert.equal((await r.bind(item)).head,next.head);
+  const other = (await r.send('catalog.list')).sessions.find(entry=>entry.native_handle!==item.native_handle);
+  const different = await r.bind(other);
+  assert.deepEqual((await different.history()).records.map(row=>row.payload.blocks[0].text), ['check']);
+});

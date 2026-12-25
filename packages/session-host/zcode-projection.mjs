@@ -121,7 +121,10 @@ export function historyOf(rows) {
   const history = [];
   for (const row of rows) {
     if (!row.text || typeof row.text !== 'string') continue;
-    if (row.kind === 'userInput' && row.origin === 'realUser') history.push({ role: 'user', text: row.text });
+    if (row.kind === 'userInput' && row.origin === 'realUser') {
+      const guide = row.guided === true && (row.sourceCommandId ?? row.rootSourceCommandId);
+      history.push({ role:'user', text:row.text, ...(guide && {guide}) });
+    }
     if (row.kind === 'assistantText') history.push({ role: 'assistant', text: row.text });
   }
   return history;

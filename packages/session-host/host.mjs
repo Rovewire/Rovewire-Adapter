@@ -612,12 +612,18 @@ export class Host {
       const driver = this.#pool.get(s.id)?.driver;
       if (run.compact || !driver?.capabilities.steer || !driver.steer) fault('unsupported_capability');
       const {text} = prompt(x, false);
-      await driver.steer(text);
-      return {commit:() => ({
-        receipt:receipt(x, 'accepted', {client_message_id:body.client_message_id,
-          attempt_id:run.window.attempt, turn_id:run.window.turn}),
-        placement:'next_step', persistence:'ephemeral',
-      })};
+      const guide = await driver.steer(text);
+      return {commit:() => {
+        // ZCode persists a guided row. It must not become a second public
+        // message on later import. Never store the ephemeral steering text.
+        if (s.nativeHistory && this.install.agent === 'zcode' && identifier(guide?.commandId))
+          this.#journal.remember({guided:true}, 'zcode-guide', s.id, guide.commandId);
+        return {
+          receipt:receipt(x, 'accepted', {client_message_id:body.client_message_id,
+            attempt_id:run.window.attempt, turn_id:run.window.turn}),
+          placement:'next_step', persistence:'ephemeral',
+        };
+      }};
     }
     if (run || s.active) fault('session_busy');
     if (op === 'message.submit' || op === 'command.invoke' || op === 'context.compact') {

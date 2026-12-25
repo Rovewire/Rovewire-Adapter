@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { TurnWindow } from '@rovewire-labs/common/live-window';
 import { Interactions } from '../interactions.mjs';
 import { connect } from '../zcode.mjs';
-import { configuration, configCommand, emitRows, interactionCommand, fileDiff } from '../zcode-projection.mjs';
+import { configuration, configCommand, emitRows, interactionCommand, fileDiff, historyOf } from '../zcode-projection.mjs';
 import { Subscription, TopicFrames } from '../zcode-rpc.mjs';
 import { zcodeLoopbackConfig } from './zcode-loopback.mjs';
 
@@ -650,7 +650,8 @@ test('a guided input is confirmed from the matching projected user row', limit, 
   await instance.open();
   const result = instance.prompt({ text: 'Go' });
   await running.promise;
-  await instance.steer('Also check this');
+  const guide = await instance.steer('Also check this');
+  assert.match(guide.commandId,/^[a-f0-9-]{36}$/);
   assert.equal((await result).stopReason, 'end_turn');
 });
 
@@ -703,4 +704,13 @@ test('loopback config targets only the supplied isolated provider', () => {
   assert.deepEqual(config.defaultModelSelection, { providerId: rule.providerId, modelId: provider.model,
     options: { reasoningLevel: 'enabled' } });
   assert.throws(() => zcodeLoopbackConfig({ ...provider, openAIBaseURL: 'https://example.org' }));
+});
+
+test('guide replay prefers direct identity and never marks ordinary inputs or synthetic messages', () => {
+  const row = {kind:'userInput', origin:'realUser', guided:true, text:'again', rootSourceCommandId:'original'};
+  const normal = {role:'user',text:'again'};
+  assert.deepEqual(historyOf([
+    row,{...row,sourceCommandId:'edited'}, {...row,guided:false},
+    {...row,origin:'synthetic'}, {...row,rootSourceCommandId:undefined},
+  ]),[{...normal,guide:'original'},{...normal,guide:'edited'},normal,normal]);
 });
