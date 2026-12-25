@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readAdapterArchive } from './adapter-archive.mjs';
 import { encode } from './archive.mjs';
-import { RELEASE_VERSION_RE, filename, ids, json, readAdapter } from './validate-contracts.mjs';
+import { RELEASE_VERSION_RE, filename, ids, json, readAdapter, validateIndexSize } from './validate-contracts.mjs';
 
 export function buildUpdates(source, releases, out, key) {
   assert.equal(key.asymmetricKeyType, 'ed25519');
@@ -27,7 +27,9 @@ export function buildUpdates(source, releases, out, key) {
   }
   const payload = JSON.stringify({ format: 'rovewire-windows-x64-r3-v1', adapters });
   const signature = sign(null, Buffer.from(payload), key).toString('base64');
-  writeFileSync(join(out, 'index.json'), encode({ payload, signature }));
+  const index = encode({ payload, signature });
+  validateIndexSize(index.byteLength);
+  writeFileSync(join(out, 'index.json'), index);
 }
 
 if (import.meta.main) {

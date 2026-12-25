@@ -11,6 +11,12 @@ export const ADAPTER_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){0,5}$/;
 export const RELEASE_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){5}$/;
 export const json = file => JSON.parse(readFileSync(file, 'utf8'));
 
+// Desktop downloads and offline imports bound the entire index.json file,
+// including the outer JSON escaping, signature and trailing newline.
+export function validateIndexSize(byteLength) {
+  assert.ok(byteLength <= 64 * 1024, 'Update index exceeds the desktop download limit of 65536 bytes');
+}
+
 export function adapterVersion() {
   const adapter = process.env.ROVEWIRE_ADAPTER_VERSION;
   const release = process.env.ROVEWIRE_RELEASE_VERSION;
@@ -101,8 +107,8 @@ export function validateAdapter(id, adapter) {
   assert.deepEqual([adapter.platform, adapter.arch], ['windows', 'x64']);
   if (sessionHostIds.includes(id)) {
     assert.equal(adapter.min_node_version, '24.17.0', id + ': min_node_version');
-  } else if (adapter.min_node_version !== undefined) {
-    assert.equal(adapter.min_node_version, id === 'dsh' ? '24.9.0' : '22.19.0');
+  } else {
+    assert.equal(adapter.min_node_version, id === 'dsh' ? '24.9.0' : '22.19.0', id + ': min_node_version');
   }
   assert.equal(adapter.entry, 'launch.mjs');
 }

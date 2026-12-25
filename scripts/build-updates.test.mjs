@@ -111,6 +111,52 @@ test('all adapter types sign identically in different plan orders and retain the
   }
 });
 
+test('the desktop limit applies to the complete UTF-8 index including escaped notes', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'update-index-size-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const plan = Object.fromEntries(ids.map(id => [id, {
+    version: writeSourceZip(dir, id).version, notes: '更新',
+  }]));
+  const small = join(dir, 'small');
+  buildUpdates(dir, plan, small, privateKey);
+  const limit = 65_536;
+  let remaining = limit - readFileSync(join(small, 'index.json')).length;
+  // Each control character becomes six ASCII bytes in the payload and
+  // seven in the envelope. Leave room in each note for the final few bytes.
+  for (const item of Object.values(plan)) {
+    const count = Math.min(990, Math.floor(remaining / 7));
+    item.notes += '\u0001'.repeat(count);
+    remaining -= count * 7;
+  }
+  plan.pi.notes += 'x'.repeat(remaining);
+  const out = join(dir, 'exact');
+  buildUpdates(dir, plan, out, privateKey);
+  const path = join(out, 'index.json');
+  const bytes = readFileSync(path);
+  assert.equal(bytes.length, limit);
+  const check = indexPathOrObject => verifyIndex({ indexPathOrObject, publicKeyPem, zipDir: out });
+  const envelope = JSON.parse(bytes);
+  assert.equal(check(path).valid, true);
+  assert.equal(check(envelope).valid, true);
+
+  const tooLarge = /desktop download limit/;
+  plan.pi.notes += 'x';
+  assert.ok(Object.values(plan).every(item => item.notes.length <= 1000));
+  const oversized = join(dir, 'oversized');
+  assert.throws(() => buildUpdates(dir, plan, oversized, privateKey), tooLarge);
+  assert.equal(existsSync(join(oversized, 'index.json')), false);
+
+  // Padding outside the payload does not change the signature. Measure the
+  // file itself even when parsing and re-encoding would strip that padding.
+  writeFileSync(path, Buffer.concat([bytes, Buffer.from(' ')]));
+  assert.throws(() => check(path), tooLarge);
+  const payload = envelope.payload + ' ';
+  const signature = sign(null, Buffer.from(payload), privateKey).toString('base64');
+  assert.throws(() => check({ payload, signature }), tooLarge);
+});
+
 test('signing rejects a substituted session module even with a recomputed sidecar', t => {
   const dir = mkdtempSync(join(tmpdir(), 'substituted-host-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

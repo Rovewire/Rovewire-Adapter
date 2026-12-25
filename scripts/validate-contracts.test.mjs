@@ -78,6 +78,17 @@ test('legacy downloads remain verifiable, but current builds cannot omit any ses
   assert.throws(() => validateReleaseCatalog(historical));
 });
 
+test('compiled adapters require the Node minimum in the original Windows manifests', () => {
+  for (const id of compiledIds) {
+    const adapter = readAdapter(id);
+    const { min_node_version, ...missing } = adapter;
+    assert.equal(min_node_version, id === 'dsh' ? '24.9.0' : '22.19.0');
+    assert.throws(() => validateAdapter(id, missing), /min_node_version/);
+    const wrong = id === 'dsh' ? '22.19.0' : '24.9.0';
+    assert.throws(() => validateAdapter(id, { ...adapter, min_node_version: wrong }), /min_node_version/);
+  }
+});
+
 test('session modules require the declared Node minimum and exact adapter identity', () => {
   for (const id of sessionHostIds) {
     const adapter = readAdapter(id);

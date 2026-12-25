@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { createPublicKey, verify } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { sha256 } from './archive.mjs';
+import { encode, sha256 } from './archive.mjs';
 import { maxAdapterBytes } from './adapter-archive.mjs';
-import { RELEASE_VERSION_RE, ids, filename, json } from './validate-contracts.mjs';
+import { RELEASE_VERSION_RE, ids, filename, validateIndexSize } from './validate-contracts.mjs';
 
 function validateIndexPayload(payload) {
   assert.deepEqual(Object.keys(payload).sort(), ['adapters', 'format'], 'Unexpected index payload fields');
@@ -28,7 +28,12 @@ function validateIndexPayload(payload) {
   }
 }
 
-export function verifySignedPayload(envelope, publicKeyPem) {
+export function verifySignedPayload(input, publicKeyPem) {
+  // Measure downloaded files before parsing, since re-encoding can discard
+  // whitespace. For an in-memory envelope use the producer's serialization.
+  const raw = Buffer.isBuffer(input);
+  validateIndexSize((raw ? input : encode(input)).byteLength);
+  const envelope = raw ? JSON.parse(input) : input;
   assert.ok(envelope && typeof envelope === 'object', 'Index envelope object is required');
   assert.deepEqual(Object.keys(envelope).sort(), ['payload', 'signature'], 'Unexpected index envelope fields');
   assert.equal(typeof envelope.payload, 'string', 'Index payload must be a string');
@@ -53,9 +58,11 @@ export function verifyIndex({
   freshDir,
   freshZipDir,
 }) {
-  const envelope = typeof indexPathOrObject === 'string'
-    ? json(indexPathOrObject)
-    : indexPathOrObject;
+  let envelope = indexPathOrObject;
+  if (typeof indexPathOrObject === 'string') {
+    validateIndexSize(statSync(indexPathOrObject).size);
+    envelope = readFileSync(indexPathOrObject);
+  }
   const payload = verifySignedPayload(envelope, publicKeyPem);
   const freshRoot = freshDir || freshZipDir;
   for (const [id, entry] of Object.entries(payload.adapters)) {
