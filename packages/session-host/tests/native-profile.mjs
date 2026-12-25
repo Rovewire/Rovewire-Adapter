@@ -98,11 +98,17 @@ export async function createProfile({agent, entry, root, provider}) {
       env[prefix + 'DISABLE_' + flag] = '1';
     args.push('acp');
   } else if (agent === 'copilot') {
-    Object.assign(env, {
-      COPILOT_PROVIDER_TYPE:'openai', COPILOT_PROVIDER_BASE_URL:provider.openAIBaseURL,
-      COPILOT_PROVIDER_API_KEY:provider.apiKey, COPILOT_MODEL:model,
-      COPILOT_PROVIDER_WIRE_API:'completions', COPILOT_AUTO_UPDATE:'false',
-    });
+    // A private provider registry exposes both native model IDs over ACP.
+    // This loopback requires no key and never reads the user's Copilot home.
+    env.COPILOT_PROVIDERS_CONFIG = join(home,'.copilot','providers.json');
+    env.COPILOT_AUTO_UPDATE = 'false';
+    env.COPILOT_MODEL = 'test/' + model;
+    fresh(env.COPILOT_PROVIDERS_CONFIG, JSON.stringify({
+      providers:[{name:'test', type:'openai', baseUrl:provider.openAIBaseURL, wireApi:'completions'}],
+      models:[model,other].map(id => ({id, provider:'test',
+        capabilities:{supports:{toolCalls:true, streaming:true, vision:true, reasoning_effort:['low','medium','high']}},
+      })),
+    }));
     args.push('--acp','--stdio');
   } else if (agent === 'minimax-code') {
     env.MCODE_PROVIDER_API_KEY = provider.apiKey;

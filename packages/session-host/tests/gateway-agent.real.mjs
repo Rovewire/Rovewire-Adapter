@@ -176,6 +176,9 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
         await session('session.resume',{},match);
       }
       const switches = await controls(session);
+      if (agent === 'copilot' && version === '1.0.129') {
+        assert.ok(switches.includes('model') && switches.includes('reasoning'));
+      }
       const result = await turn(session, provider);
       if (clineDraft) {
         await verifyModeReset(session,provider);
