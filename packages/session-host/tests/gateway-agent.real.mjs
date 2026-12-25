@@ -9,7 +9,7 @@ import test from 'node:test';
 import { sessionAgents } from '@rovewire-labs/common/launch-contract';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
 import { startLoopbackProvider } from './loopback-provider.mjs';
-import { exerciseTurns, forkConversation, scriptTurns, verifyModeReset } from './gateway-turns.mjs';
+import { exerciseTurns, forkConversation, reopenDraft, scriptTurns, verifyModeReset } from './gateway-turns.mjs';
 import { createProfile, readToolReply } from './native-profile.mjs';
 
 const agent = process.env.ROVEWIRE_AGENT;
@@ -169,21 +169,18 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
         assert.equal(opened.manifest.operations[op]?.enabled, state.capabilities.operations[op]?.enabled, op);
       }
       const clineDraft = extended && agent === 'cline' && version === '3.0.77';
-      if (clineDraft) {
-        assert.deepEqual(state.capabilities.content,['text']);
-        const match = {profile_epoch:state.profile_epoch};
-        await session('session.release',{},match);
-        await session('session.resume',{},match);
-      }
+      if (clineDraft) assert.deepEqual(state.capabilities.content,['text']);
+      const draftReopened = extended && await reopenDraft(session,state,provider);
       const switches = await controls(session);
       if ((agent === 'copilot' && version === '1.0.129') ||
           (agent === 'opencode' && version === '1.19.6') || (agent === 'kilo' && version === '7.11.3')) {
         assert.ok(switches.includes('model') && switches.includes('reasoning'));
       }
       const result = await turn(session, provider);
+      if (draftReopened) result.draftReopened = true;
       if (clineDraft) {
         await verifyModeReset(session,provider);
-        result.draftReopened = result.resetPreventedDispatch = true;
+        result.resetPreventedDispatch = true;
       }
       if (extended) Object.assign(result, await exerciseTurns(session,script));
       if (state.capabilities.operations['session.release']?.enabled) {

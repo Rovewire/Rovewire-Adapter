@@ -6,6 +6,23 @@ import { once } from 'node:events';
 // The real Gateway decodes the image before dispatching it.
 const png = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAHklEQVR4AWMYBaNgFIyCUTAKRsEoGAWjYBSMAigAAAwgAAH7Inz/AAAAAElFTkSuQmCC';
 
+// A session ID returned before the first message can be process-local.
+// Exercise the same idle eviction and restore path used by the desktop.
+export async function reopenDraft(session,state,provider) {
+  const ops = state.capabilities.operations;
+  if (!ops['session.release']?.enabled || !ops['session.resume']?.enabled) return false;
+  const before = provider.requests.length;
+  const {receipt} = await session('session.release',{},{profile_epoch:state.profile_epoch});
+  assert.equal(receipt.evidence.kind,'process_exit');
+  const {profile_epoch} = await session('state.read');
+  const resumed = await session('session.resume',{},{profile_epoch});
+  assert.equal(resumed.receipt.state,'completed');
+  assert.equal((await session('state.read')).controls.can_submit,true);
+  assert.deepEqual((await session('history.page')).records,[]);
+  assert.equal(provider.requests.length,before);
+  return true;
+}
+
 export function scriptTurns(read) {
   const started = Promise.withResolvers();
   let action = 'read', imageReceived = false, afterCancelRequests = 0;

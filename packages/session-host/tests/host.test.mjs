@@ -966,27 +966,29 @@ test('command-only updates and absent observations cannot validate a previous mo
   }
 });
 
-test('Cline recreates an unsent draft and pins the first dispatched task through release', async t => {
-  const r = rig(t,'cline');
-  const s = await r.create();
-  await s.call('session.release');
-  r.native.sessions.clear(); // The native session/new ID was only in memory.
-  await s.call('session.resume');
-  assert.equal(r.native.opens.at(-1).id,undefined);
-  const [task] = r.native.sessions.keys();
-  const {turn} = await s.begin('first prompt');
-  turn.finish();
-  await s.settled();
-  await s.call('session.release');
-  await s.call('session.resume');
-  assert.equal(r.native.opens.at(-1).id,task);
-  assert.equal(r.native.prompts.length,1);
-  await s.call('session.release');
-  r.native.sessions.clear();
-  await s.call('session.resume',{}, {error:'not_found'});
-  assert.equal(r.native.opens.at(-1).id,task);
-  assert.equal(r.native.prompts.length,1);
-});
+for (const [agent,version] of [['cline','3.0.77'], ['copilot','1.0.129'], ['minimax-code','0.9.2']]) {
+  test(agent + ' recreates an unsent draft and pins the first dispatched task through release', async t => {
+    const r = rig(t,agent,version);
+    const s = await r.create();
+    await s.call('session.release');
+    r.native.sessions.clear(); // The native session/new ID was only in memory.
+    await s.call('session.resume');
+    assert.equal(r.native.opens.at(-1).id,undefined);
+    const [task] = r.native.sessions.keys();
+    const {turn} = await s.begin('first prompt');
+    turn.finish();
+    await s.settled();
+    await s.call('session.release');
+    await s.call('session.resume');
+    assert.equal(r.native.opens.at(-1).id,task);
+    assert.equal(r.native.prompts.length,1);
+    await s.call('session.release');
+    r.native.sessions.clear();
+    await s.call('session.resume',{}, {error:'not_found'});
+    assert.equal(r.native.opens.at(-1).id,task);
+    assert.equal(r.native.prompts.length,1);
+  });
+}
 
 for (const [field,changed] of Object.entries({
   model:'remote/lab/large',reasoning:'high',permission:'all',mode:'build',

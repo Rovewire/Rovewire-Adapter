@@ -79,6 +79,10 @@ Kimi starts with project watching disabled unless the user set
   in the active session. A Kimi skill with the same name disables this
   mapping. Only Kimi and MiniMax accept additional instructions. The agent
   decides whether the conversation is long enough to summarize.
+- Cline, Copilot CLI 1.0.129 and MiniMax Code 0.9.2 may discard an empty
+  native session when their process exits. Rovewire can reopen an unsent
+  draft. Once a prompt has been dispatched, recovery requires the same
+  native session and never resends the prompt.
 - History discovery uses native session listings. An authorized project must
   match before a session can be imported. A read-only import uses a separate
   process when replay is supported. Imported history carries user and

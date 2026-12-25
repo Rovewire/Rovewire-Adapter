@@ -375,10 +375,12 @@ export class Host {
       const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly});
       if (!identifier(opened.id) || s.native && opened.id !== s.native || opened.id === fork)
         fault('outcome_unknown');
-      // Cline allocates an in-memory task ID on session/new. The native
-      // history has no such task until the first prompt. A cooled empty
-      // draft can be recreated, but a dispatched task must never be replaced.
-      if (this.install.agent === 'cline' && !s.native && !replay) slot.draftId = opened.id;
+      // These versions allocate a process-local ID on session/new. Only
+      // unsent drafts can be recreated. Pin the native ID on first dispatch.
+      const draft = this.install.agent === 'cline' ||
+        (this.install.agent === 'copilot' && this.install.version === '1.0.129') ||
+        (this.install.agent === 'minimax-code' && this.install.version === '0.9.2');
+      if (draft && !s.native && !replay) slot.draftId = opened.id;
       else s.native = opened.id;
       slot.recoverable = !!(caps.resume || caps.load);
       slot.config = normalize(opened.config ?? slot.config);
