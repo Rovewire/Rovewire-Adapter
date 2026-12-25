@@ -211,7 +211,10 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
       id:s.sessionId, cwd:s.cwd, title:typeof s.title === 'string' ? s.title : '',
       ...(stringId(s.updatedAt) && { updatedAt:s.updatedAt }),
     }));
-    return { items, ...(stringId(result.nextCursor) && { next:result.nextCursor }) };
+    const next = stringId(result.nextCursor);
+    const partial = items.length !== result.sessions.length || result.truncated || result.partial ||
+      result.complete === false || !next && (result.nextCursor != null || result.hasMore);
+    return { items, ...(next && { next:result.nextCursor }), ...(partial && {partial:true}) };
   }
 
   // Read imports have a separate, one-way lifecycle. Never convert an import

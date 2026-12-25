@@ -234,10 +234,13 @@ export async function connect(options) {
       // enumerate local roots before a user has picked any workspaces.
       const result = await rpc.call('session/list', { limit: 4096 });
       if (!Array.isArray(result?.sessions)) throw failure('invalid_response');
-      return { items: result.sessions.filter(item =>
+      const items = result.sessions.filter(item =>
         validId(item?.sessionId) && validId(item.workspace?.workspacePath)).map(item => ({
           id:item.sessionId, cwd:item.workspace.workspacePath, title:item.title, updatedAt:item.updatedAt,
-        })) };
+        }));
+      const partial = items.length !== result.sessions.length || result.sessions.length >= 4096 ||
+        result.truncated || result.partial || result.complete === false || result.hasMore || result.nextCursor != null;
+      return { items, ...(partial && {partial:true}) };
     }
     if (directory && resolve(directory) !== resolve(cwd)) return { items: [] };
     if (cursor) throw failure('stale_cursor');

@@ -65,7 +65,7 @@ async function controlledTurn(t, { mockTime = false } = {}) {
 test('list and resume a native workspace, retrieving earlier rows without emitting them live', limit, async t => {
   const { instance, events } = await driver(t, 'history');
   assert.equal(instance.capabilities.readOnlyReplay, true);
-  assert.deepEqual(await instance.list({all:true}), { items:[
+  assert.deepEqual(await instance.list({all:true}), { partial:true, items:[
     { id:'sess_old', title:'Older session', cwd:process.cwd(), updatedAt:1234 },
   ] });
   assert.deepEqual(await instance.list(), { items: [

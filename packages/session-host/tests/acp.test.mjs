@@ -53,7 +53,7 @@ test('negotiates v1, lists opaque cursors and preserves commands sent before ses
   assert.equal(driver.steer, undefined);
   assert.deepEqual(await driver.list({ cwd:process.cwd(), cursor:'opaque/1==' }), {
     items:[{ id:'source', title:'Example', cwd:process.cwd(), updatedAt:'2026-01-02T00:00:00Z' }],
-    next:'opaque/2==',
+    next:'opaque/2==', partial:true,
   });
   const { id, config } = await driver.open();
   assert.equal(id, 'new');
