@@ -82,6 +82,13 @@ async function controls(session) {
       assert.equal(selected[key], id);
     }
   }
+  if (offers('session.rename')) {
+    const title = 'RW shared project';
+    const renamed = await session('session.rename',{title},{profile_epoch:(await view()).profile_epoch});
+    assert.equal(renamed.receipt.state,'completed');
+    assert.equal(renamed.title,title);
+    switches.push('rename');
+  }
   return switches;
 }
 
@@ -173,7 +180,9 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
       }
       if (extended && state.capabilities.operations['session.fork_latest']?.enabled)
         result.forkMessages = await forkConversation(session, target, call);
-      t.diagnostic(JSON.stringify({agent, version, switches, ...result}));
+      const advertised = Object.entries(state.capabilities.operations)
+        .filter(([,v]) => v.enabled).map(([op]) => op);
+      t.diagnostic(JSON.stringify({agent, version, switches, ...result, advertised}));
     });
   } finally { await provider.close(); }
 });

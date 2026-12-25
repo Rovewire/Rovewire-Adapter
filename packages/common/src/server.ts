@@ -38,7 +38,12 @@ async function read(socket: Socket, frameLimit: number, reserve: () => boolean):
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(4, size)));
 }
 
-async function dispatch(host: Connector, token: Buffer, value: unknown, signal: AbortSignal) {
+const loading = new Set([
+  'session.create', 'session.bind', 'session.resume', 'session.fork_latest', 'session.rename',
+  'model.select', 'reasoning.select', 'permission.select', 'mode.select',
+  'sync.snapshot', 'sync.pull', 'state.read', 'history.page',
+]);
+async function dispatch(host: Connector, token: Buffer, value: unknown, signal: AbortSignal, extend: () => void) {
   if (!row(value) || Object.keys(value).length !== 4 || value.revision !== 3 ||
       typeof value.peer !== 'string' || !/^[a-f0-9]{64}$/.test(value.peer) ||
       typeof value.token !== 'string' || !tokenPattern.test(value.token) ||
@@ -51,6 +56,9 @@ async function dispatch(host: Connector, token: Buffer, value: unknown, signal: 
       (resources !== undefined && !row(resources)) ||
       !validRequest(request) || Buffer.byteLength(JSON.stringify(request)) > limits.request_bytes!) throw new Error();
   signal.throwIfAborted();
+  // A validated session operation can need a cold CLI start or a network
+  // project scan. Keep the short read deadline for unauthenticated peers.
+  if (loading.has(String(request.op))) extend();
   const reply = await host.exchange(peer, command.exchange, signal);
   if (!row(reply) || reply.revision !== 3 || reply.op !== request.op || reply.request_id !== request.request_id ||
       (!validReply(reply) && !importPage(route, reply))) throw new Error();
@@ -77,7 +85,7 @@ export function serve(host: Connector, token: string, port: number, media = fals
   const server = createServer({ allowHalfOpen: true }, socket => {
     const controller = new AbortController();
     sockets.set(socket, controller);
-    const timer = setTimeout(() => socket.destroy(), 35000);
+    let timer = setTimeout(() => socket.destroy(), 35000);
     socket.on('error', () => socket.destroy());
     socket.once('close', () => {
       clearTimeout(timer);
@@ -91,7 +99,10 @@ export function serve(host: Connector, token: string, port: number, media = fals
       transfers++;
       return true;
     })
-      .then(value => dispatch(host, secret, value, controller.signal))
+      .then(value => dispatch(host, secret, value, controller.signal, () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => socket.destroy(), 100000);
+      }))
       .then(body => {
         if (socket.destroyed) return;
         const bytes = Buffer.from(JSON.stringify({ status: 'ok', body }));

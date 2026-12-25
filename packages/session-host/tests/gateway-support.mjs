@@ -134,7 +134,11 @@ export async function withManagedGateway(t, { root, entry, profile, agent = 'kim
     const control = (op, fields = {}) => owner.command({ op, agent_id, host_ref, generation, ...fields });
     async function call(op, target = {}, body = {}, if_match, request_id = randomUUID()) {
       try {
-        const reply = await transport.hostExchange({ op, target, body, request_id, if_match }, { signal:t.signal });
+        const opening = ['session.create','session.bind','session.resume','session.fork_latest',
+          'session.rename','model.select','reasoning.select','permission.select','mode.select',
+          'sync.snapshot','sync.pull','state.read','history.page'].includes(op);
+        const reply = await transport.hostExchange({ op, target, body, request_id, if_match },
+          {signal:t.signal,...(opening && {timeoutMs:115_000})});
         return reply.result;
       } catch (error) {
         // Keep the R3 code for rejection assertions. Never dump a native payload.
