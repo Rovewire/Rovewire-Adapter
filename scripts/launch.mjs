@@ -4,13 +4,15 @@ import { once } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import {localPath,workspaceIdentity} from '@rovewire-labs/common/workspace';
-import { validHostUpdateGrantsRequest, validLaunchContract } from '@rovewire-labs/common/launch-contract';
+import {localPath,sameShare,selectedPath,workspaceIdentity} from '@rovewire-labs/common/workspace';
+import { sessionAgents, validHostUpdateGrantsRequest, validLaunchContract } from '@rovewire-labs/common/launch-contract';
 
 const fail = code => { throw new Error(code); };
 const native = path => {
-  const result = realpathSync.native(path);
-  if (!localPath(result)) fail('invalid_request');
+  const selected = selectedPath(path);
+  if (!selected) fail('invalid_request');
+  const result = selectedPath(realpathSync.native(selected));
+  if (!result || !sameShare(selected, result)) fail('invalid_request');
   return result;
 };
 const contains = (a,b) => {
@@ -28,23 +30,23 @@ const dshHome = process.env.DSH_HOME || join(home,'.dsh');
 function safeRoot(path){
   const system=[process.env.SystemRoot,process.env.ProgramFiles,process.env['ProgramFiles(x86)'],
     process.env.ProgramData,process.env.LOCALAPPDATA].filter(Boolean);
-  const tail=path.replace(/^\\\\wsl\.localhost\\[^\\]+/i,'').replaceAll('\\','/');
+  const tail=path.replace(/^\\\\wsl(?:\.localhost|\$)\\[^\\]+/i,'').replaceAll('\\','/');
   if(system.some(dir=>contains(dir,path))||/^[a-z]:\/$/i.test(tail)||
      /^\/(?:$|home(?:\/[^/]+)?$|(?:root|bin|boot|dev|etc|lib\d*|proc|run|sbin|sys|usr|var|System|Library)(?:\/|$))/i.test(tail)||
-     /(?:^|\/)\.(?:codex|claude|dsh|pi|gemini|antigravity)(?:\/|$)/i.test(tail))fail('invalid_request');
+     /(?:^|\/)\.(?:codex|claude|dsh|pi|gemini|antigravity|zcode|kimi-code|kimi|opencode|copilot|hermes|minimax(?:-[a-z0-9][a-z0-9._-]{0,63})?|cline|kilo|qoder|qoder-?cn|cursor)(?:\/|$)/i.test(tail))fail('invalid_request');
 }
 
 function checkPaths(c, grants) {
   const pins = [];
   function pin(path, directory=true) {
     const root = native(path);
-    const stamp = () => {
-      const s = statSync(native(path),{bigint:true});
+    const stamp = current => {
+      const s = statSync(current,{bigint:true});
       if (directory ? !s.isDirectory() : !s.isFile()) fail('invalid_request');
-      return [native(path),s.dev,s.ino,...(directory ? [] : [s.size,s.mtimeNs])].join('|');
+      return [current,s.dev,s.ino,s.birthtimeNs,...(directory ? [] : [s.size,s.mtimeNs])].join('|');
     };
-    const initial = stamp();
-    pins.push(() => { if (initial !== stamp()) fail('invalid_request'); });
+    const initial = stamp(root);
+    pins.push(() => { if (initial !== stamp(native(path))) fail('invalid_request'); });
     return root;
   }
   const home = pin(homedir());
@@ -56,12 +58,35 @@ function checkPaths(c, grants) {
     if(!contains(local,state)||state===local||!contains(local,token))fail('invalid_request');
   }
   if (contains(state,home) || contains(state,binary)) fail('invalid_request');
-  const roots = [piDir,codexHome,dshHome,process.env.CLAUDE_CONFIG_DIR || join(home,'.claude'),
-    join(home,'.gemini'),join(home,'.antigravity')].map(p=>existsSync(p)?pin(p):p);
+  const envPath = (key, ...parts) => isAbsolute(process.env[key] ?? '')
+    ? join(process.env[key], ...parts) : undefined;
+  const homes = {
+    pi:[piDir], codex:[codexHome], dsh:[dshHome],
+    'claude-code':[envPath('CLAUDE_CONFIG_DIR') || join(home,'.claude')],
+    antigravity:[join(home,'.gemini'),join(home,'.antigravity')],
+    zcode:[join(home,'.zcode'),envPath('ZCODE_STORAGE_DIR'),envPath('ZCODE_DATA_BASE_DIR','.zcode')],
+    'kimi-code':[join(home,'.kimi-code'),join(home,'.kimi'),envPath('KIMI_CODE_HOME')],
+    opencode:[join(home,'.opencode'),join(home,'.local/share/opencode'),join(home,'.config/opencode'),
+      envPath('OPENCODE_CONFIG_DIR'),envPath('XDG_DATA_HOME','opencode'),envPath('XDG_CONFIG_HOME','opencode')],
+    kilo:[join(home,'.kilo'),join(home,'.local/share/kilo'),join(home,'.config/kilo'),
+      envPath('KILO_CONFIG_DIR'),envPath('XDG_DATA_HOME','kilo'),envPath('XDG_CONFIG_HOME','kilo')],
+    copilot:[join(home,'.copilot'),envPath('COPILOT_HOME')],
+    hermes:[join(home,'.hermes'),envPath('HERMES_HOME')],
+    'minimax-code':[join(home,'.minimax'),envPath('MINIMAX_HOME'),envPath('MINIMAX_DATA_DIR')],
+    cline:[join(home,'.cline'),envPath('CLINE_DIR'),envPath('CLINE_CONFIG_DIR')],
+    qoder:[join(home,'.qoder'),join(home,'.qodercn'),join(home,'.qoder-cn'),envPath('QODER_CONFIG_DIR'),envPath('QODERCN_CONFIG_DIR')],
+    cursor:[join(home,'.cursor'),envPath('CURSOR_CONFIG_DIR')],
+  };
+  // Exclude every native profile from project grants. Only the selected
+  // installation depends on the continued identity of its own directories.
+  const active = new Set(homes[c.agent_id]);
+  const roots = [...new Set(Object.values(homes).flat().filter(Boolean))]
+    .map(path => !existsSync(path) ? path : active.has(path) ? pin(path) : native(path));
   for (const root of roots) { separate(root,state); separate(root,token); }
+  const base = pins.slice();
   const seen = new Set();
   for (const g of grants) {
-    if(!localPath(g.path))fail('invalid_request');
+    if(!selectedPath(g.path))fail('invalid_request');
     const path = pin(g.path);
     safeRoot(path);
     if (contains(path,home) || seen.has(path)) fail('invalid_request');
@@ -71,7 +96,7 @@ function checkPaths(c, grants) {
     for (const root of roots) separate(path,root);
     if (![...g.read,...g.write,...g.create].every(p=>/^[a-f0-9]{64}$/.test(p))) fail('invalid_request');
   }
-  return () => { for (const check of pins) check(); };
+  return (checkGrants = true) => { for (const check of checkGrants ? pins : base) check(); };
 }
 
 const table = grants => Object.fromEntries(grants.map(({workspace_id,path,...access})=>
@@ -83,6 +108,11 @@ async function start(c, instanceId, verify) {
   const agent = c.agent_id;
   const token = readFileSync(c.token_file,'utf8').trim();
   if (!/^[0-9a-f]{64}$/i.test(token)) fail('invalid_request');
+  if (sessionAgents.includes(agent)) {
+    const { startSessionHost } = await import('./session-host/index.mjs');
+    const metadata = JSON.parse(readFileSync(new URL('adapter.json', import.meta.url), 'utf8'));
+    return startSessionHost(c, {home, token, table, verify, adapterVersion:metadata.version});
+  }
   if (agent === 'pi') {
     const { startServe } = await import('./dist/cli.js');
     const { packageIdentity,loadSessionManager } = await import('./dist/pi/discovery.js');
@@ -110,7 +140,10 @@ async function start(c, instanceId, verify) {
     const { discover,qualify,Host,serve } = await import('./dist/index.js');
     const exe=discover(c.installation.entry_path);
     const {installations}=await import('./dist/discovery.js');
-    if(process.platform==='win32' && !installations().candidates.some(x=>x.exe===exe))fail('invalid_host_binary');
+    // discover(entry) separately verifies the signature and stable file
+    // identity of an explicitly selected share. Discovery never scans SMB.
+    if(process.platform==='win32' && !exe.startsWith('\\\\') &&
+       !installations().candidates.some(x=>x.exe===exe))fail('invalid_host_binary');
     verify();
     const installation=await qualify(exe,native(codexHome),c.state_dir);
     const host = new Host(installation,config);
@@ -199,10 +232,11 @@ try {
       // Only the private owner pipe sees candidate paths. Never publish titles or handles.
       try{
         const roots=new Map();
+        const grants=config.workspaces.map(g=>g.path);
         for(const {path:raw,count} of await runtime.inventory()){
-          const path=localPath(raw);
+          const path=localPath(raw, process.platform==='win32', grants);
           if(!path)continue;
-          const id=workspaceIdentity(path);
+          const id=workspaceIdentity(path, grants);
           if(!id)continue;
           if(!roots.has(id)){
             try{
@@ -234,6 +268,9 @@ try {
         send({error:'wait_confirmation'});
         continue;
       }
+      // An unplugged share must be revocable without touching it. Keep the
+      // original launcher, profile, token and state identities pinned.
+      verify(false);
       const next=checkPaths(config,request.workspaces);
       remember(request.workspaces);
       await runtime.update(request.workspaces);

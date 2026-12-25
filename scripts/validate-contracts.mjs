@@ -3,9 +3,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { compiledIds, ids, sessionHostIds } from './adapter-ids.mjs';
 
 export const root = join(import.meta.dirname, '..');
-export const ids = ['codex', 'claude-code', 'antigravity', 'dsh', 'pi'];
+export { ids };
 export const ADAPTER_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){0,5}$/;
 export const RELEASE_VERSION_RE = /^[0-9]{1,6}(\.[0-9]{1,6}){5}$/;
 export const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -36,10 +37,13 @@ export function releaseVersion() {
   return v;
 }
 
-export const filename = (id, version = adapterVersion()) => id + '-windows-x64-v' + version + '.zip';
-// Six-part versions are public release versions with immutable aggregate tags
-// v<version>. The checked-in 0.0.1 development baseline keeps its legacy
-// adapters-v0.0.1 URLs so ordinary PR builds still match frozen catalog.json.
+export function filename(id, version = adapterVersion()) {
+  assert.ok(ids.includes(id), 'Unknown adapter ' + id);
+  assert.match(version, ADAPTER_VERSION_RE);
+  return id + '-windows-x64-v' + version + '.zip';
+}
+// Six-part versions use immutable aggregate tags. Preserve the legacy tag
+// format for earlier catalogs with shorter numeric versions.
 export const releaseURL = (id, version = adapterVersion()) => {
   assert.match(version, ADAPTER_VERSION_RE,
     'version must have 1-6 numeric components of 1-6 digits each');
@@ -57,12 +61,14 @@ function matches(schema, value, rootSchema = schema) {
   if ('const' in schema) return isDeepStrictEqual(schema.const, value);
   if (schema.enum) return schema.enum.includes(value);
   if (schema.oneOf) return schema.oneOf.filter(item => test(item, value)).length === 1;
+  if (schema.if && test(schema.if, value) && !test(schema.then, value)) return false;
   switch (schema.type) {
     case 'object':
       return value !== null && typeof value === 'object' && !Array.isArray(value) &&
-        schema.required.every(key => Object.hasOwn(value, key)) &&
+        (schema.required ?? []).every(key => Object.hasOwn(value, key)) &&
         Object.entries(value).every(([key, item]) =>
-          Object.hasOwn(schema.properties, key) && test(schema.properties[key], item));
+          Object.hasOwn(schema.properties, key) ? test(schema.properties[key], item) :
+            schema.additionalProperties !== false);
     case 'array':
       return Array.isArray(value) && value.length >= schema.minItems &&
         value.every((item, i) => test(schema.items, item) &&
@@ -78,19 +84,24 @@ function matches(schema, value, rootSchema = schema) {
 }
 
 export function validateDiscovery(id, rule) {
+  assert.ok(ids.includes(id), 'Unknown adapter ' + id);
   assert.ok(matches(schemas.discovery, rule), id + ': discovery schema');
   assert.equal(rule.agent_id, id);
+  assert.equal(rule.adapter_id, id);
   assert.equal(rule.platforms.length, 1);
   const [target] = rule.platforms;
   assert.deepEqual([target.os, target.arch, target.runtime_env], ['windows', 'x64', 'native']);
 }
 
 export function validateAdapter(id, adapter) {
+  assert.ok(ids.includes(id), 'Unknown adapter ' + id);
   assert.ok(matches(schemas.adapter, adapter), id + ': adapter schema');
   assert.equal(adapter.agent_id, id);
   assert.equal(adapter.adapter_id, id);
   assert.deepEqual([adapter.platform, adapter.arch], ['windows', 'x64']);
-  if (adapter.min_node_version !== undefined) {
+  if (sessionHostIds.includes(id)) {
+    assert.equal(adapter.min_node_version, '24.17.0', id + ': min_node_version');
+  } else if (adapter.min_node_version !== undefined) {
     assert.equal(adapter.min_node_version, id === 'dsh' ? '24.9.0' : '22.19.0');
   }
   assert.equal(adapter.entry, 'launch.mjs');
@@ -101,23 +112,34 @@ export function readAdapter(id) {
   const dir = join(root, 'packages', id);
   const adapter = json(join(dir, 'adapter.json'));
   validateAdapter(id, adapter);
-  assert.equal(adapter.version, json(join(dir, 'package.json')).version);
+  if (compiledIds.includes(id)) {
+    assert.equal(adapter.version, json(join(dir, 'package.json')).version);
+  } else {
+    assert.equal(adapter.version, adapterVersion(), id + ': adapter version must match the release');
+  }
   return adapter;
 }
 
-export function validateCatalog(catalog, { urlFor = id => releaseURL(id) } = {}) {
+// Published catalogs may predate the session hosts. Validate them against
+// their immutable release version, independently of this checkout's version.
+export function validateReleaseCatalog(catalog, urlFor = id => releaseURL(id, catalog.catalog_version)) {
   assert.ok(matches(schemas.catalog, catalog), 'catalog schema');
-  for (const id of ids) {
-    const { artifacts, qualification } = catalog.adapters[id];
+  for (const [id, { artifacts, qualification }] of Object.entries(catalog.adapters)) {
     assert.equal(artifacts.length, 1);
     const [artifact] = artifacts;
-    const adapter = readAdapter(id);
-    assert.equal(catalog.catalog_version, adapter.version);
     assert.deepEqual([artifact.os, artifact.arch, artifact.runtime_env, artifact.entry, artifact.url],
-      [adapter.platform, adapter.arch, 'native', adapter.entry, urlFor(id)], id);
+      ['windows', 'x64', 'native', 'launch.mjs', urlFor(id)], id);
     if (qualification.status === 'release_qualified') {
       assert.ok(qualification.supported_installations.length, id + ': missing qualified installations');
     }
+  }
+}
+
+export function validateCatalog(catalog, { urlFor = id => releaseURL(id) } = {}) {
+  validateReleaseCatalog(catalog, urlFor);
+  assert.deepEqual(Object.keys(catalog.adapters).sort(), [...ids].sort(), 'Incomplete build catalog');
+  for (const id of ids) {
+    assert.equal(catalog.catalog_version, readAdapter(id).version, id + ': catalog version');
   }
 }
 
@@ -128,5 +150,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     readAdapter(id);
   }
   validateCatalog(json(values.catalog ?? join(root, 'catalog.json')));
-  console.log('Verified five discovery rules, adapter manifests and catalog');
+  console.log('Verified ' + ids.length + ' discovery rules, adapter manifests and catalog');
 }

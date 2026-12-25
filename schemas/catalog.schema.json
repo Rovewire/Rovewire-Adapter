@@ -20,35 +20,51 @@
       "const": 3
     },
     "adapters": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "codex",
-        "claude-code",
-        "antigravity",
-        "dsh",
-        "pi"
-      ],
-      "properties": {
-        "codex": {
-          "$ref": "#/$defs/adapter"
-        },
-        "claude-code": {
-          "$ref": "#/$defs/adapter"
-        },
-        "antigravity": {
-          "$ref": "#/$defs/adapter"
-        },
-        "dsh": {
-          "$ref": "#/$defs/adapter"
-        },
-        "pi": {
-          "$ref": "#/$defs/adapter"
-        }
-      }
+      "oneOf": [
+        {"$ref": "#/$defs/legacyAdapters"},
+        {"$ref": "#/$defs/currentAdapters"}
+      ]
     }
   },
   "$defs": {
+    "legacyAdapters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["codex", "claude-code", "antigravity", "dsh", "pi"],
+      "properties": {
+        "codex": {"$ref": "#/$defs/adapter"},
+        "claude-code": {"$ref": "#/$defs/adapter"},
+        "antigravity": {"$ref": "#/$defs/adapter"},
+        "dsh": {"$ref": "#/$defs/adapter"},
+        "pi": {"$ref": "#/$defs/adapter"}
+      }
+    },
+    "currentAdapters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "codex", "claude-code", "antigravity", "dsh", "pi",
+        "zcode", "kimi-code", "opencode", "copilot", "hermes",
+        "minimax-code", "cline", "kilo", "qoder", "cursor"
+      ],
+      "properties": {
+        "codex": {"$ref": "#/$defs/adapter"},
+        "claude-code": {"$ref": "#/$defs/adapter"},
+        "antigravity": {"$ref": "#/$defs/adapter"},
+        "dsh": {"$ref": "#/$defs/adapter"},
+        "pi": {"$ref": "#/$defs/adapter"},
+        "zcode": {"$ref": "#/$defs/adapter"},
+        "kimi-code": {"$ref": "#/$defs/adapter"},
+        "opencode": {"$ref": "#/$defs/adapter"},
+        "copilot": {"$ref": "#/$defs/adapter"},
+        "hermes": {"$ref": "#/$defs/adapter"},
+        "minimax-code": {"$ref": "#/$defs/adapter"},
+        "cline": {"$ref": "#/$defs/adapter"},
+        "kilo": {"$ref": "#/$defs/adapter"},
+        "qoder": {"$ref": "#/$defs/adapter"},
+        "cursor": {"$ref": "#/$defs/adapter"}
+      }
+    },
     "adapter": {
       "type": "object",
       "additionalProperties": false,
@@ -152,7 +168,7 @@
         "size_bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 9007199254740991
+          "maximum": 67108864
         },
         "sha256": {
           "type": "string",

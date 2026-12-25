@@ -1,0 +1,14 @@
+# Cline for Rovewire
+
+1. Install the [Cline CLI](https://github.com/cline/cline/blob/cli-v3.0.77/apps/cli/README.md).
+   Choose a release that supports `--acp`. With npm, run `npm install -g cline`.
+   Rovewire Desktop supplies the adapter runtime.
+2. Run `cline auth` under the same user account as Rovewire. Sign in with a
+   method that [Cline supports over ACP](https://github.com/cline/cline/blob/cli-v3.0.77/docs/usage/acp.mdx),
+   such as a Cline account or a ChatGPT subscription. Keep credentials in Cline.
+3. Select Cline in Rovewire and start a session in an authorized workspace.
+   Rovewire starts `cline --acp` for you.
+
+Cline supplies the available models, Plan and Act modes, and the **Auto-approve
+tools** setting. When Cline asks for approval, Rovewire shows its choices and
+relays your answer. Cline decides whether to run the tool.

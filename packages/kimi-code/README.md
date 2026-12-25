@@ -1,0 +1,22 @@
+# Kimi Code for Rovewire
+
+Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
+
+1. Install [Kimi Code CLI](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/guides/getting-started.md)
+   with the Windows installer or `npm install -g @moonshot-ai/kimi-code`.
+2. Under the same Windows account as Rovewire, run `kimi login` and complete
+   browser authorization, or configure a provider and default model in Kimi.
+3. Select **Kimi Code** in Rovewire and start a session in an authorized
+   workspace. Rovewire starts [`kimi acp`](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/reference/kimi-acp.md).
+
+Kimi supplies the models and thinking options. Its modes, including Plan
+when available, appear as permission presets. Rovewire relays your answers
+to Kimi's questions and approval prompts. Kimi decides which tools run.
+
+If discovery fails, select the current `kimi.exe` or npm installation.
+The retired Python `kimi-cli` uses the same command name. If a model is
+missing, run `kimi doctor` to check Kimi's configuration.
+
+Let any running turn finish before reopening a session in its original
+folder. Loading it can interrupt the turn. Imports include only the user
+and assistant text Kimi replays.
