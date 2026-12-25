@@ -1,4 +1,3 @@
-import { gatewayRequestBudgetMs } from './gateway-deadlines.js';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
@@ -20,6 +19,7 @@ import {
   encodeGatewayFrame,
   encodeHello,
   encodeRequest,
+  gatewayRequestBudgetMs,
   isGatewayError,
 } from './gateway-wire.js';
 

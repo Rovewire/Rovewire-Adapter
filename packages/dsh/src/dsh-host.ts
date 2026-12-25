@@ -13,8 +13,9 @@ import { DshInteractions } from './dsh-interactions.js';
 import { control, controlState, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
+import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import {
-  hostRpcBudgetMs, isWrite, exchange, page, respond as replyR3, receipt, entry, status, alias,
+  isWrite, exchange, page, respond as replyR3, receipt, entry, status, alias,
   Rejection, type Row, type LocalExchange,
 } from '@rovewire-labs/common/session-exchange';
 import { isRecord } from '@rovewire-labs/common/json';

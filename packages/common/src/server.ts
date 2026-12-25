@@ -1,7 +1,8 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type Socket } from 'node:net';
 import { hello, limits, validReply, validRequest } from './manifest.js';
-import { hostRpcBudgetMs, row, type Row } from './session-exchange.js';
+import { hostRpcBudgetMs } from './gateway-wire.js';
+import { row, type Row } from './session-exchange.js';
 
 interface Connector {
   exchange(peer: string, command: unknown, signal?: AbortSignal): Promise<unknown>;
