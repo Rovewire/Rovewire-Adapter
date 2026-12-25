@@ -13,7 +13,7 @@ export async function discoverRoots(install:Installation){
     const projects=await all(rpc,'project/list',{});
     const paths=[...threads.map(t=>t.cwd),...projects.flatMap(p=>p.roots.map((r:Native)=>r.path))];
     return [...new Set(paths.filter(p=>typeof p==='string'&&p))];
-  }finally{rpc.drain();await rpc.exited}
+  }finally{await rpc.close()}
 }
 
 // Explicitly enabled by the installation. Never reparent an existing conversation.

@@ -1,13 +1,7 @@
-import type {Channel,Native} from './rpc.js';
+import {drainChannel,type Channel,type Native} from './rpc.js';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
 
 let reserved=0;
-function deadline(exited:Promise<void>,ms:number){
-  return new Promise<boolean>(resolve=>{
-    const timer=setTimeout(()=>resolve(false),ms);
-    void exited.then(()=>{clearTimeout(timer);resolve(true)});
-  });
-}
 export class Writer{
   active=false;
   pending=0;
@@ -39,10 +33,8 @@ export class Writer{
   async release(){
     if(this.draining)throw new Rejection('release_pending');
     if(!this.idle)throw new Rejection('session_busy');
-    this.draining=true;this.refresh();this.rpc.drain();
-    if(await deadline(this.rpc.exited,3000))return true;
-    if(this.idle)this.rpc.drain(true);
-    return deadline(this.rpc.exited,2000);
+    this.draining=true;this.refresh();
+    return drainChannel(this.rpc,()=>this.idle);
   }
 }
 export class Pool{
@@ -83,6 +75,10 @@ export class Pool{
       if(!id||w.closed||(this.members.has(id)&&id!==key))throw new Rejection('outcome_unknown');
       this.members.delete(key);w.key=id;this.members.set(id,w);w.dispatch--;w.refresh();
       return w;
-    }catch(e){w.draining=true;w.rpc.drain();throw e}
+    }catch(e){
+      w.draining=true;
+      void drainChannel(w.rpc,()=>!w.unknown&&!w.active&&!w.pending&&!w.queued);
+      throw e;
+    }
   }
 }

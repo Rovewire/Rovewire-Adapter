@@ -173,6 +173,38 @@ test('writer deadline retains ownership until the child close event',async t=>{
   assert.equal(pool.size,0);
 });
 
+test('reader close is bounded even when initialize never replies',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const signals:string[]=[];
+  const child=Object.assign(new EventEmitter(),{
+    stdin:new PassThrough(),stdout:new PassThrough(),exitCode:null,signalCode:null,
+    kill(signal:string){signals.push(signal);return true}
+  });
+  let attempts=0;
+  const spawn=t.mock.method(cp,'spawn',()=>{
+    if(!attempts++)throw new Error('temporary launch failure');
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(()=>{spawn.mock.restore();syncBuiltinESMExports()});
+  const reader=new Reader({exe:'fake',home:'fake',version:'fake',verify:()=>{}});
+  await assert.rejects(reader.call('thread/list'),/temporary launch failure/);
+  const stuck=assert.rejects(reader.call('thread/list'));
+  const closed=assert.rejects(reader.close(),/release_pending/);
+  const repeated=assert.rejects(reader.close(),/release_pending/);
+  assert.ok(child.stdin.writableEnded);
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  t.mock.timers.tick(2000);
+  await closed;
+  await repeated;
+  assert.deepEqual(signals,['SIGTERM','SIGKILL']);
+  child.emit('close');
+  await stuck;
+  await reader.close();
+  assert.equal(attempts,2);
+});
+
 test('forced drain escalates only a live owned child and never treats a signal as exit',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const signals:string[]=[];
