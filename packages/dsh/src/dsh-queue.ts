@@ -39,7 +39,8 @@ export function readQueue(binding: string, sample: Sample): Row {
 }
 
 const updating = new WeakMap<QueueController, Set<string>>();
-export async function updateQueue(controller: QueueController, x: LocalExchange, signal: AbortSignal): Promise<Row> {
+export async function updateQueue(controller: QueueController, x: LocalExchange, signal: AbortSignal,
+  checkDeadline = () => signal.throwIfAborted()): Promise<Row> {
   const { session_id: sessionId, binding_id: binding } = x.target;
   const { action: kind, item_id: id, content } = x.body;
   if (!controller.updateQueue) throw new Rejection('unsupported_capability');
@@ -67,7 +68,7 @@ export async function updateQueue(controller: QueueController, x: LocalExchange,
     if (kind === 'steer' && (!sample.running || !queue.some(q => q.queue_id === id && q.placement === 'next_turn'))) {
       throw new Rejection('session_busy');
     }
-    signal.throwIfAborted();
+    checkDeadline();
     let ack;
     try {
       ack = await controller.updateQueue({ sessionId, itemId, action });

@@ -106,7 +106,7 @@ export async function controlState(host: Services, x: LocalExchange, events: Eve
 
 const applying = new WeakSet<Agent>();
 export async function control(host: Services, x: LocalExchange, events: Event[], signal: AbortSignal,
-  lifetime: AbortSignal, requestId: string): Promise<Row> {
+  lifetime: AbortSignal, requestId: string, checkDeadline = () => signal.throwIfAborted()): Promise<Row> {
   const { session_id: sessionId, binding_id: binding } = x.target;
   const { body, op } = x;
   const receipt = (state: string, entity_id?: string) => ({ receipt_id: x.request_id, state, entity_id });
@@ -143,7 +143,7 @@ export async function control(host: Services, x: LocalExchange, events: Event[],
     const offset=current.agent.session.seq;
     const later=current.agent.session.snapshotEvents(events.length);
     check(!later.some(e=>e.type==='turn/end'||e.type==='turn/start'),'stale_revision');
-    signal.throwIfAborted();
+    checkDeadline();
     // The native controller selects and interrupts synchronously in this same JS turn.
     try {
       check(host.sessionController.cancel!({ sessionId }).accepted, 'outcome_unknown');
@@ -165,6 +165,8 @@ export async function control(host: Services, x: LocalExchange, events: Event[],
     check(text(body.attempt_id, 256) && body.attempt_id === await retryId(host, x, events, signal), 'stale_revision');
     const agent = owned();
     check(!applying.has(agent) && agent.status !== 'running', 'session_busy');
+    // retryId may have awaited a native projection while the RPC expired.
+    checkDeadline();
     applying.add(agent);
     try {
       const result = await host.sessionController.prompt({ sessionId, requestId, content: [], mode: 'queue' }, signal);
@@ -218,7 +220,7 @@ export async function control(host: Services, x: LocalExchange, events: Event[],
     if (op === 'job.list') return paginate(rows, 'jobs', body.page);
     const i = rows.findIndex(j => j.job_id === body.job_id);
     check(i >= 0, 'not_found');
-    signal.throwIfAborted();
+    checkDeadline();
     const result = service.kill({ sessionId, jobId: jobs[i]!.id });
     check(['requested','already-finished'].includes(result.outcome), 'outcome_unknown');
     return { receipt: receipt(result.outcome === 'requested' ? 'accepted' : 'completed', rows[i]!.job_id),
@@ -248,7 +250,7 @@ export async function control(host: Services, x: LocalExchange, events: Event[],
   if (op === 'agent.list') return { ...paginate(rows, 'agents', body.page), truncated: direct.length !== descendants.length };
   const index = rows.findIndex(r => r.agent_id === body.agent_id);
   check(index >= 0, 'not_found');
-  signal.throwIfAborted();
+  checkDeadline();
   const id = String(direct[index]!.id);
   if (op === 'agent.send') {
     const result = await service.prompt({ childSessionId: id, requestId, delivery: 'queue', content: parts(body.content) }, signal);
