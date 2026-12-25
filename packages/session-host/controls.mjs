@@ -9,8 +9,8 @@ const optionKeys = {
 };
 const label = (text, fallback = '') => typeof text === 'string' ? text.slice(0, 1024) : fallback;
 
-// Store presentation data only. Native options may also contain provider URLs,
-// protocol extensions and credentials which must never enter a peer's view.
+// Project only presentation fields from native options. Their extensions may
+// contain provider URLs and credentials which must never enter a peer's view.
 export function normalize(config = {}) {
   const result = {};
   for (const [kind, field] of Object.entries({ ...optionKeys, command: 'commands' })) {
@@ -25,8 +25,41 @@ export function normalize(config = {}) {
     if (identifier(config[kind])) result[kind] = config[kind];
   }
   if (identifier(config.provider)) result.provider = config.provider;
+  // Private comparison data from SessionConfig, never an R3 field or option ID.
+  if (typeof config.selectorState === 'string' && config.selectorState) result.selectorState = config.selectorState;
   if (result.model && typeof config.imageInput === 'boolean') result.imageInput = config.imageInput;
   return result;
+}
+
+function selectorEntry(row) {
+  return Array.isArray(row) && row.length === 3 && typeof row[0] === 'string' &&
+    (row[1] === 'select' || row[1] === 'boolean') && (row[2] === null || typeof row[2] === 'string');
+}
+
+// Only a recognized group can supersede its single projected current value.
+// Keep an opaque state comparable even if its format is unknown.
+function selectorGroups(config) {
+  if (!config.selectorState) return {};
+  try {
+    const groups = JSON.parse(config.selectorState);
+    if (!groups || typeof groups !== 'object' || Array.isArray(groups)) return null;
+    for (const [kind, entries] of Object.entries(groups)) {
+      if (!Object.hasOwn(optionKeys,kind) || !Array.isArray(entries) ||
+          entries.length < 2 || !entries.every(selectorEntry)) return null;
+    }
+    return groups;
+  } catch { return null; }
+}
+
+export function changedSettings(before, after) {
+  if (!before) return false;
+  if (before.provider !== undefined && before.provider !== after.provider) return true;
+  if (before.selectorState && before.selectorState !== after.selectorState) return true;
+  const groups = selectorGroups(after);
+  // An identical group can reopen focused on another picker. A previously
+  // observed single picker gaining a second one needs a fresh observation.
+  return Object.keys(optionKeys).some(kind => before[kind] !== undefined &&
+    (groups?.[kind] ? !before.selectorState : before[kind] !== after[kind]));
 }
 
 // A workflow or a skill with the same name does not establish native
@@ -74,23 +107,32 @@ function nativeModel(agent, config, id = config.model) {
 export function choices(agent, session, live) {
   const c = session.config ?? normalize();
   const source = id => !id ? 'unknown' : live ? 'effective' : 'cached';
-  const revision = (...values) => alias(session.id, session.settingsRevision, ...values);
+  const groups = selectorGroups(c);
+  const revision = (kind, ...values) => {
+    // Reasoning and model share one R3 revision. An independent permission
+    // change should not invalidate their selection or catalog cursor.
+    if (!groups) values.push(c.selectorState);
+    else if (groups[kind] || kind === 'model' && groups.reasoning) {
+      values.push(groups[kind], kind === 'model' ? groups.reasoning : undefined);
+    }
+    return alias(session.id, session.settingsRevisions?.[kind] ?? session.settingsRevision, ...values);
+  };
   const result = {};
   if (c.models.length || c.model) {
     const modelKey = agent === 'cline' && c.provider ? [c.provider, c.model] : c.model;
     result.model = {
       ...nativeModel(agent, c), source:source(c.model),
-      revision:revision(modelKey, c.reasoning, c.models, c.reasoningOptions, c.imageInput),
+      revision:revision('model', modelKey, c.reasoning, c.models, c.reasoningOptions, c.imageInput),
       ...(typeof c.imageInput === 'boolean' && {image_input:c.imageInput}),
       thinking_level:null, reasoning_effort:c.reasoning ?? null,
     };
   }
   if (c.permissions.length || c.permission) {
-    result.permissions = { revision:revision(c.permission, c.permissions), preset_id:c.permission ?? null,
+    result.permissions = { revision:revision('permission', c.permission, c.permissions), preset_id:c.permission ?? null,
       sandbox:null, approval_policy:null, approvals_reviewer:null, live:live && !!c.permission, source:source(c.permission) };
   }
   if (c.modes.length || c.mode) {
-    result.mode = { revision:revision(c.mode, c.modes), mode_id:c.mode ?? null, source:source(c.mode) };
+    result.mode = { revision:revision('mode', c.mode, c.modes), mode_id:c.mode ?? null, source:source(c.mode) };
   }
   return result;
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { choices, compactCommand, directory, normalize, selection } from '../controls.mjs';
+import { SessionConfig } from '../acp-config.mjs';
+import { changedSettings, choices, compactCommand, directory, normalize, selection } from '../controls.mjs';
 
 const first = 'vendor/family/first';
 const second = 'vendor/family/second';
@@ -78,6 +79,122 @@ test('legacy sessions and other agents retain their existing provider convention
     assert.deepEqual(current,choices(agent,legacy,true).model);
     assert.equal(current.provider_id,provider);
     assert.equal(current.model_id,id);
+  }
+});
+
+const picker = (id, category, currentValue, values) => ({
+  type:'select', id, category, currentValue,
+  options:values.map(value => ({value, name:value, _meta:{internal:'private-extension'}})),
+});
+function nativeConfig(...configOptions) {
+  const native = new SessionConfig('copilot');
+  native.apply({configOptions});
+  return normalize(native.snapshot);
+}
+
+test('a hidden preset or its configId invalidates permission selection and pagination without exposing ACP state', () => {
+  const tools = picker('native-tools','permissions','ask',['ask','all']);
+  const files = picker('native-files','permissions','workspace',['workspace','readonly']);
+  const before = {id:'same-session', config:nativeConfig(tools,files)};
+  const {current, next} = directory('copilot',before,true,'permission.list',{limit:1});
+  assert.ok(next);
+  assert.equal(current.preset_id,'ask');
+  assert.equal(typeof before.config.selectorState,'string');
+  assert.deepEqual(normalize(JSON.parse(JSON.stringify(before.config))), before.config);
+  assert.equal(choices('copilot',before,false).permissions.revision,current.revision);
+  const select = (s, revision) => selection('copilot',s,{
+    op:'permission.select', body:{scope:'session', selection:{preset_id:'readonly'}},
+    if_match:{entity_revision:revision},
+  });
+  for (const field of [
+    {...files,currentValue:'readonly'}, {...files,id:'native-replacement'}, {...files,currentValue:'native-unlisted'},
+  ]) {
+    const after = {...before, config:nativeConfig(tools,field)};
+    assert.equal(changedSettings(before.config, after.config), true);
+    const state = choices('copilot',after,true);
+    const page = directory('copilot',after,true,'permission.list',{});
+    assert.deepEqual(page.current,state.permissions);
+    assert.notEqual(page.current.revision,current.revision);
+    assert.deepEqual({...page.current, revision:current.revision}, current);
+    assert.deepEqual(page.items.map(v => v.id), ['ask','all','workspace','readonly']);
+    assert.throws(() => directory('copilot',after,true,'permission.list',{page:next}), {message:'stale_cursor'});
+    assert.throws(() => select(after,current.revision), {message:'stale_revision'});
+    const selected = select(after,page.current.revision);
+    assert.deepEqual(selected, {kind:'permission', field:'permissions', id:'readonly'});
+    assert.doesNotMatch(JSON.stringify({state,page,selected}), /selectorState|native-|private-extension|_meta/);
+  }
+});
+
+test('a change of focus alone is harmless on reconnect while single settings and selector membership still matter', () => {
+  const tools = picker('tools','permissions','ask',['ask','all']);
+  const files = picker('files','permissions','workspace',['workspace','readonly']);
+  const mode = picker('mode','mode','plan',['plan','build']);
+  const before = nativeConfig(tools,files,mode);
+  const reopened = nativeConfig(mode,files,tools);
+  assert.equal(before.permission,'ask');
+  assert.equal(reopened.permission,'workspace');
+  assert.equal(changedSettings(before,reopened),false);
+  // Native values match, but a cursor into the old presentation order cannot
+  // be continued against the newly ordered list.
+  const page = (config, body) => directory('copilot',{id:'same-session',config},true,'permission.list',body);
+  const {next} = page(before,{limit:1});
+  assert.ok(next);
+  assert.throws(() => page(reopened,{page:next}), {message:'stale_cursor'});
+  assert.equal(changedSettings(before,{...reopened,mode:'build'}),true);
+  assert.equal(changedSettings({...before,provider:'first'},{...reopened,provider:'second'}),true);
+  assert.equal(changedSettings(before,nativeConfig({...files,currentValue:'readonly'},tools,mode)),true);
+  const single = nativeConfig(tools,mode);
+  assert.equal(changedSettings(before,single),true);
+  assert.equal(changedSettings(single,before),true);
+  assert.equal(changedSettings(normalize(),before),false);
+  assert.equal(changedSettings(single,nativeConfig(tools)),true);
+  assert.equal(Object.hasOwn(normalize({selectorState:{_meta:'private'}}),'selectorState'),false);
+});
+
+test('an unrecognized cached selector format cannot suppress a change to the visible preset', () => {
+  const config = nativeConfig(picker('tools','permissions','ask',['ask','all']));
+  const state = config => choices('copilot',{id:'same-session',config},false).permissions;
+  for (const selectorState of ['opaque-state', '{"permission":true}']) {
+    const cached = normalize({...config,selectorState});
+    assert.equal(changedSettings(cached,{...cached,permission:'all'}),true);
+    assert.notEqual(state(cached).revision,state(config).revision);
+    assert.doesNotMatch(JSON.stringify(state(cached)), /selectorState|opaque-state/);
+  }
+});
+
+test('hidden model and effort changes share a revision while unrelated mode and permission selections stay valid', () => {
+  const fields = [
+    picker('primary','model','one',['one','two']), picker('backup','model','three',['three','four']),
+    picker('effort','thought_level','low',['low','high']), picker('thinking','thought_level','on',['on','off']),
+    picker('mode','mode','plan',['plan','build']), picker('layout','mode','fast',['fast','slow']),
+    picker('tools','permissions','ask',['ask','all']), picker('files','permissions','workspace',['workspace','readonly']),
+  ];
+  const before = {id:'same-session', config:nativeConfig(...fields)};
+  const original = choices('copilot',before,true);
+  const body = {scope:'session', provider_id:'copilot', model_id:'one'};
+  for (const [id, value, affected] of [
+    ['backup','four','model'], ['thinking','off','model'], ['layout','slow','mode'], ['files','readonly','permissions'],
+  ]) {
+    const config = nativeConfig(...fields.map(f => f.id === id ? {...f, currentValue:value} : f));
+    const after = {...before, config};
+    const current = choices('copilot',after,true);
+    assert.equal(changedSettings(before.config,config),true);
+    for (const [kind, field, request] of [
+      ['model','model',{...body,model_id:'two'}], ['reasoning','model',{...body,reasoning_effort:'high'}],
+      ['mode','mode',{scope:'session',mode_id:'build'}],
+      ['permission','permissions',{scope:'session',selection:{preset_id:'all'}}],
+    ]) {
+      const select = () => selection('copilot',after,{
+        op:kind + '.select', body:request, if_match:{entity_revision:original[field].revision},
+      });
+      if (field === affected) {
+        assert.notEqual(current[field].revision,original[field].revision);
+        assert.throws(select, {message:'stale_revision'});
+      } else {
+        assert.deepEqual(current[field],original[field]);
+        assert.equal(select().kind,kind);
+      }
+    }
   }
 });
 

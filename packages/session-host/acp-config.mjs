@@ -100,10 +100,6 @@ function selectors(agent, fields) {
     if (!result.has(kind)) result.set(kind, new Map());
     const group = result.get(kind);
     if (group.has(field.id)) continue;
-    // An empty picker can report a current value, but should not hide a
-    // later picker that actually offers choices.
-    if (!options.length && group.size) continue;
-    if (group.size && !group.values().next().value.options.length) group.clear();
     group.set(field.id, { configId:field.id, boolean, options, name:stringId(field.name) ? field.name : field.id,
       isMode:key(field.category) === 'mode' || key(field.id) === 'mode' ||
         agent === 'hermes' && field.id === 'edit_approval_policy',
@@ -113,10 +109,36 @@ function selectors(agent, fields) {
   return result;
 }
 
+// An empty picker may still report an effective value. Keep it for comparison
+// while giving pickers with choices priority for display and sparse updates.
+function activeSelectors(group) {
+  if (!group) return [];
+  const fields = [...group.values()];
+  const pickers = fields.filter(field => field.options.length);
+  return pickers.length ? pickers : fields.slice(0, 1);
+}
+
+// Only a multi-selector kind needs more than its public current ID. Sort the
+// native IDs using code-unit order, independently of focus, labels and locale.
+// Keep the wire type so a boolean and a select named "false" stay distinct.
+function selectorState(groups) {
+  const state = {};
+  for (const kind of [...groups.keys()].sort()) {
+    const group = groups.get(kind);
+    if (group.size < 2) continue;
+    state[kind] = [...group.keys()].sort().map(id => {
+      const { boolean, current } = group.get(id);
+      return [id, boolean ? 'boolean' : 'select', stringId(current) ? current : null];
+    });
+  }
+  if (Object.keys(state).length) return JSON.stringify(state);
+}
+
 export class SessionConfig {
   #modern = new Map();
   #legacy = new Map();
   #focus = new Map();
+  #unconfirmed = new Map();
   #commands;
   #provider;
   constructor(agent) { this.agent = agent; }
@@ -129,6 +151,8 @@ export class SessionConfig {
       config[field] = group?.size > 1 ? [...group.values()].flatMap(presented) : control?.options ?? [];
       if (stringId(control?.current)) config[kind] = publicId(control, control.current);
     }
+    const state = selectorState(this.#modern);
+    if (state) config.selectorState = state;
     if (this.#provider) config.provider = this.#provider;
     if (this.#commands) config.commands = this.#commands;
     return config;
@@ -141,7 +165,9 @@ export class SessionConfig {
       for (const field of group.values()) if (field.options.some(v => publicId(field, v.id) === id)) return field;
       return;
     }
-    return group.get(this.#focus.get(kind)) ?? group.values().next().value;
+    if (this.#unconfirmed.has(kind)) return this.#unconfirmed.get(kind);
+    const fields = activeSelectors(group);
+    return fields.find(field => field.configId === this.#focus.get(kind)) ?? fields[0];
   }
 
   // A configOptions array is a complete replacement. Some agents also supply
@@ -156,7 +182,8 @@ export class SessionConfig {
         this.#provider = stringId(provider?.currentValue) ? provider.currentValue : undefined;
       }
       this.#modern = selectors(this.agent, state.configOptions);
-      for (const [kind, id] of this.#focus) if (!this.#modern.get(kind)?.has(id)) this.#focus.delete(kind);
+      this.#unconfirmed.clear();
+      for (const [kind, id] of this.#focus) if (this.control(kind)?.configId !== id) this.#focus.delete(kind);
     }
     if (state?.models) {
       this.#legacy.set('model', { current:state.models.currentModelId,
@@ -172,7 +199,8 @@ export class SessionConfig {
     // snapshot can remove it. Do not resurrect the original stale choices.
     for (const kind of this.#modern.keys()) this.#legacy.delete(kind);
     const mode = this.#legacy.get('mode');
-    if (mode && this.agent === 'hermes' && this.#modern.get('permission')?.has('edit_approval_policy') &&
+    if (mode && this.agent === 'hermes' &&
+        activeSelectors(this.#modern.get('permission')).some(c => c.configId === 'edit_approval_policy') &&
         hermesModes.has(mode.current) && mode.options.every(o => hermesModes.has(o.id))) this.#legacy.delete('mode');
     if (Array.isArray(state?.availableCommands)) this.#commands = choices(state.availableCommands, 'name');
     if (stringId(state?.currentModeId)) this.#update('mode', state.currentModeId);
@@ -181,12 +209,12 @@ export class SessionConfig {
 
   #update(target, current) {
     const modes = target === 'mode'
-      ? [...(this.#modern.get('permission')?.values() ?? [])].filter(c => c.isMode) : [];
+      ? activeSelectors(this.#modern.get('permission')).filter(c => c.isMode) : [];
     const kind = modes.length || target === 'mode' && this.#legacy.get('permission')?.legacy === 'mode'
       ? 'permission' : target;
     // Sparse notifications carry native values, never public handles. If a
     // value is shared, only the matching named selector can disambiguate it.
-    const fields = modes.length ? modes : [...(this.#modern.get(kind)?.values() ?? [])];
+    const fields = modes.length ? modes : activeSelectors(this.#modern.get(kind));
     const matches = fields.filter(c => c.options.some(v => v.id === current));
     const candidates = matches.length ? matches : fields;
     const before = !fields.length ? this.#legacy.get(kind) : candidates.length === 1 ? candidates[0]
@@ -199,17 +227,23 @@ export class SessionConfig {
     if (before.legacy) this.#legacy.set(kind, { ...before, current });
     else {
       this.#modern.get(kind).set(before.configId, { ...before, current });
+      this.#unconfirmed.delete(kind);
       this.#focus.set(kind, before.configId);
     }
   }
 
   // Invalidate only the observation that preceded the setter. A newer
   // native frame, including a contradictory one, remains authoritative.
-  #forget(kind, before) {
-    if (!before || this.control(kind) !== before || before.current === undefined) return;
+  #forget(kind, before, projected = before) {
+    if (!before || this.control(kind) !== projected) return;
     const unknown = { ...before, current:undefined };
     if (before.legacy) this.#legacy.set(kind, unknown);
-    else this.#modern.get(kind).set(before.configId, unknown);
+    else {
+      this.#modern.get(kind).set(before.configId, unknown);
+      // An unconfirmed write to a different selector must hide the public
+      // current value without erasing the last confirmed focus or its value.
+      this.#unconfirmed.set(kind, unknown);
+    }
   }
 
   async select(kind, id, call) {
@@ -224,7 +258,7 @@ export class SessionConfig {
     const reasoning = kind === 'model' && this.control('reasoning');
     const unconfirmed = () => {
       if (this.control(kind) !== previous) return;
-      this.#forget(kind, previous);
+      this.#forget(kind, control, previous);
       if (reasoning) this.#forget('reasoning', reasoning);
     };
     let received = false;

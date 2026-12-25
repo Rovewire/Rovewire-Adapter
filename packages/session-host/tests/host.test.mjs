@@ -1635,3 +1635,49 @@ test('unconfirmed stale errors after dispatch still block resubmission', async t
   assert.equal(view.controls.can_submit,false);
   await s.submit('no retry',{match:{head:view.head},error:'outcome_unknown'});
 });
+
+test('mode and permission changes leave unrelated native revisions valid across reopen', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const before = await s.state();
+  const mode = await s.call('mode.select',{scope:'session',mode_id:'build'},
+    {match:{entity_revision:before.mode.revision}});
+  assert.notEqual(mode.revision,before.mode.revision);
+  const after = await s.state();
+  assert.equal(after.permissions.revision,before.permissions.revision);
+  const preset = await s.call('permission.select',permission('all'),
+    {match:{entity_revision:before.permissions.revision}});
+  assert.notEqual(preset.revision,before.permissions.revision);
+  assert.equal((await s.state()).mode.revision,mode.revision);
+  await s.call('session.release');
+  await r.restart();
+  const restored = await s.state();
+  assert.equal(restored.model.revision,before.model.revision);
+  assert.equal(restored.mode.revision,mode.revision);
+  assert.equal(restored.permissions.revision,preset.revision);
+});
+
+test('reconnection detects a change outside the focused native permission picker before sending', async t => {
+  const r = rig(t,'copilot');
+  const values = files => JSON.stringify({permission:[
+    ['files','select',files],['tools','select','ask'],
+  ]});
+  r.native.initial.selectorState = values('workspace');
+  const s = await r.create();
+  const before = await s.state();
+  await s.call('session.release');
+  await r.restart();
+  const [native] = r.native.sessions.values();
+  native.config.selectorState = values('readonly');
+  await s.submit('hold until the new settings are visible');
+  const {view,records} = await s.settled('failed');
+  assert.equal(view.permissions.preset_id,before.permissions.preset_id);
+  assert.notEqual(view.permissions.revision,before.permissions.revision);
+  assert.ok(records.some(row=>row.payload.code==='stale_revision'));
+  assert.equal(r.native.prompts.length,0);
+  assert.equal(r.native.selections.length,0);
+  assert.doesNotMatch(JSON.stringify(view),/selectorState|readonly/);
+  const {turn} = await s.begin('reviewed settings',{match:{head:view.head}});
+  turn.finish();
+  await s.settled();
+});

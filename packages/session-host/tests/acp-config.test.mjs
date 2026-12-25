@@ -298,6 +298,9 @@ test('independent selectors keep distinct native choices and confirm against the
   config.apply({ configOptions:[disabled, tools, files] });
   assert.equal(config.snapshot.permission, 'ask');
   assert.deepEqual(config.snapshot.permissions.map(o => o.id), ['ask','all','workspace','readonly']);
+  assert.deepEqual(JSON.parse(config.snapshot.selectorState).permission, [
+    ['files','select','workspace'], ['other','select','unknown'], ['tools','select','ask'],
+  ]);
   const next = await config.select('permission','readonly', async (method, p) => {
     assert.equal(method, 'session/set_config_option');
     assert.deepEqual(p, { configId:'files', value:'readonly' });
@@ -308,10 +311,87 @@ test('independent selectors keep distinct native choices and confirm against the
   assert.equal(config.snapshot.permission, 'workspace');
   config.apply({ configOptions:[tools] });
   assert.equal(config.snapshot.permission, 'ask');
+  assert.equal(Object.hasOwn(config.snapshot, 'selectorState'), false);
   await assert.rejects(config.select('permission','readonly',assert.fail), { code:'unsupported_capability' });
   await assert.rejects(config.select('permission','all',async () => ({
     configOptions:[picker('different','permissions','all',['ask','all'])],
   })), { code:'outcome_unknown' });
+});
+
+test('native selector values survive focus changes, reordered reconnects and presentation updates', async () => {
+  const config = new SessionConfig('copilot');
+  const tools = picker('tools','permissions','ask',['ask','all']);
+  const files = picker('files','permissions','workspace',['workspace','readonly']);
+  const effort = picker('effort','thought_level','high',['low','high']);
+  const thinking = picker('thinking','thought_level','on',['on','off']);
+  const fields = [thinking, tools, effort, files];
+  config.apply({configOptions:fields});
+  const initial = config.snapshot;
+  assert.equal(initial.permission, 'ask');
+  assert.equal(initial.selectorState, JSON.stringify({
+    permission:[['files','select','workspace'], ['tools','select','ask']],
+    reasoning:[['effort','select','high'], ['thinking','select','on']],
+  }));
+  const selected = await config.select('permission','workspace', async (_, body) => {
+    assert.deepEqual(body, {configId:'files',value:'workspace'});
+    return {configOptions:fields};
+  });
+  assert.equal(selected.permission, 'workspace');
+  assert.equal(selected.selectorState, initial.selectorState);
+
+  const reopened = new SessionConfig('copilot');
+  reopened.apply({configOptions:[tools, {...files, name:'Files', options:[...files.options].reverse()},
+    effort, thinking]});
+  assert.equal(reopened.snapshot.permission, 'ask');
+  assert.equal(reopened.snapshot.reasoning, 'high');
+  assert.equal(reopened.snapshot.selectorState, selected.selectorState);
+  reopened.apply({availableCommands:[{name:'review'}]});
+  assert.equal(reopened.snapshot.selectorState, selected.selectorState);
+  reopened.apply({configOptions:[]});
+  assert.equal(Object.hasOwn(reopened.snapshot, 'selectorState'), false);
+});
+
+test('empty pickers retain reported values without displacing selectable controls or storing extensions', () => {
+  const config = new SessionConfig('copilot');
+  const tools = picker('tools','permissions','ask',['ask','all']);
+  const files = picker('files','permissions','native-only',[]);
+  config.apply({configOptions:[tools, files]});
+  const initial = config.snapshot;
+  config.apply({configOptions:[files, tools]});
+  assert.deepEqual(config.snapshot, initial);
+  assert.equal(initial.permission,'ask');
+  assert.deepEqual(initial.permissions.map(item => item.id), ['ask','all']);
+  config.apply({configOptions:[{...files, currentValue:{_meta:'hidden'}}, tools]});
+  assert.notEqual(config.snapshot.selectorState, initial.selectorState);
+  assert.deepEqual(JSON.parse(config.snapshot.selectorState).permission, [
+    ['files','select',null], ['tools','select','ask'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(config.snapshot), /hidden|_meta/);
+});
+
+test('an unconfirmed write clears only the requested selector while keeping the last confirmed focus', async () => {
+  const config = new SessionConfig('copilot');
+  const tools = picker('tools','permissions','ask',['ask','all']);
+  const files = picker('files','permissions','workspace',['workspace','readonly']);
+  config.apply({configOptions:[files,tools]});
+  await config.select('permission','all', async () => ({
+    configOptions:[files,{...tools,currentValue:'all'}],
+  }));
+  assert.equal(config.snapshot.permission, 'all');
+  await assert.rejects(config.select('permission','readonly', async (_, body) => {
+    assert.deepEqual(body, {configId:'files',value:'readonly'});
+    throw Object.assign(new Error('lost response'), {code:'outcome_unknown'});
+  }), {code:'outcome_unknown'});
+  config.apply({availableCommands:[{name:'review'}]});
+  assert.equal(config.snapshot.permission, undefined);
+  assert.deepEqual(JSON.parse(config.snapshot.selectorState).permission, [
+    ['files','select',null], ['tools','select','all'],
+  ]);
+  config.apply({configOptions:[{...files,currentValue:'readonly'},{...tools,currentValue:'all'}]});
+  assert.equal(config.snapshot.permission, 'all');
+  assert.deepEqual(JSON.parse(config.snapshot.selectorState).permission, [
+    ['files','select','readonly'], ['tools','select','all'],
+  ]);
 });
 
 test('a newer mode update keeps priority over a reply from another permission selector', async () => {
@@ -327,6 +407,9 @@ test('a newer mode update keeps priority over a reply from another permission se
     return reply;
   }), { code:'outcome_unknown' });
   assert.equal(config.snapshot.permission, 'plan');
+  assert.deepEqual(JSON.parse(config.snapshot.selectorState).permission, [
+    ['files','select','readonly'], ['mode','select','plan'],
+  ]);
   assert.deepEqual(config.snapshot.permissions.map(o => o.id), ['default','auto','plan','workspace','readonly']);
   assert.deepEqual(config.snapshot.modes, []);
 });
@@ -380,6 +463,9 @@ test('independent permission switches keep both typed values even alongside a st
   assert.equal(new Set(choices.map(o => o.id)).size, 6);
   assert.equal(choices[5].id, 'ask');
   assert.equal(config.snapshot.permission, choices[0].id);
+  assert.deepEqual(JSON.parse(config.snapshot.selectorState).permission, [
+    ['files','boolean','true'], ['policy','select','ask'], ['tools','boolean','false'],
+  ]);
   for (const value of ['true','false']) {
     await assert.rejects(config.select('permission',value,assert.fail), {code:'unsupported_capability'});
   }
@@ -398,6 +484,9 @@ test('independent permission switches keep both typed values even alongside a st
     });
     assert.equal(result.permission, id);
     assert.deepEqual(result.permissions, choices);
+    const state = JSON.parse(result.selectorState).permission;
+    assert.deepEqual(state.find(([key]) => key === body.configId),
+      [body.configId, body.type ?? 'select', String(body.value)]);
   }
 });
 
@@ -412,6 +501,9 @@ test('sparse native updates resolve a shared value by selector, never by an unre
   config.apply({currentModelId:'auto'});
   assert.equal(config.snapshot.model,config.snapshot.models[3].id);
   assert.notEqual(config.snapshot.model,config.snapshot.models[1].id);
+  assert.deepEqual(JSON.parse(config.snapshot.selectorState).model, [
+    ['backup','select','remote/two'], ['model','select','auto'], ['third','select','other/three'],
+  ]);
 });
 
 test('opaque handles cannot shadow a native ID, and Hermes aliases update the edit selector only', async () => {

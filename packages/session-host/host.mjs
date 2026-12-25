@@ -6,7 +6,7 @@ import { Inventory, title, appendNativeHistory } from './inventory.mjs';
 import {
   alias, entry, exchange, isWrite, receipt, Rejection, respond, status,
 } from '@rovewire-labs/common/session-exchange';
-import { choices, compactCommand, directory, identifier, normalize, page, profile, selection } from './controls.mjs';
+import { changedSettings, choices, compactCommand, directory, identifier, normalize, page, profile, selection } from './controls.mjs';
 import { readChanges } from './changes.mjs';
 import { SessionPool } from './pool.mjs';
 import { prompt, Turn } from './turn.mjs';
@@ -19,8 +19,6 @@ const failures = new Set(['session_busy','unsupported_capability','unsupported_s
   'model_unavailable','invalid_request','authentication_required','provider_denied','rate_limited',
   'outcome_unknown','execution_failed','backpressure','history_unavailable','not_found','external_locked','stale_revision',
   'unsupported_version','invalid_host_binary','incompatible_kernel','payload_too_large','cancelled']);
-const changedSettings = (before, after) => ['provider','model','reasoning','mode','permission'].some(key =>
-  before?.[key] !== undefined && before[key] !== after[key]);
 const codeOf = err => err instanceof Rejection ? err.message :
   failures.has(err?.code) ? err.code : 'host_unavailable';
 
@@ -427,6 +425,8 @@ export class Host {
     try {
       const {kind, field, id} = selection(agent, s, x);
       const previous = slot.config;
+      const revision = kind === 'reasoning' ? 'model' : kind;
+      s.settingsRevisions ??= {};
       let config;
       try {
         config = normalize(await slot.driver.select(kind, id));
@@ -447,12 +447,12 @@ export class Host {
           }
           slot.config = s.config = unknown;
         }
-        s.settingsRevision = x.request_id;
+        s.settingsRevisions[revision] = x.request_id;
         this.#journal.save(s);
         fault('outcome_unknown');
       }
       s.config = slot.config = config;
-      s.settingsRevision = x.request_id;
+      s.settingsRevisions[revision] = x.request_id;
       this.#observe(null, config);
       const current = choices(agent, s, true)[field];
       return { commit:() => {
