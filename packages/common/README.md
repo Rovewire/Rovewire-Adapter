@@ -29,6 +29,15 @@ The root exports the same API as the nine subpaths `gateway-transport`,
 `workspace` and `contract-data`. Hosts can import `journal` and `server` separately.
 The journal uses the built-in SQLite module.
 
+## Request timeouts
+
+The default R3 client timeout is 115 seconds for operations that can open
+or restore a session, including a queue edit or settings change. Other R3
+calls allow 35 seconds, including long polls of up to 25 seconds.
+`requestTimeoutMs` sets a connection-wide override. A call's `timeoutMs`
+takes precedence. After a write times out, check the original request ID
+before submitting another write.
+
 ## Integration archive
 
 From a clean repository checkout, run `node scripts/build-integration.mjs`.

@@ -2,6 +2,8 @@ import { registry } from './contract-data.js';
 import { validRequest, summary, type Manifest } from './manifest.js';
 import { createHash } from 'node:crypto';
 
+export { hostRpcBudgetMs } from './gateway-deadlines.js';
+
 export type Row = Record<string, unknown>;
 export function row(v: unknown): v is Row {
   return typeof v === 'object' && v !== null && !Array.isArray(v);

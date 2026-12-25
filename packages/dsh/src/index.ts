@@ -105,7 +105,7 @@ export interface ResolvedConfig {
   readonly storagePath: string | undefined;
   readonly backendName: string;
   readonly requesterId: string | undefined;
-  readonly requestTimeoutMs: number;
+  readonly requestTimeoutMs: number | undefined;
   readonly capabilities: readonly string[];
   readonly transport: 'gateway';
   readonly gatewayMode: 'owned' | 'attached';
@@ -169,8 +169,8 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (requesterId !== undefined && (typeof requesterId !== 'string' || !REQUESTER_ID_PATTERN.test(requesterId))) {
     throw new ConfigError('config.requesterId must be 64 lowercase hex characters');
   }
-  const requestTimeoutMs = config.requestTimeoutMs ?? 15_000;
-  if (!isInteger(requestTimeoutMs, 1, 600_000)) {
+  const requestTimeoutMs = config.requestTimeoutMs;
+  if (requestTimeoutMs !== undefined && !isInteger(requestTimeoutMs, 1, 600_000)) {
     throw new ConfigError('config.requestTimeoutMs must be an integer between 1 and 600000');
   }
   const transport = 'gateway';
@@ -293,7 +293,7 @@ export class RovewireConnectionService extends Service {
         ...endpoint,
         ...(config.identity === undefined ? {} : { identity: config.identity }),
         capabilities: config.capabilities,
-        requestTimeoutMs: config.requestTimeoutMs,
+        ...(config.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: config.requestTimeoutMs }),
       });
       this.gateway = transport;
       this.uiSettings = new RemoteUiSettingsController(config, createUiSettingsStore(config));

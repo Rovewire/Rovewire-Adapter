@@ -1,3 +1,4 @@
+import { gatewayRequestBudgetMs } from './gateway-deadlines.js';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
@@ -22,7 +23,7 @@ import {
   isGatewayError,
 } from './gateway-wire.js';
 
-/** Default per-call timeout, in milliseconds. */
+/** Default for non-session calls, in milliseconds. R3 budgets depend on the operation. */
 export const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
 /** Default time allowed for spawn plus Hello, in milliseconds. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -68,6 +69,7 @@ export interface GatewayTransportOptions {
   readonly identity?: string;
   /** Capabilities to require during the Hello. */
   readonly capabilities?: readonly string[];
+  /** Override operation-specific defaults for all requests. A per-call timeout takes precedence. */
   readonly requestTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly shutdownTimeoutMs?: number;
@@ -807,7 +809,8 @@ export class GatewayTransport {
         !isRecord(input.body) || !isRecord(input.target) || 'method' in input || 'revision' in input) {
       throw new GatewayError('invalid_request', 'Malformed R3 request');
     }
-    const value = await this.#invoke('host_exchange', { ...input, revision: 3 }, options);
+    const timeoutMs = options?.timeoutMs ?? this.#options.requestTimeoutMs ?? gatewayRequestBudgetMs(input.op);
+    const value = await this.#invoke('host_exchange', { ...input, revision: 3 }, { ...options, timeoutMs });
     if (!isRecord(value) || value.revision !== 3 || value.request_id !== input.request_id || value.op !== input.op ||
         ('result' in value) === ('error' in value) || ('gaps' in value && !Array.isArray(value.gaps))) {
       throw new GatewayError('protocol_error', 'Mismatched R3 response');

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { getEventListeners, once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -224,6 +225,46 @@ test('an attached request spends one budget on Hello, opening the RPC stream and
   assert.equal(getEventListeners(signal, 'abort').length, 0);
   assert.equal(transport.running, true);
   assert.equal(core.detached, 0);
+});
+
+test('default R3 deadlines leave room for cold starts and long polls while explicit limits win', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const fixtures = JSON.parse(readFileSync('../contract-fixtures.json', 'utf8'));
+  async function stalled(op: string, budget: number, config?: number, perCall?: number) {
+    const core = new FakeCore();
+    const attach = createAttachedGateway(core);
+    const transport = createGatewayTransport({
+      attach, identity: FAKE_IDENTITY, ...(config === undefined ? {} : {requestTimeoutMs:config}),
+    });
+    try {
+      const linkedSession = await transport.connect();
+      const opening = deferred<GatewayStreams>();
+      attach.open = () => opening.promise;
+      const { method, revision, ...input } = fixtures.find((f: {request:{op:string}}) => f.request.op === op).request;
+      let settled = false;
+      const pending = transport.hostExchange(input, {
+        linkedSession, ...(perCall === undefined ? {} : {timeoutMs:perCall}),
+      }).finally(() => { settled = true; });
+      const failed = assert.rejects(pending, {code:'timeout'});
+      t.mock.timers.tick(budget - 1);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(settled, false, op);
+      t.mock.timers.tick(1);
+      await failed;
+      await deliverLateStream(opening);
+      assert.equal(transport.running, true);
+    } finally {
+      await transport.close();
+    }
+  }
+  await stalled('session.create', 115_000);
+  await stalled('queue.update', 115_000);
+  await stalled('permission.select', 115_000);
+  await stalled('state.wait', 35_000);
+  await stalled('live.pull', 35_000);
+  await stalled('catalog.list', 35_000);
+  await stalled('session.create', 15_000, 15_000);
+  await stalled('session.create', 250, 15_000, 250);
 });
 
 test('aborting an attached RPC while opening frees its slot and prevents a late write', async t => {
