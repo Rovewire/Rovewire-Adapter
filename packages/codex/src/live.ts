@@ -15,7 +15,9 @@ export class Feed{
   constructor(readonly writer:Writer,readonly windows:Windows,private readonly shared=false){
     this.cards=new Interactions(writer.rpc,n=>{writer.pending=n;writer.refresh();this.changed()});
   }
-  private changed(){for(const notify of this.wake)notify()}
+  private generation=0;
+  get revision(){return this.generation}
+  private changed(){this.generation++;for(const notify of this.wake)notify()}
   wait(timeout:number){
     if(this.wake.size>=16)return Promise.resolve();
     return new Promise<void>(resolve=>{

@@ -308,16 +308,26 @@ export class Host{
           ...(from?{forked_from:from}:{})},
         manifest:this.capabilities,view_id:alias(native,peer),persisted:true,head:head(items),parent_session_id:sourceId};
     }
-    // A relay may retire during a wait. Reacquire the current observation
-    // after wakeup rather than using the old channel for another RPC.
     if(op==='state.wait'){
+      const read=()=>this.run(peer,{...x,op:'state.read'},false);
+      const deadline=performance.now()+Math.min(Number(body.timeout_ms),25000);
       const prior=pool.members.get(id);
-      if(prior&&!prior.draining)await feeds.get(prior)?.wait(Number(body.timeout_ms));
+      const events=prior&&feeds.get(prior);
+      const revision=events?.revision;
+      const state=await read();
+      // The relay may have retired or received an event while reading history.
+      // Never subscribe to an obsolete feed or miss an already visible change.
+      if(prior!==pool.members.get(id))return read();
+      if(!events||prior?.draining||state.revision!==body.after||state.state!=='busy'||
+          state.pending_interactions_summary.blocking)return state;
+      const remaining=deadline-performance.now();
+      if(remaining<=0)return state;
+      if(events.revision===revision)await events.wait(remaining);
+      return read();
     }
     const w=pool.members.get(id);
     const owner=w?.owner===peer;
     const feed=w&&feeds.get(w);
-    const pending=feed?.cards.list()??[];
     const key=['settings',id];
     if(op==='session.release'){
       if(!w)throw new Rejection('release_pending');
@@ -331,7 +341,7 @@ export class Host{
     }
     if(op==='interaction.read'){
       if(!writable||w&&!owner)throw new Rejection('grant_denied');
-      const cards=pending.filter(v=>!body.interaction_id||v.interaction_id===body.interaction_id);
+      const cards=(feed?.cards.list()??[]).filter(v=>!body.interaction_id||v.interaction_id===body.interaction_id);
       if(body.interaction_id&&!cards.length)throw new Rejection('interaction_expired');
       return {pending:cards};
     }
@@ -345,7 +355,10 @@ export class Host{
       await writer.write(()=>writer.rpc.call('turn/interrupt',{threadId:id,turnId:turn}));
       return {receipt:receipt(x,'accepted',{attempt_id:attempt,turn_id:turn})};
     }
-    if(op==='live.baseline')return windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle();
+    if(op==='live.baseline'){
+      const pending=feed?.cards.list()??[];
+      return windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle();
+    }
     if(op==='live.pull')return windows.current(id)?.wait(body)??{rebaseline_required:true,reason:'turn_ended'};
     if(op.startsWith('changes.'))return (feed?.changes??new Changes()).read(x);
     const fresh=w&&!this.journal.get('persisted',id)&&!w.info.thread?.turns?.length&&!w.attempt;
@@ -366,16 +379,17 @@ export class Host{
     if(write&&settings?.peer&&(settings.peer!==peer||settings.head!==current||settings.epoch!==this.capabilities.profile_epoch)){
       this.journal.put({},...key);throw new Rejection('stale_revision');
     }
-    const observed=model({...w?.info,...t});
-    const permissions=policy(w?.info??{});
-    if(op==='state.read'||op==='state.wait'){
-      const queue=writable&&(w||this.install.sharedEndpoint&&t.status?.type!=='notLoaded')&&!fresh?
+    if(op==='state.read'){
+      const queue=writable&&(w&&!w.draining||this.install.sharedEndpoint&&t.status?.type!=='notLoaded')&&!fresh?
         await readQueue(this.install.sharedEndpoint?reader:w?.rpc??reader,id):undefined;
       const from=await this.forkedFrom(t);
-      const where=shared?'managed_active':await this.presence(t,w);
+      const where=shared?'managed_active':await this.presence(t,this.install.sharedEndpoint&&w?.draining?undefined:w);
       const lineage=from?{forked_from:from}:{};
       // Finish every native read before taking a synchronous control snapshot:
       // turn/completed can clear the current turn at any await.
+      const pending=feed?.cards.list()??[];
+      const observed=model({...w?.info,...t});
+      const permissions=policy(w?.info??{});
       const control=!!owner&&writable&&!!w?.active&&!!w.turn;
       if(shared)return status(this.capabilities,current,'managed_active',false,
         {model:observed,permissions,...(queue?{queue}:{}),...lineage},{...shared,can_steer:writable&&(!w||owner)});
@@ -385,6 +399,8 @@ export class Host{
           ...(control?{active_attempt_id:w.attempt,turn_id:w.turn}:{})});
     }
     if(op==='model.list')return models(reader,x,t.modelProvider);
+    const observed=model({...w?.info,...t});
+    const permissions=policy(w?.info??{});
     if(op==='permission.list'){
       return {has_more:false,items:await profiles(reader),current:permissions};
     }

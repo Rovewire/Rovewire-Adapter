@@ -436,3 +436,47 @@ for(const chooseEffort of [true,false]){
     assert.equal(params.permissions,':read-only');
   });
 }
+
+test('state.wait observes changes, idle and input before subscribing, then refreshes after wakeup',async t=>{
+  const world=new FakeService('');
+  const env=setup(world);
+  t.after(()=>{for(const w of world.pool.members.values()){w.closed=true;w.refresh();env.host.domain.feeds.get(w)?.close()}
+    disposeLockProbes();closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true})});
+  const made=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+  const id=made.result.session_id;
+  const state={target:{session_id:'s',binding_id:'b'},route:{session:made.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'}};
+  const read=async()=> (await call(env,state,'state.read')).result;
+  const wait=async(after:string)=> (await call(env,state,'state.wait',{after,timeout_ms:25000})).result;
+  const feed=env.host.domain.feeds.get(world.pool.members.get(id)!)!;
+  feed.wait=async()=>assert.fail('a ready state must not subscribe');
+  const idle=await read();
+  assert.equal((await wait(idle.revision)).reason,'idle');
+  feed.push('turn/started',{threadId:id,turn:{id:'turn-1'}});
+  const busy=await wait(idle.revision);
+  assert.equal(busy.reason,'changed');
+  assert.equal(busy.state,'busy');
+  const original=world.channelCall.bind(world);
+  world.channelCall=async(method,params)=>{
+    const reply=await original(method,params);
+    if(method==='thread/queue/list')feed.push('item/fileChange/requestApproval',{threadId:id,turnId:'turn-1'},1);
+    return reply;
+  };
+  const blocked=await wait(busy.revision);
+  world.channelCall=original;
+  assert.equal(blocked.reason,'input_required');
+  assert.equal(blocked.controls.can_respond,true);
+  assert.equal((await wait(blocked.revision)).reason,'input_required');
+  feed.push('serverRequest/resolved',{threadId:id,requestId:1});
+  const ready=await read();
+  let subscribed=0;
+  feed.wait=async ms=>{
+    assert.ok(ms>0&&ms<=25000);
+    subscribed++;
+    feed.push('turn/completed',{threadId:id,turn:{id:'turn-1'}});
+  };
+  const done=await wait(ready.revision);
+  assert.equal(subscribed,1);
+  assert.equal(done.reason,'changed');
+  assert.equal(done.state,'idle');
+  assert.equal(done.controls.can_cancel,false);
+});
