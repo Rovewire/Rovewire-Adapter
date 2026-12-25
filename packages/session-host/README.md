@@ -63,6 +63,12 @@ new shares. If a folder moves, select it again to establish its identity.
   operation. Nonempty instructions return `unsupported_semantics`.
   A cancellation without a scoped execution ID returns `outcome_unknown`
   and leaves unrelated native work alone.
+- Kimi Code 2.11.0, MiniMax Code 0.9.2 and Copilot CLI 1.0.129 can also
+  publish `context.compact` through their native `/compact` command. Hermes
+  0.22.7+395.g36b29e8 uses `/compress`. The agent must advertise the command
+  in the active session. A Kimi skill with the same name disables this
+  mapping. Only Kimi and MiniMax accept additional instructions. The agent
+  decides whether the conversation is long enough to summarize.
 - History discovery uses native session listings. An authorized project must
   match before a session can be imported. A read-only import uses a separate
   process when replay is supported. Imported history carries user and
@@ -91,6 +97,14 @@ only. It creates its own profile and scratch project. Use a short local
 temporary path so the native CLI can bind its sockets. Run one CLI at a
 time in an isolated environment with loopback networking only.
 
+For Hermes, use a disposable checkout and virtual environment. Its native
+launcher can keep a separate gateway alive after the ACP viewer closes.
+Use a private process namespace for the whole test. For example, on a Linux
+test system that permits network and PID namespaces, run the test command
+inside `unshare --net --pid --fork --mount-proc --kill-child` after bringing
+up loopback in that namespace. This contains the native background process
+without stopping an existing Hermes service.
+
 ```sh
 node tests/native.real.mjs kimi-code "$KIMI_ENTRY"
 ```
@@ -111,5 +125,15 @@ image and fork checks on supported agents. Cursor and Qoder use the
 unauthenticated boundary test. For the Kimi-specific read and write test,
 set `ROVEWIRE_KIMI_ENTRY` and optionally `ROVEWIRE_KIMI_ZIP`, then run
 `tests/gateway.real.mjs` separately. With the same Kimi variables, `tests/gateway-background.real.mjs`
-checks that a native background form remains answerable across turns. These runs only validate the simulated
-provider or signed-out behavior. They cannot qualify a live account.
+checks that a native background form remains answerable across turns.
+
+With the general gateway variables above, run each of these tests separately.
+
+- `tests/gateway-commands.real.mjs` checks native compaction and a follow-up
+  message for ZCode, Kimi, Copilot, Hermes and MiniMax.
+- `tests/gateway-goal.real.mjs` checks ZCode's stored goal and verifier result.
+- `tests/gateway-import.real.mjs` checks discovery, replay and continuation
+  after another client adds messages in Kimi or ZCode.
+
+These runs validate the simulated provider or signed-out behavior.
+They cannot qualify a live account.

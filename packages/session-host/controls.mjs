@@ -34,9 +34,13 @@ export function normalize(config = {}) {
 export function compactCommand(agent, version, config) {
   const commands = config?.commands ?? [];
   if (agent === 'zcode') return commands.find(item => /^\/?(?:compact|compress)$/i.test(item.id))?.id;
-  if (agent === 'kimi-code' && version === '2.11.0' &&
-      !commands.some(item => item.id === 'skill:compact') && commands.some(item => item.id === 'compact'))
-    return 'compact';
+  let name;
+  if (agent === 'kimi-code' && version === '2.11.0' && !commands.some(item => item.id === 'skill:compact'))
+    name = 'compact';
+  if (agent === 'minimax-code' && version === '0.9.2') name = 'compact';
+  if (agent === 'hermes' && version === '0.22.7+395.g36b29e8') name = 'compress';
+  if (agent === 'copilot' && version === '1.0.129') name = 'compact';
+  if (name && commands.some(item => item.id === name)) return name;
 }
 
 export function page(items, body, revision) {

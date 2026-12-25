@@ -44,7 +44,7 @@ export function readToolReply(cwd) {
   };
 }
 
-export async function createProfile({agent, entry, root, provider}) {
+export async function createProfile({agent, entry, root, provider, compactTest = false}) {
   if (!isAbsolute(entry) || !isAbsolute(root) ||
       !/^http:\/\/127\.0\.0\.1:\d+$/.test(provider.baseURL)) throw Error('Local acceptance only');
   const home = join(root, 'home'), cwd = join(root, 'project');
@@ -129,7 +129,7 @@ export async function createProfile({agent, entry, root, provider}) {
     env.CURSOR_CONFIG_DIR = join(home,'.cursor');
     args.push('acp');
   } else if (agent === 'hermes') {
-    await hermesProfile({settings, provider});
+    await hermesProfile({settings, provider, compactTest});
   } else if (agent === 'cline') {
     await clineProfile({settings, provider});
   } else if (agent === 'zcode') {

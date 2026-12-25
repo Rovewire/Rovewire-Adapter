@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { choices, directory, normalize, selection } from '../controls.mjs';
+import { choices, compactCommand, directory, normalize, selection } from '../controls.mjs';
 
 const first = 'vendor/family/first';
 const second = 'vendor/family/second';
@@ -79,4 +79,22 @@ test('legacy sessions and other agents retain their existing provider convention
     assert.equal(current.provider_id,provider);
     assert.equal(current.model_id,id);
   }
+});
+
+test('native context requires both a confirmed agent implementation and a live command', () => {
+  const config = normalize({commands:[{id:'compact'},{id:'compress'}]});
+  for (const [agent, version, command] of [
+    ['kimi-code','2.11.0','compact'], ['hermes','0.22.7+395.g36b29e8','compress'],
+    ['minimax-code','0.9.2','compact'], ['copilot','1.0.129','compact'],
+  ]) {
+    assert.equal(compactCommand(agent, version, config), command);
+    assert.equal(compactCommand(agent, version, normalize()), undefined);
+    assert.equal(compactCommand(agent, 'unknown', config), undefined);
+  }
+  for (const agent of ['opencode','kilo','cline','qoder','cursor']) {
+    assert.equal(compactCommand(agent,'2.11.0',config), undefined);
+  }
+  assert.equal(compactCommand('kimi-code', '2.11.0', {
+    commands:[...config.commands, {id:'skill:compact'}],
+  }), undefined);
 });

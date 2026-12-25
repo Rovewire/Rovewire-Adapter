@@ -471,7 +471,7 @@ export class Host {
     const command = compact || x.op === 'command.invoke';
     const commandId = compact ? this.#compactCommand(s.config) : x.body.command_id;
     const commandArgs = compact ? x.body.instructions ?? '' : x.body.arguments;
-    if (compact && commandArgs && this.install.agent !== 'kimi-code') fault('unsupported_semantics');
+    if (compact && commandArgs && !['kimi-code','minimax-code'].includes(this.install.agent)) fault('unsupported_semantics');
     if (x.if_match.head !== head(s)) fault('stale_revision');
     if (x.body.acknowledged_queue_revision !== undefined) fault('unsupported_semantics');
     if (this.#active.size >= 2) fault('backpressure');
