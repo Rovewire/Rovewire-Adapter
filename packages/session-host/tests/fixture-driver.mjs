@@ -100,7 +100,7 @@ export class FixtureDriver {
             if (event.type === 'config') session.config = structuredClone(event.config);
             options.onEvent(event);
           },
-          finish: (stopReason = 'end_turn') => completion.resolve({ stopReason }),
+          finish: (stopReason = 'end_turn', replay) => completion.resolve({ stopReason, replay }),
           fail: code => completion.reject(failure(code)),
         };
         this.prompts.push(turn);

@@ -1791,3 +1791,46 @@ test('a withdrawal cannot change a committed selection receipt or advertise orph
   assert.deepEqual(await s.call('permission.select',permission('all'),opts),receipt);
   assert.equal(r.native.selections.length,1);
 });
+
+for (const success of [true,false]) {
+  test('Kimi reconciles only confirmed, earlier compaction gaps, success=' + success, async t => {
+    const r = rig(t,'kimi-code','2.11.0');
+    r.native.capabilities.readOnlyReplay = true;
+    const user = {role:'user',text:'first'}, answer = {role:'assistant',text:'old answer'};
+    const external = {cwd:r.root,title:'Local',config:{...config,commands:[{id:'compact'},{id:'help'}]},
+      history:[user,answer]};
+    r.native.sessions.set('local',external);
+    await r.host.inventory();
+    const [item] = (await r.send('catalog.list')).sessions;
+    const s = await r.bind(item);
+    const help = await s.begin('/help');
+    help.turn.emit({type:'text',text:'available commands'});
+    help.turn.finish('end_turn','local');
+    const {view} = await s.settled();
+    const started = r.native.started.promise;
+    await s.call('context.compact',{},{match:{head:view.head}});
+    const turn = await started;
+    turn.emit({type:'text',text:success ? 'compacted' : 'error'});
+    turn.finish(success ? 'end_turn' : 'failed',success ? 'compacted' : 'local');
+    const before = await s.settled(success ? 'completed' : 'failed');
+    await r.restart();
+    const next = {role:'user',text:'second'}, reply = {role:'assistant',text:'new answer'};
+    const retained = success ? [user] : [user,answer];
+    external.history = [...retained,next,reply];
+    await r.host.inventory();
+    const reopened = await r.bind(item,'read');
+    const more = await reopened.history(before.checkpoint);
+    assert.deepEqual(more.records.map(r => r.payload.blocks[0].text), ['second','new answer']);
+    const full = await reopened.history();
+    assert.deepEqual(full.records.slice(0,before.records.length),before.records);
+    for (const history of [[next,reply],[user,{...answer,text:'rewritten'},next,reply],
+      [...retained,next],...(success ? [] : [[user,next,reply]])]) {
+      external.history = history;
+      await r.host.inventory();
+      await r.send('session.bind',{native_handle:item.native_handle,mode:'read'},
+        {peer:reader,error:'history_unavailable'});
+      assert.deepEqual(await reopened.history(),full);
+    }
+    assert.equal(r.native.prompts.length,2);
+  });
+}

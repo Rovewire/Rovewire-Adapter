@@ -1,6 +1,6 @@
 import { watch } from 'node:fs';
 import { StdioRpc } from './rpc.mjs';
-import { compactCommand } from './controls.mjs';
+import { kimiBuiltin } from './controls.mjs';
 import { SessionConfig, failure } from './acp-config.mjs';
 import { messageText, TurnEvents } from './acp-events.mjs';
 import { invalidParams, respond } from './acp-interactions.mjs';
@@ -398,10 +398,9 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     if (images.length && !capabilities.images) throw failure('unsupported_capability');
     const blocks = [textBlock(text), ...images.map(({ data, mimeType }) => ({ type:'image', data, mimeType }))];
     const active = { events:new TurnEvents(onEvent), controller:new AbortController() };
-    if (agent === 'kimi-code' && /^\/compact(?: |$)/.test(text)) {
-      if (compactCommand(agent, version, config.snapshot)) active.compaction = kimiCompaction();
-      else if (compact) throw failure('stale_revision');
-    }
+    const builtin = kimiBuiltin(agent, version, config.snapshot, text);
+    if (builtin === 'compact') active.compaction = kimiCompaction();
+    else if (agent === 'kimi-code' && compact) throw failure('stale_revision');
     turn = active;
     let timer, uncertain = false;
     const abandon = () => {
@@ -421,8 +420,11 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     try {
       const result = await call('session/prompt', { sessionId, prompt:blocks }, { timeoutMs:0, onDispatch });
       if (!stringId(result?.stopReason)) throw failure('outcome_unknown');
-      if (active.compaction && result.stopReason === 'end_turn') return await active.compaction.finish();
-      return { stopReason:result.stopReason };
+      if (active.compaction && result.stopReason === 'end_turn') {
+        const {stopReason} = await active.compaction.finish();
+        return {stopReason, replay:stopReason === 'end_turn' ? 'compacted' : 'local'};
+      }
+      return { stopReason:result.stopReason, ...(builtin && {replay:'local'}) };
     } catch (err) {
       if (uncertain) throw failure('outcome_unknown');
       throw err;

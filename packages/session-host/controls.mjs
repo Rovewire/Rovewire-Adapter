@@ -64,12 +64,22 @@ export function changedSettings(before, after) {
 
 // A workflow or a skill with the same name does not establish native
 // compaction. Kimi resolves skill:compact before its built-in command.
+// Kimi consumes the leading text block before materializing any attachments.
+// A user skill wins over the same built-in, even without the skill: prefix.
+export function kimiBuiltin(agent, version, config, text) {
+  if (agent !== 'kimi-code' || version !== '2.11.0' || !text.startsWith('/')) return;
+  const name = text.slice(1).trim().split(' ', 1)[0];
+  if (!['help','status','usage','mcp','tasks','compact'].includes(name)) return;
+  const commands = config?.commands ?? [];
+  if (commands.some(item => item.id === name) && !commands.some(item => item.id === 'skill:' + name))
+    return name;
+}
+
 export function compactCommand(agent, version, config) {
   const commands = config?.commands ?? [];
   if (agent === 'zcode') return commands.find(item => /^\/?(?:compact|compress)$/i.test(item.id))?.id;
   let name;
-  if (agent === 'kimi-code' && version === '2.11.0' && !commands.some(item => item.id === 'skill:compact'))
-    name = 'compact';
+  if (agent === 'kimi-code') return kimiBuiltin(agent, version, config, '/compact');
   if (agent === 'minimax-code' && version === '0.9.2') name = 'compact';
   if (agent === 'hermes' && version === '0.22.7+395.g36b29e8') name = 'compress';
   if (agent === 'copilot' && version === '1.0.129') name = 'compact';

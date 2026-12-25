@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SessionConfig } from '../acp-config.mjs';
-import { changedSettings, choices, compactCommand, directory, normalize, selection } from '../controls.mjs';
+import { changedSettings, choices, compactCommand, directory, kimiBuiltin, normalize, selection } from '../controls.mjs';
 
 const first = 'vendor/family/first';
 const second = 'vendor/family/second';
@@ -214,4 +214,16 @@ test('native context requires both a confirmed agent implementation and a live c
   assert.equal(compactCommand('kimi-code', '2.11.0', {
     commands:[...config.commands, {id:'skill:compact'}],
   }), undefined);
+});
+
+test('Kimi identifies only an available built-in with no same-name skill on the qualified version', () => {
+  const config = {commands:[{id:'help'},{id:'compact'},{id:'skill:compact'},{id:'review'}]};
+  const builtin = (text, version = '2.11.0') => kimiBuiltin('kimi-code',version,config,text);
+  assert.equal(builtin('/help'), 'help');
+  assert.equal(builtin('/  help  args'), 'help');
+  assert.equal(builtin('/help','2.12.0'), undefined);
+  assert.equal(kimiBuiltin('copilot','2.11.0',config,'/help'), undefined);
+  for (const text of ['help',' /help','/help/example','/compact','/review','/usage','/skill:compact']) {
+    assert.equal(builtin(text),undefined);
+  }
 });

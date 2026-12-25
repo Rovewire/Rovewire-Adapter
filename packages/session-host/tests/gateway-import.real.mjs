@@ -105,7 +105,45 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       assert.match(text(records),/RW_CONTINUED/);
       assert.ok(provider.requests.slice(afterAppend).some(r => r.resumed));
       t.diagnostic('The read-only import made no model request. The next native prompt included prior context.');
+      // Native status and compaction commands can have visible output
+      // without adding a user prompt to a subsequent session/load.
+      async function command(op, body) {
+        const {head, profile_epoch} = await writer('state.read');
+        const result = await writer(op,body,{head,profile_epoch});
+        current = await writer('state.read');
+        while (current.state === 'busy') {
+          t.signal.throwIfAborted();
+          assert.equal(current.pending_interactions_summary.blocking,false);
+          current = await writer('state.wait',{after:current.revision,timeout_ms:15000});
+        }
+        const page = await writer('history.page');
+        assert.equal(page.records.at(-1).payload.turn_id,result.receipt.turn_id);
+        assert.equal(page.records.at(-1).payload.status,'completed');
+      }
+      if (agent === 'kimi-code') {
+        const count = provider.requests.length;
+        await command('command.invoke',{command_id:'help',arguments:''});
+        assert.equal(provider.requests.length,count);
+      }
+      await command('context.compact',{});
+      const beforeRefresh = await writer('history.page');
+      const count = provider.requests.length;
       await writer('session.release',{},{profile_epoch:current.profile_epoch});
+      await gateway.inventory();
+      await bind('read');
+      assert.deepEqual((await writer('history.page')).records,beforeRefresh.records);
+      assert.equal(provider.requests.length,count);
+      await seed(agent,profile,t.signal,native);
+      const afterCompact = provider.requests.length;
+      assert.ok(afterCompact > count);
+      await gateway.inventory();
+      await bind('read');
+      const more = await writer('sync.pull',{view_id:beforeRefresh.view_id ?? beforeRefresh.records.at(-1).view_id,
+        after:beforeRefresh.cut, limit:50});
+      assert.deepEqual(more.events.map(r => r.payload.role),['user','assistant']);
+      assert.equal(text([more.events[0]]),extra);
+      assert.equal(provider.requests.length,afterCompact);
+      t.diagnostic('Native commands preserved the original view and a new external turn arrived once after compaction.');
       // A removable volume may disappear before the owner's next update.
       // Revoke it while missing, then verify the same identity on return.
       const other = join(root,'secondary');

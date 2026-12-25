@@ -187,13 +187,14 @@ const unavailable = () => { throw new Rejection('history_unavailable'); };
 function prefix(journal, session, messages) {
   let page;
   let localTurn = false;
-  let index = 0;
+  let index = 0, sequence = 0;
   do {
     page = journal.history(session, {view_id:session.id, checkpoint:page?.checkpoint});
     for (const {kind, payload} of page.records) {
+      sequence++;
       if (kind === 'turn.changed') {
-        // Only known non-admissions lack a native counterpart. Do not
-        // infer that from a failed or interrupted terminal status.
+        // Only a known non-admission or an ephemeral native command may
+        // lack a counterpart. A failed terminal status alone is insufficient.
         localTurn = payload.status === 'running' &&
           journal.find('local-turn', session.id, payload.turn_id)?.local === true;
         continue;
@@ -201,6 +202,11 @@ function prefix(journal, session, messages) {
       if (localTurn || kind !== 'message.committed') continue;
       const text = payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
       if (!text) continue;
+      // Kimi's confirmed compaction can drop earlier answers from ACP
+      // replay while retaining every user input. Never drop a local record,
+      // overlook a changed reply or relax checks beyond that boundary.
+      if (sequence <= session.compactedThrough && payload.role === 'assistant' &&
+          messages[index]?.role !== 'assistant') continue;
       const item = messages[index++];
       if (item?.role !== payload.role) unavailable();
       // Native assistant text may be split around tool calls. User message

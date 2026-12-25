@@ -6,7 +6,7 @@ import { Inventory, title, appendNativeHistory } from './inventory.mjs';
 import {
   alias, entry, exchange, isWrite, receipt, Rejection, respond, status,
 } from '@rovewire-labs/common/session-exchange';
-import { changedSettings, choices, compactCommand, directory, identifier, normalize, page, profile, selection } from './controls.mjs';
+import { changedSettings, choices, compactCommand, directory, identifier, kimiBuiltin, normalize, page, profile, selection } from './controls.mjs';
 import { readChanges } from './changes.mjs';
 import { SessionPool } from './pool.mjs';
 import { prompt, Turn } from './turn.mjs';
@@ -513,7 +513,8 @@ export class Host {
       fault('history_unavailable');
     const attempt = randomUUID(), turn = randomUUID();
     const run = new Turn({peer, attempt, turn, root:s.root, changed:() => this.#notify(s.id)});
-    run.compact = nativeCompact;
+    run.compact = nativeCompact ||
+      kimiBuiltin(this.install.agent, this.install.version, s.config, input.text) === 'compact';
     const ids = {attempt_id:attempt, turn_id:turn, client_message_id:x.body.client_message_id};
     if (command) delete ids.client_message_id;
     return {
@@ -539,7 +540,7 @@ export class Host {
 
   async #execute(s, input, run) {
     const before = s.config;
-    let outcome = 'unknown', gap, slot;
+    let outcome = 'unknown', gap, slot, replay;
     let dispatched = false;
     try {
       slot = await this.#attach(s, {signal:run.abort.signal});
@@ -564,6 +565,7 @@ export class Host {
         dispatched = true;
         delete slot.draftId;
       }});
+      replay = this.install.agent === 'zcode' && input.compact ? 'local' : reply.replay;
       if (reply.stopReason === 'end_turn') outcome = 'completed';
       else if (reply.stopReason === 'cancelled') outcome = 'interrupted';
       else if (['refusal','max_tokens','max_turn_requests','error','failed'].includes(reply.stopReason)) {
@@ -589,10 +591,14 @@ export class Host {
     }
     try {
       const changed = this.#journal.atomic(() => {
-        // The local receipt and user message remain visible even when a
-        // cold start is cancelled before the agent can see the prompt.
-        if (s.nativeHistory && !dispatched && (outcome === 'failed' || outcome === 'interrupted'))
-          this.#journal.remember({local:true}, 'local-turn', s.id, run.window.turn);
+        if (s.nativeHistory) {
+          // Native control replies stay visible locally even when the agent
+          // stores no conversation messages for that command.
+          const rejected = !dispatched && (outcome === 'failed' || outcome === 'interrupted');
+          if (rejected || replay === 'local' || replay === 'compacted')
+            this.#journal.remember({local:true}, 'local-turn', s.id, run.window.turn);
+          if (replay === 'compacted' && outcome === 'completed') s.compactedThrough = s.sequence;
+        }
         return run.settle(this.#journal, s, outcome, gap);
       });
       if (changed) this.#observe({changes:true});

@@ -390,7 +390,7 @@ for (const [scenario,expected] of [['success','end_turn'],['error','failed'],['c
     await assert.rejects(driver.prompt({text:'new task'}), {code:'session_busy'});
     if (scenario === 'cancel') controller.abort();
     else await driver.list();
-    assert.equal((await result).stopReason, expected);
+    assert.deepEqual(await result, {stopReason:expected,replay:expected === 'end_turn' ? 'compacted' : 'local'});
     assert.doesNotMatch(JSON.stringify(events),/private native diagnostic/);
   });
 }
