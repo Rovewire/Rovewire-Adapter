@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { sha256 } from './archive.mjs';
 import { ADAPTER_VERSION_RE, RELEASE_VERSION_RE, filename, ids } from './validate-contracts.mjs';
@@ -81,17 +81,35 @@ export function buildReleaseManifest({
   };
 }
 
-export function verifyDownloadedPackages(manifest, dirByTag) {
+export function verifyDownloadedPackages(manifest, dir) {
   assert.equal(manifest.schema_version, 1, 'Unsupported manifest schema_version');
   assert.ok(Array.isArray(manifest.packages), 'manifest.packages must be an array');
   for (const pkg of manifest.packages) {
-    const dir = dirByTag[pkg.release_tag];
-    assert.ok(dir, 'No directory mapped for release_tag ' + pkg.release_tag);
+    assert.equal(pkg.release_tag, 'v' + manifest.release_version);
+    assert.equal(pkg.version, manifest.release_version);
+    assert.equal(pkg.url, releaseUrl(pkg.release_tag, pkg.name));
     const filePath = join(dir, pkg.name);
     assert.ok(existsSync(filePath), 'Missing asset ' + pkg.name + ' for tag ' + pkg.release_tag);
     const bytes = readFileSync(filePath);
     assert.equal(bytes.length, pkg.size_bytes, 'size_bytes mismatch for ' + pkg.release_tag + '/' + pkg.name);
     assert.equal(sha256(bytes), pkg.sha256, 'sha256 mismatch for ' + pkg.release_tag + '/' + pkg.name);
+  }
+  const read = name => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+  const index = JSON.parse(read('index.json').payload);
+  const catalog = read('catalog.json');
+  assert.deepEqual(Object.keys(index.adapters).sort(), [...ids].sort());
+  assert.equal(catalog.catalog_version, manifest.release_version);
+  for (const id of ids) {
+    const pkg = manifest.packages.find(item => item.agent_id === id);
+    assert.equal(pkg.name, filename(id, manifest.release_version));
+    const signed = index.adapters[id];
+    const artifact = catalog.adapters[id].artifacts[0];
+    assert.equal(signed.version, pkg.version);
+    assert.equal(artifact.url, pkg.url);
+    for (const key of ['size_bytes', 'sha256']) {
+      assert.equal(signed[key], pkg[key], 'Index mismatch for ' + id + ' ' + key);
+      assert.equal(artifact[key], pkg[key], 'Catalog mismatch for ' + id + ' ' + key);
+    }
   }
   return { verified: manifest.packages.length };
 }
@@ -116,18 +134,6 @@ export function verifySha256Sums(dir) {
     assert.ok(listed.has(name), 'Payload file missing from SHA256SUMS.txt: ' + name);
   }
   return { verified: listed.size };
-}
-
-export function localDirByTag(manifest, { assetsDir, updatesDir }) {
-  const map = {};
-  for (const pkg of manifest.packages) {
-    if (pkg.release_tag === 'v' + manifest.release_version) {
-      if (assetsDir) map[pkg.release_tag] = assetsDir;
-    } else if (pkg.release_tag.startsWith('adapter-') || pkg.release_tag === 'adapter-index-v1') {
-      if (updatesDir) map[pkg.release_tag] = updatesDir;
-    }
-  }
-  return map;
 }
 
 export function stageReleaseAssets({
@@ -157,76 +163,24 @@ export function stageReleaseAssets({
   const integrationName = 'rovewire-integration-v' + releaseVersion + '.zip';
   copyFileSync(integrationZip, join(assetsDir, integrationName));
   copyFileSync(join(freshDir, 'catalog.json'), join(assetsDir, 'catalog.json'));
-  for (const name of ['CHANGELOG.md', 'CHANGELOG.zh-CN.md']) {
-    copyFileSync(join(notesDir, name), join(assetsDir, name));
-  }
-
-  const payloadNames = [...adapterNames, integrationName, 'catalog.json', 'CHANGELOG.md', 'CHANGELOG.zh-CN.md'].sort();
+  copyFileSync(join(notesDir, 'CHANGELOG.md'), join(assetsDir, 'CHANGELOG.md'));
+  copyFileSync(join(updatesDir, 'index.json'), join(assetsDir, 'index.json'));
+  const payloadNames = [...adapterNames, integrationName, 'catalog.json', 'CHANGELOG.md', 'index.json'].sort();
   const sumsText = payloadNames.map(name => sha256(readFileSync(join(assetsDir, name))) + '  ' + name).join('\n') + '\n';
   writeFileSync(join(assetsDir, 'SHA256SUMS.txt'), sumsText);
 
-  const packages = [];
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
-    const name = adapterNames[i];
-    packages.push(packageEntry({
-      filePath: join(assetsDir, name),
-      kind: 'adapter',
-      agentId: id,
-      version: releaseVersion,
-      releaseTag: aggregateTag,
-      url: releaseUrl(aggregateTag, name),
-    }));
-  }
-  packages.push(packageEntry({
-    filePath: join(assetsDir, integrationName),
-    kind: 'integration',
-    version: releaseVersion,
-    releaseTag: aggregateTag,
-    url: releaseUrl(aggregateTag, integrationName),
-  }));
-  packages.push(packageEntry({
-    filePath: join(assetsDir, 'catalog.json'),
-    kind: 'catalog',
-    version: releaseVersion,
-    releaseTag: aggregateTag,
-    url: releaseUrl(aggregateTag, 'catalog.json'),
-  }));
-  packages.push(packageEntry({
-    filePath: join(assetsDir, 'SHA256SUMS.txt'),
-    kind: 'checksums',
-    version: releaseVersion,
-    releaseTag: aggregateTag,
-    url: releaseUrl(aggregateTag, 'SHA256SUMS.txt'),
-  }));
-  for (const name of ['CHANGELOG.md', 'CHANGELOG.zh-CN.md']) {
-    packages.push(packageEntry({
-      filePath: join(assetsDir, name),
-      kind: 'changelog',
-      version: releaseVersion,
-      releaseTag: aggregateTag,
-      url: releaseUrl(aggregateTag, name),
-    }));
-  }
-  for (const id of ids) {
-    const name = filename(id, adapterVersion);
-    const tag = 'adapter-' + id + '-v' + adapterVersion;
-    packages.push(packageEntry({
-      filePath: join(updatesDir, name),
-      kind: 'adapter',
-      agentId: id,
-      version: releaseVersion,
-      releaseTag: tag,
-      url: releaseUrl(tag, name),
-    }));
-  }
-  packages.push(packageEntry({
-    filePath: join(updatesDir, 'index.json'),
-    kind: 'update-index',
-    version: releaseVersion,
-    releaseTag: 'adapter-index-v1',
-    url: releaseUrl('adapter-index-v1', 'index.json'),
-  }));
+  const entry = (name, kind, agentId = null) => packageEntry({
+    filePath: join(assetsDir, name), kind, agentId, version: releaseVersion,
+    releaseTag: aggregateTag, url: releaseUrl(aggregateTag, name),
+  });
+  const packages = [
+    ...ids.map(id => entry(filename(id, releaseVersion), 'adapter', id)),
+    entry(integrationName, 'integration'),
+    entry('catalog.json', 'catalog'),
+    entry('index.json', 'update-index'),
+    entry('CHANGELOG.md', 'changelog'),
+    entry('SHA256SUMS.txt', 'checksums'),
+  ];
 
   const manifest = buildReleaseManifest({
     repository, releaseVersion, adapterVersion, commit, packages,
@@ -250,8 +204,6 @@ if (import.meta.main) {
       'commit': { type: 'string' },
       'repository': { type: 'string', default: REPOSITORY },
       'manifest': { type: 'string' },
-      'tag-dir': { type: 'string', multiple: true },
-      'sums-dir': { type: 'string' },
     },
   });
   if (command === 'build') {
@@ -266,26 +218,13 @@ if (import.meta.main) {
       commit: values['commit'],
       repository: values.repository,
     });
-    const dirByTag = localDirByTag(staged.manifest, {
-      assetsDir: resolve(values['assets-dir']),
-      updatesDir: resolve(values['updates-dir']),
-    });
-    verifyDownloadedPackages(staged.manifest, dirByTag);
-    verifySha256Sums(resolve(values['assets-dir']));
+    verifyDownloadedPackages(staged.manifest, values['assets-dir']);
+    verifySha256Sums(values['assets-dir']);
     console.log('Staged and locally verified ' + staged.manifest.packages.length + ' manifest package entries');
   } else if (command === 'verify') {
     const manifest = JSON.parse(readFileSync(values.manifest, 'utf8'));
-    const dirByTag = localDirByTag(manifest, {
-      assetsDir: values['assets-dir'] ? resolve(values['assets-dir']) : undefined,
-      updatesDir: values['updates-dir'] ? resolve(values['updates-dir']) : undefined,
-    });
-    for (const pair of values['tag-dir'] || []) {
-      const eq = pair.indexOf('=');
-      assert.ok(eq > 0, 'Invalid --tag-dir mapping: ' + pair);
-      dirByTag[pair.slice(0, eq)] = resolve(pair.slice(eq + 1));
-    }
-    const result = verifyDownloadedPackages(manifest, dirByTag);
-    if (values['sums-dir']) verifySha256Sums(values['sums-dir']);
+    const result = verifyDownloadedPackages(manifest, values['assets-dir']);
+    verifySha256Sums(values['assets-dir']);
     console.log('Verified ' + result.verified + ' manifest package entries');
   } else {
     console.error('Usage: build-release-manifest.mjs build|verify [options]');

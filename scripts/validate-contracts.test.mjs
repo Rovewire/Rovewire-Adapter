@@ -174,6 +174,8 @@ test('catalog schema and validation accept legacy and six-part official URLs onl
   validateCatalog(six, { urlFor: id => releaseURL(id, SIX) });
 
   for (const badUrl of [
+    releaseURL('pi', SIX).replace('/v' + SIX, '/adapter-pi-v' + SIX),
+    releaseURL('pi', SIX).replace('/v' + SIX, '/v1.2.3.4.5.6'),
     'https://example.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip',
     'https://github.com/Other/Repo/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip',
     'https://github.com/Rovewire/Rovewire-Adapter/releases/download/v' + SIX + '/pi-windows-x64-v' + SIX + '.zip/extra',

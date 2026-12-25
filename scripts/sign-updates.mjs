@@ -47,7 +47,7 @@ export function runBuildUpdates({
       input: privateKeyPem,
       stdio: ['pipe', 'pipe', 'pipe'],
       encoding: 'utf8',
-      env: { ...process.env, NODE_OPTIONS: '' },
+      env: { ...process.env, NODE_OPTIONS: '', ADAPTER_INDEX_SIGNING_KEY: '' },
     });
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.status !== 0) {

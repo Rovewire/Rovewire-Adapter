@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createPrivateKey, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { encode, inspect, pack, sha256 } from './archive.mjs';
-import { ADAPTER_VERSION_RE, filename, ids, json, readAdapter } from './validate-contracts.mjs';
+import { encode, inspect, sha256 } from './archive.mjs';
+import { RELEASE_VERSION_RE, filename, ids, json, readAdapter } from './validate-contracts.mjs';
 
 export function buildUpdates(source, releases, out, key) {
   assert.equal(key.asymmetricKeyType, 'ed25519');
@@ -12,8 +12,8 @@ export function buildUpdates(source, releases, out, key) {
   const adapters = {};
   for (const [id, { version, notes }] of Object.entries(releases)) {
     assert.ok(ids.includes(id));
-    assert.match(version, ADAPTER_VERSION_RE,
-      'version must have 1-6 numeric components of 1-6 digits each');
+    assert.match(version, RELEASE_VERSION_RE,
+      'version must have six numeric components of 1-6 digits each');
     assert.ok(typeof notes === 'string' && notes.trim() && notes.length <= 1000);
     const expected = readAdapter(id);
     const sourceName = filename(id, expected.version);
@@ -24,11 +24,10 @@ export function buildUpdates(source, releases, out, key) {
       'node_modules/@rovewire-labs/common/package.json']);
     const manifest = JSON.parse(files.get('adapter.json'));
     assert.deepEqual(manifest, expected);
-    files.set('adapter.json', encode({...manifest, version}));
+    assert.equal(version, manifest.version, 'Plan version must match the initial ZIP');
     const pkg = JSON.parse(files.get('package.json'));
     assert.equal(pkg.version, manifest.version);
-    files.set('package.json', encode({...pkg, version}));
-    const bytes = pack(files);
+    const bytes = original;
     assert.ok(bytes.length <= 64*1024*1024);
     writeFileSync(join(out, filename(id, version)), bytes);
     adapters[id] = {version, notes, size_bytes:bytes.length, sha256:sha256(bytes)};
