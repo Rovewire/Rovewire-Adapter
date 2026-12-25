@@ -186,11 +186,19 @@ const unavailable = () => { throw new Rejection('history_unavailable'); };
 // identifier: identical requests and answers can legitimately occur twice.
 function prefix(journal, session, messages) {
   let page;
+  let localTurn = false;
   let index = 0;
   do {
     page = journal.history(session, {view_id:session.id, checkpoint:page?.checkpoint});
     for (const {kind, payload} of page.records) {
-      if (kind !== 'message.committed') continue;
+      if (kind === 'turn.changed') {
+        // Only known non-admissions lack a native counterpart. Do not
+        // infer that from a failed or interrupted terminal status.
+        localTurn = payload.status === 'running' &&
+          journal.find('local-turn', session.id, payload.turn_id)?.local === true;
+        continue;
+      }
+      if (localTurn || kind !== 'message.committed') continue;
       const text = payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
       if (!text) continue;
       const item = messages[index++];

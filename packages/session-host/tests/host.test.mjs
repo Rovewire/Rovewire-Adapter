@@ -1553,3 +1553,85 @@ test('a Kimi skill named compact cannot be invoked by a native context operation
   await s.call('context.compact',{},{match:{head:view.head},error:'unsupported_capability'});
   assert.equal(r.native.prompts.length,0);
 });
+
+test('a cold cancellation stays visible without inventing a native prompt during re-import',
+  {timeout:12000}, async t => {
+    const r = rig(t,'kimi-code');
+    const history = [{role:'user',text:'original'}, {role:'assistant',text:'ready'}];
+    r.native.sessions.set('local', {cwd:r.root, title:'Local', config, history});
+    await r.host.inventory();
+    const [item] = (await r.send('catalog.list')).sessions;
+    const s = await r.bind(item);
+    await s.call('session.release');
+    const opening = Promise.withResolvers();
+    const connect = r.host.connect;
+    r.host.connect = async options => {
+      const driver = await connect(options);
+      driver.open = () => new Promise((_,reject) => {
+        opening.resolve();
+        options.signal.addEventListener('abort',() => reject(failure('unavailable')),{once:true});
+      });
+      return driver;
+    };
+    const {receipt} = await s.submit('not sent');
+    await opening.promise;
+    await s.call('attempt.cancel',{attempt_id:receipt.attempt_id},{match:matchTurn(receipt)});
+    const first = await s.settled('interrupted');
+    assert.equal(first.records.at(-2).payload.blocks[0].text,'not sent');
+    assert.equal(r.native.prompts.length,0);
+    await r.restart();
+    // The same text subsequently arrived through a different native client.
+    history.push({role:'user',text:'not sent'}, {role:'assistant',text:'native reply'});
+    await r.host.inventory();
+    const again = await r.bind(item);
+    const tail = await again.history(first.checkpoint);
+    assert.deepEqual(tail.records.map(e=>e.payload.blocks[0].text),['not sent','native reply']);
+    assert.equal((await again.state()).controls.can_submit,true);
+    await again.call('session.release');
+    await r.host.inventory();
+    const last = await r.bind(item);
+    assert.deepEqual((await last.history(tail.checkpoint)).records,[]);
+  });
+
+test('a stale ZCode admission fails only the command and preserves the native prefix after restart', async t => {
+  const r = rig(t,'zcode','0.18.4');
+  const history = [{role:'user',text:'original'}];
+  r.native.sessions.set('local', {cwd:r.root, title:'Local', config:{
+    ...config,commands:[{id:'goal',label:'Set a goal'}],
+  }, history});
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    driver.prompt = async ({onDispatch,commandId}) => {
+      assert.equal(commandId,'goal');
+      onDispatch();
+      throw Object.assign(failure('stale_revision'),{admissionRejected:true});
+    };
+    return driver;
+  };
+  await r.host.inventory();
+  const [item] = (await r.send('catalog.list')).sessions;
+  const s = await r.bind(item);
+  await s.call('command.invoke',{command_id:'goal',arguments:'resume'},{match:{head:s.head}});
+  const {records,view} = await s.settled('failed');
+  assert.equal(view.controls.can_submit,true);
+  assert.ok(records.some(e=>e.kind==='gap.recorded' && e.payload.code==='stale_revision'));
+  await r.restart();
+  await r.host.inventory();
+  const again = await r.bind(item);
+  assert.equal(again.head,view.head);
+  const {turn} = await again.begin('explicit next turn');
+  turn.finish();
+  await again.settled();
+  assert.equal(r.native.prompts.length,1);
+});
+
+test('unconfirmed stale errors after dispatch still block resubmission', async t => {
+  const r = rig(t,'zcode','0.18.4');
+  const s = await r.create();
+  const {turn} = await s.begin('lost acknowledgement');
+  turn.fail('stale_revision');
+  const {view} = await s.settled('unknown');
+  assert.equal(view.controls.can_submit,false);
+  await s.submit('no retry',{match:{head:view.head},error:'outcome_unknown'});
+});

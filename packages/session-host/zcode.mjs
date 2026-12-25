@@ -202,8 +202,11 @@ export async function connect(options) {
     if (ack?.commandId !== commandId || !Number.isSafeInteger(ack.revisionAtDecision)) {
       throw failure('outcome_unknown');
     }
-    if (ack.status === 'stale') throw failure('stale_revision');
-    if (ack.status === 'rejected' || ack.status === 'failed') throw nativeFailure(ack);
+    if (ack.status === 'stale' || ack.status === 'rejected') {
+      const error = ack.status === 'stale' ? failure('stale_revision') : nativeFailure(ack);
+      throw Object.assign(error, {admissionRejected:true});
+    }
+    if (ack.status === 'failed') throw nativeFailure(ack);
     if (ack.status === 'noop' && ack.reasonCode !== 'config.unchanged' &&
         !['stop', 'resolveInteraction'].includes(type)) throw nativeFailure(ack);
     if (!['accepted', 'duplicate', 'noop'].includes(ack.status)) throw failure('outcome_unknown');

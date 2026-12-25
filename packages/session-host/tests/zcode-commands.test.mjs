@@ -233,7 +233,7 @@ test('goal resume is a versioned command and a native rejection wins over early 
   assert.deepEqual(command.payload, {});
   update({ goal: { status: 'verified' } }, header(command.commandId, 1, 'completedSuccess'));
   command.ack({ status: 'stale' });
-  await assert.rejects(result, { code: 'stale_revision' });
+  await assert.rejects(result, { code: 'stale_revision', admissionRejected: true });
   assert.equal(commands.length, 1);
 });
 

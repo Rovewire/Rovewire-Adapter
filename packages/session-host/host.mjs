@@ -545,6 +545,9 @@ export class Host {
       }
     } catch (err) {
       const code = codeOf(err);
+      // A matching rejection ACK proves the command did not enter the
+      // conversation. An error code alone cannot establish that.
+      if (err?.admissionRejected === true) dispatched = false;
       if (!dispatched && slot?.draftId) delete s.native;
       if (!dispatched && run.abort.signal.aborted) outcome = 'interrupted';
       else if (code === 'cancelled') {
@@ -558,7 +561,13 @@ export class Host {
       }
     }
     try {
-      const changed = this.#journal.atomic(() => run.settle(this.#journal, s, outcome, gap));
+      const changed = this.#journal.atomic(() => {
+        // The local receipt and user message remain visible even when a
+        // cold start is cancelled before the agent can see the prompt.
+        if (s.nativeHistory && !dispatched && (outcome === 'failed' || outcome === 'interrupted'))
+          this.#journal.remember({local:true}, 'local-turn', s.id, run.window.turn);
+        return run.settle(this.#journal, s, outcome, gap);
+      });
       if (changed) this.#observe({changes:true});
     } catch {
       // Preserve the active marker for recovery. Never resubmit to reconstruct an answer.
