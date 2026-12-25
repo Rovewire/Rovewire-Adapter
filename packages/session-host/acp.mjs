@@ -312,14 +312,21 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
 
   async function select(kind, id) {
     requireIdle();
-    selecting = { kind, published:config.control(kind) };
+    const previous = config.control(kind);
+    selecting = { kind, published:previous };
     try {
       return await config.select(kind, id, (method, params, onResult) =>
         call(method, { sessionId, ...params }, { onResult }, kind));
     } catch (error) {
       // A rejected choice can still come back with a different active model,
       // preset or picker list. Keep the host in sync with that native state.
-      if (config.control(kind) !== selecting.published) onEvent({ type:'config', config:config.snapshot });
+      const current = config.control(kind);
+      if (current !== selecting.published) onEvent({ type:'config', config:config.snapshot });
+      // The setter outcome may be unknown even though a later observation
+      // already establishes the active setting. Carry no native data here.
+      if (error.code === 'outcome_unknown' && current !== previous && stringId(current?.current)) {
+        error.currentObserved = true;
+      }
       throw error;
     } finally {
       selecting = undefined;

@@ -368,18 +368,24 @@ export class Host {
     const slot = await this.#attach(s);
     try {
       const {kind, field, id} = selection(agent, s, x);
+      const previous = slot.config;
       let config;
       try {
         config = normalize(await slot.driver.select(kind, id));
         if (this.#pool.get(s.id) !== slot || config[kind] !== id) fault('outcome_unknown');
       } catch (err) {
         if (!['outcome_unknown','host_unavailable'].includes(codeOf(err))) throw err;
-        // The request may already have reached the native session. Keep its
-        // offered options, but do not report an unconfirmed value as current.
-        const unknown = {...slot.config};
-        delete unknown[kind];
-        if (kind === 'model') delete unknown.reasoning;
-        slot.config = s.config = unknown;
+        // A new native observation can establish the current value without
+        // establishing the outcome of this request. A command list alone
+        // also replaces slot.config, so require evidence for this setting.
+        const observed = err?.currentObserved === true && slot.config !== previous &&
+          this.#pool.get(s.id) === slot && identifier(slot.config[kind]);
+        if (!observed) {
+          const unknown = {...slot.config};
+          delete unknown[kind];
+          if (kind === 'model') delete unknown.reasoning;
+          slot.config = s.config = unknown;
+        }
         s.settingsRevision = x.request_id;
         this.#journal.save(s);
         fault('outcome_unknown');

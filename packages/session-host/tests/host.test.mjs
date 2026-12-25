@@ -911,3 +911,54 @@ test('native session rename stores the returned title and never replays the oper
   assert.equal((await r.send('catalog.list')).sessions[0].title,renamed.title);
   assert.deepEqual(r.native.titles,['  Native title  ']);
 });
+
+test('an uncertain selection keeps a newly observed preset without confirming or retrying the write', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const [connection] = r.native.connections;
+  const before = (await s.state()).permissions;
+  const opts = { request_id:randomUUID(), match:{entity_revision:before.revision}, error:'outcome_unknown' };
+  r.native.confirm = (_kind, _id, current) => {
+    connection.onEvent({type:'config', config:{...current, permission:'custom:team'}});
+    throw Object.assign(failure('outcome_unknown'), {currentObserved:true});
+  };
+  const error = await s.call('permission.select', permission('all'), opts);
+  assert.equal(error.effect,'unknown');
+  assert.equal(Object.hasOwn(error,'currentObserved'),false);
+  const after = (await s.state()).permissions;
+  assert.equal(after.preset_id,'custom:team');
+  assert.equal(after.live,true);
+  assert.notEqual(after.revision,before.revision);
+  assert.deepEqual((await s.call('permission.list')).current,after);
+  assert.deepEqual(await s.call('permission.select',permission('all'),opts),error);
+  assert.deepEqual(r.native.selections,[['permission','all']]);
+  await r.restart();
+  const rebound = await r.bind(s.session);
+  const cached = (await rebound.state()).permissions;
+  assert.equal(cached.preset_id,'custom:team');
+  assert.equal(cached.source,'cached');
+  assert.equal(cached.revision,after.revision);
+});
+
+test('command-only updates and absent observations cannot validate a previous model or effort', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const [connection] = r.native.connections;
+  const body = {scope:'session',provider_id:'remote',model_id:'lab/large'};
+  for (const commandOnly of [true,false]) {
+    const before = (await s.state()).model;
+    assert.equal(before.model_id,'small');
+    r.native.confirm = (_kind, _id, current) => {
+      if (commandOnly) connection.onEvent({type:'config',config:{...current,commands:[{id:'help'}]}});
+      throw Object.assign(failure('outcome_unknown'), {currentObserved:!commandOnly});
+    };
+    await s.call('model.select',body,{match:{entity_revision:before.revision},error:'outcome_unknown'});
+    const state = await s.state();
+    assert.equal(state.model.model_id,null);
+    assert.equal(state.model.reasoning_effort,null);
+    assert.equal(state.model.source,'unknown');
+    assert.equal(state.permissions.preset_id,'ask');
+    assert.deepEqual((await s.call('model.list')).models.map(m => m.model_id),['small','lab/large']);
+    connection.onEvent({type:'config',config});
+  }
+});

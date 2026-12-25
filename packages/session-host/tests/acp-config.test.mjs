@@ -273,17 +273,164 @@ test('a newer mode update keeps priority over a reply from another permission se
   assert.deepEqual(config.snapshot.modes, []);
 });
 
-test('model values shared across selectors use native order and no generated aliases', async () => {
+test('only ambiguous model values get stable handles and each setter receives its original value', async () => {
   const config = new SessionConfig('opencode');
   const first = picker('primary','model','local/main',['local/main','auto']);
   const second = picker('secondary','model','remote/next',['auto','remote/next']);
   config.apply({ configOptions:[first, second] });
-  assert.deepEqual(config.snapshot.models.map(v => v.id), ['local/main','auto','remote/next']);
+  const { models } = config.snapshot;
+  const primary = models[1].id, secondary = models[2].id;
+  assert.deepEqual(models.map(v => v.label), ['local/main','auto','auto','remote/next']);
+  assert.deepEqual(models.map(v => v.id), ['local/main',primary,secondary,'remote/next']);
+  assert.notEqual(primary, secondary);
+  for (const id of [primary, secondary]) {
+    assert.doesNotMatch(id, /primary|secondary|auto|\//);
+    assert.ok(Buffer.byteLength(id) <= 256);
+  }
   assert.equal(config.snapshot.model, 'local/main');
-  const current = await config.select('model','auto', async (method, params) => {
-    assert.deepEqual(params, { configId:'primary', value:'auto' });
-    return { configOptions:[{ ...first, currentValue:'auto' }, second] };
+  await assert.rejects(config.select('model','auto',assert.fail), {code:'model_unavailable'});
+  const reordered = [{...second, currentValue:'auto'}, {...first, currentValue:'auto'}];
+  for (const [id, configId] of [[secondary,'secondary'],[primary,'primary']]) {
+    const current = await config.select('model', id, async (method, params) => {
+      assert.equal(method, 'session/set_config_option');
+      assert.deepEqual(params, { configId, value:'auto' });
+      return { configOptions:reordered };
+    });
+    assert.equal(current.model, id);
+    assert.deepEqual(current.models.map(v => v.id), [secondary,'remote/next','local/main',primary]);
+  }
+  const other = new SessionConfig('opencode');
+  other.apply({configOptions:reordered});
+  assert.equal(other.snapshot.model, secondary);
+  config.apply({configOptions:[reordered[1]]});
+  assert.equal(config.snapshot.model, 'auto');
+  await assert.rejects(config.select('model',primary,assert.fail), {code:'model_unavailable'});
+});
+
+test('independent permission switches keep both typed values even alongside a string picker', async () => {
+  const config = new SessionConfig('copilot');
+  const flag = (id, name, currentValue) => ({ id, name, currentValue, type:'boolean', category:'permissions' });
+  const tools = flag('tools', 'Run tools', false), files = flag('files', 'Edit files', true);
+  const policy = picker('policy','permissions','ask',['true','ask']);
+  policy.options[0].name = 'Use configured policy';
+  const fields = [tools, files, policy];
+  config.apply({configOptions:fields});
+  const choices = config.snapshot.permissions;
+  assert.deepEqual(choices.map(o => o.label), [
+    'Run tools (Off)','Run tools (On)','Edit files (Off)','Edit files (On)','Use configured policy','ask',
+  ]);
+  assert.equal(new Set(choices.map(o => o.id)).size, 6);
+  assert.equal(choices[5].id, 'ask');
+  assert.equal(config.snapshot.permission, choices[0].id);
+  for (const value of ['true','false']) {
+    await assert.rejects(config.select('permission',value,assert.fail), {code:'unsupported_capability'});
+  }
+  for (const [index, body] of [
+    [2,{configId:'files', type:'boolean', value:false}],
+    [1,{configId:'tools', type:'boolean', value:true}],
+    [4,{configId:'policy', value:'true'}],
+    [5,{configId:'policy', value:'ask'}],
+  ]) {
+    const id = choices[index].id;
+    const result = await config.select('permission', id, async (method, params) => {
+      assert.equal(method, 'session/set_config_option');
+      assert.deepEqual(params, body);
+      fields.find(field => field.id === body.configId).currentValue = body.value;
+      return { configOptions:fields };
+    });
+    assert.equal(result.permission, id);
+    assert.deepEqual(result.permissions, choices);
+  }
+});
+
+test('sparse native updates resolve a shared value by selector, never by an unrelated focused control', () => {
+  const config = new SessionConfig('opencode');
+  const primary = picker('model','model','local/one',['local/one','auto']);
+  const spare = picker('backup','model','remote/two',['remote/two','auto']);
+  const other = picker('third','model','other/three',['other/three']);
+  config.apply({configOptions:[spare,primary,other]});
+  config.apply({currentModelId:'other/three'});
+  assert.equal(config.snapshot.model,'other/three');
+  config.apply({currentModelId:'auto'});
+  assert.equal(config.snapshot.model,config.snapshot.models[3].id);
+  assert.notEqual(config.snapshot.model,config.snapshot.models[1].id);
+});
+
+test('opaque handles cannot shadow a native ID, and Hermes aliases update the edit selector only', async () => {
+  const config = new SessionConfig('hermes');
+  const edit = picker('edit_approval_policy','mode','ask',['ask','session','workspace_session']);
+  const tools = picker('tools','permissions','ask',['ask','session','once']);
+  const legacy = modes('default',['default','accept_edits','dont_ask']);
+  config.apply({modes:legacy, configOptions:[edit,tools]});
+  const original = config.snapshot.permission;
+  tools.options.push(option(original));
+  config.apply({modes:legacy,configOptions:[edit,tools]});
+  const permissions = config.snapshot.permissions;
+  assert.deepEqual(config.snapshot.modes, []);
+  assert.equal(permissions.length, 7);
+  assert.equal(new Set(permissions.map(v => v.id)).size, 7);
+  assert.notEqual(config.snapshot.permission, original);
+  assert.equal(permissions.at(-1).id, original);
+  const selected = await config.select('permission',original,async (_, body) => {
+    assert.deepEqual(body, {configId:'tools',value:original});
+    return {configOptions:[edit,{...tools,currentValue:original}]};
   });
-  assert.equal(current.model, 'auto');
-  await assert.rejects(config.select('model','secondary:auto',assert.fail), { code:'model_unavailable' });
+  assert.equal(selected.permission, original);
+  config.apply({currentModeId:'dont_ask'});
+  assert.equal(config.snapshot.permission, permissions[1].id);
+  assert.deepEqual(config.snapshot.modes, []);
+  config.apply({modes:modes('default',['default']),configOptions:[{...edit,category:undefined},tools]});
+  assert.deepEqual(config.snapshot.modes, []);
+  config.apply({currentModeId:'accept_edits'});
+  assert.equal(config.snapshot.permission,'workspace_session');
+});
+
+test('an unconfirmed model setter cannot revive the old model or effort via unrelated notifications', async () => {
+  const config = new SessionConfig('opencode');
+  const model = picker('model','model','one',['one','two']);
+  const thought = picker('effort','thought_level','low',['low','high']);
+  const mode = picker('mode','mode','build',['build','plan']);
+  config.apply({configOptions:[model,thought,mode]});
+  const before = config.snapshot;
+  await assert.rejects(config.select('model','two', async (_, params, onResult) => {
+    onResult({});
+    config.apply({availableCommands:[{name:'review'}]});
+    assert.equal(config.snapshot.model, undefined);
+    assert.equal(config.snapshot.reasoning, undefined);
+    return {};
+  }), {code:'outcome_unknown'});
+  config.apply({currentModeId:'plan'});
+  config.apply({availableCommands:[{name:'help'}]});
+  assert.equal(config.snapshot.model, undefined);
+  assert.equal(config.snapshot.reasoning, undefined);
+  assert.equal(config.snapshot.mode, 'plan');
+  assert.deepEqual(config.snapshot.models, before.models);
+  assert.deepEqual(config.snapshot.reasoningOptions, before.reasoningOptions);
+  config.apply({currentModelId:'two'});
+  assert.equal(config.snapshot.model, 'two');
+  assert.equal(config.snapshot.reasoning, undefined);
+  config.apply({configOptions:[{...model,currentValue:'two'},{...thought,currentValue:'high'},mode]});
+  assert.equal(config.snapshot.reasoning, 'high');
+});
+
+test('lost replies invalidate only unobserved settings, and a definite rejection preserves current state', async () => {
+  const config = new SessionConfig('kimi-code');
+  const mode = picker('mode','mode','default',['default','plan','auto']);
+  config.apply({configOptions:[mode]});
+  const failed = code => Object.assign(new Error(code), {code});
+  await assert.rejects(config.select('permission','plan',async () => {throw failed('execution_failed');}),
+    {code:'execution_failed'});
+  assert.equal(config.snapshot.permission,'default');
+  await assert.rejects(config.select('permission','plan',async () => {throw failed('outcome_unknown');}),
+    {code:'outcome_unknown'});
+  config.apply({availableCommands:[{name:'help'}]});
+  assert.equal(config.snapshot.permission,undefined);
+  config.apply({currentModeId:'plan'});
+  assert.equal(config.snapshot.permission,'plan');
+  await assert.rejects(config.select('permission','default',async () => {
+    config.apply({currentModeId:'auto'});
+    throw failed('outcome_unknown');
+  }), {code:'outcome_unknown'});
+  config.apply({availableCommands:[{name:'review'}]});
+  assert.equal(config.snapshot.permission,'auto');
 });

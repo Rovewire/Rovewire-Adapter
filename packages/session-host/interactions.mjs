@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { summary } from '@rovewire-labs/common/manifest';
+import { limits, summary } from '@rovewire-labs/common/manifest';
 import { fits, Rejection } from '@rovewire-labs/common/session-exchange';
 import { identifier } from './controls.mjs';
 
@@ -78,6 +78,7 @@ function approval(card, input) {
 // no remembered decisions here. The agent interprets its own option IDs.
 export class Interactions {
   #pending = new Map();
+  #cardBytes = 0;
   constructor(window, changed) {
     this.window = window;
     this.changed = changed;
@@ -88,7 +89,8 @@ export class Interactions {
 
   offer({signal, ...input}) {
     if (signal?.aborted) return Promise.resolve(null);
-    if (this.#pending.size >= 16 || !fits(input, 32768)) throw new Rejection('backpressure');
+    if (this.#pending.size >= limits.pending_count) throw new Rejection('backpressure');
+    if (!fits(input, limits.pending_bytes)) throw new Rejection('payload_too_large');
     const id = randomUUID();
     const card = {
       interaction_id:id, revision:randomUUID(), state:'open', is_blocking:true, scope:'once',
@@ -97,15 +99,21 @@ export class Interactions {
     };
     const parse = input.kind === 'question' ? question(card, input) : input.kind === 'approval'
       ? approval(card, input) : reject();
-    if (Buffer.byteLength(JSON.stringify(card)) > 32768) throw new Rejection('payload_too_large');
+    // The wire budget covers the whole pending array. A large edit preview
+    // may use spare space, but every prompt and every option must fit intact.
+    const bytes = Buffer.byteLength(JSON.stringify(card));
+    if (bytes + 2 > limits.pending_bytes) throw new Rejection('payload_too_large');
+    if (this.#cardBytes + bytes + 2 + this.#pending.size > limits.pending_bytes)
+      throw new Rejection('backpressure');
     const {promise, resolve} = Promise.withResolvers();
-    const item = {card, parse, resolve};
+    const item = {card, parse, resolve, bytes};
     if (signal) {
       const withdraw = () => this.#finish(item, null, 'withdrawn');
       signal.addEventListener('abort', withdraw, {once:true});
       item.detach = () => signal.removeEventListener('abort', withdraw);
     }
     this.#pending.set(id, item);
+    this.#cardBytes += bytes;
     this.window.event(id, 'interaction.changed', this.summary);
     this.changed();
     return promise;
@@ -131,6 +139,7 @@ export class Interactions {
   #finish(item, value, reason) {
     const id = item.card.interaction_id;
     if (!this.#pending.delete(id)) return;
+    this.#cardBytes -= item.bytes;
     item.detach?.();
     this.window.event(id, 'interaction.closed', { interaction_id:id, reason });
     item.resolve(value);

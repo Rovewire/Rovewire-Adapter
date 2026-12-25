@@ -3,7 +3,7 @@ import { getEventListeners } from 'node:events';
 import test from 'node:test';
 import { responses } from '@rovewire-labs/common/contract-data';
 import { TurnWindow } from '@rovewire-labs/common/live-window';
-import { valid } from '@rovewire-labs/common/manifest';
+import { limits, valid } from '@rovewire-labs/common/manifest';
 import { TurnEvents } from '../acp-events.mjs';
 import { respond } from '../acp-interactions.mjs';
 import { Interactions } from '../interactions.mjs';
@@ -159,6 +159,95 @@ test('only unique explicit one-time meanings create shortcuts and every raw opti
 const approval = signal => ({ kind:'approval', title:'Apply?', signal, options:[
   { id:'once', label:'Apply once', kind:'allow_once' }, { id:'deny', label:'Reject', kind:'reject_once' },
 ] });
+
+test('an edit approval shows each file body once, preserves context and relays the chosen native ID', async () => {
+  const { pending, ask, prepare } = fixture();
+  const oldText = 'old\n' + 'a'.repeat(9216), newText = 'new\n' + 'b'.repeat(9216);
+  const rawInput = { path:'file.txt', old_string:oldText, new_string:newText, replace_all:false,
+    _meta:{ internal:'private' } };
+  const toolCall = {toolCallId:'edit', title:'Apply this change?', rawInput, content:[
+    {type:'content', content:{type:'text',text:'Review the full file.'}},
+    {type:'diff', path:'file.txt', oldText, newText},
+  ]};
+  const options = [
+    {optionId:'allow:one',name:'Apply once',kind:'allow_once'},
+    {optionId:'allow:file',name:'Always for this file',kind:'allow_always'},
+    {optionId:'reject',name:'Reject this edit',kind:'reject_once'},
+  ];
+  const reply = respond('session/request_permission', {toolCall,options}, new TurnEvents(assert.fail), ask);
+  const [card] = pending.cards;
+  assert.ok(valid(responses.$defs.Interaction, card, responses));
+  assert.equal(card.prompt, [
+    toolCall.title, 'Review the full file.',
+    JSON.stringify({path:'file.txt',old_string:'[see Before]',new_string:'[see After]',replace_all:false}),
+    'file.txt', 'Before', oldText, 'After', newText,
+  ].join('\n'));
+  assert.equal(rawInput.old_string, oldText);
+  assert.deepEqual(card.choices, options.map(o => ({id:o.optionId,label:o.name})));
+  prepare(card, {value:'allow:file'})();
+  assert.deepEqual(await reply, {outcome:{outcome:'selected',optionId:'allow:file'}});
+});
+
+test('nonidentical arguments and previews stay intact even when their combined size exceeds 32 KiB', async () => {
+  const { pending, ask, prepare } = fixture();
+  const oldText = 'a'.repeat(10000), newText = 'b'.repeat(10000);
+  const rawInput = {oldText, newText:newText + ' '};
+  const toolCall = {toolCallId:'edit', title:'Edit?', rawInput,
+    content:[{type:'diff', path:'file.txt', oldText, newText}]};
+  const options = [{optionId:'native/yes',name:'Apply exactly as shown',kind:'allow_once'}];
+  const reply = respond('session/request_permission', {toolCall,options}, new TurnEvents(assert.fail), ask);
+  const [card] = pending.cards;
+  assert.equal(card.prompt, ['Edit?',JSON.stringify(rawInput),'file.txt','Before',oldText,'After',newText].join('\n'));
+  assert.deepEqual(card.choices,[{id:'native/yes',label:'Apply exactly as shown'}]);
+  prepare(card,{decision:'cancel'})();
+  assert.deepEqual(await reply,{outcome:{outcome:'cancelled'}});
+});
+
+test('a native message containing JSON and preview headings is never treated as a structured edit', async () => {
+  const { pending, ask, prepare } = fixture();
+  const rawInput = {oldText:'original',newText:'replacement'};
+  const title = JSON.stringify(rawInput);
+  const message = 'Example\n' + title + '\nBefore\noriginal\nAfter\nreplacement';
+  const toolCall = {toolCallId:'explain',title,rawInput,
+    content:[{type:'content',content:{type:'text',text:message}}]};
+  const options = [{optionId:'yes',name:'Proceed',kind:'allow_once'}];
+  const reply = respond('session/request_permission',{toolCall,options},new TurnEvents(assert.fail),ask);
+  const [card] = pending.cards;
+  assert.equal(card.prompt, title + '\n' + message);
+  prepare(card,{value:'yes'})();
+  assert.equal((await reply).outcome.optionId,'yes');
+});
+
+test('the pending array shares a byte budget and releases space on withdrawal or response', async () => {
+  const { pending, ask, prepare } = fixture();
+  const controller = new AbortController();
+  const large = { ...approval(), description:'文'.repeat(Math.floor(limits.pending_bytes / 5)) };
+  const first = ask({ ...large, signal:controller.signal });
+  const second = ask(approval());
+  const [, small] = pending.cards;
+  assert.throws(() => ask(large), {message:'backpressure'});
+  assert.equal(pending.cards.length,2);
+  controller.abort();
+  assert.equal(await first,null);
+  const third = ask(large);
+  assert.equal(pending.cards[0], small);
+  prepare(pending.cards[1],{value:'once'})();
+  assert.equal(await third,'once');
+  const fourth = ask(large);
+  assert.throws(() => ask({...approval(),description:'"'.repeat(limits.pending_bytes / 2)}),
+    {message:'payload_too_large'});
+  assert.equal(pending.cards.length,2);
+  pending.close();
+  assert.deepEqual(await Promise.all([second,fourth]),[null,null]);
+});
+
+test('many small approvals still respect the pending count independently of their byte size', async () => {
+  const { pending, ask } = fixture();
+  const offers = Array.from({length:limits.pending_count}, () => ask(approval()));
+  assert.throws(() => ask(approval()), {message:'backpressure'});
+  pending.close();
+  assert.ok((await Promise.all(offers)).every(value => value === null));
+});
 
 test('native withdrawal retires only its own card and invalidates late and prepared responses', async () => {
   const { pending, ask, changes, frames, prepare } = fixture();

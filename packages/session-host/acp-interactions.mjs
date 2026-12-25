@@ -13,6 +13,36 @@ async function approval(input, ask) {
   return id;
 }
 
+// An edit can include the same file bodies in its arguments and in the
+// formatted diff. Only fold an exact match in the already-sanitized view.
+// Keep the readable preview, any additional arguments and all native text.
+function approvalDetails(events, tool) {
+  const details = events.approvalDetails(tool);
+  const { description } = details;
+  const input = tool.rawInput;
+  const diff = Array.isArray(tool.content) && tool.content.findLast(part => part?.type === 'diff');
+  if (!input || typeof input !== 'object' || typeof diff?.oldText !== 'string' ||
+      typeof diff.newText !== 'string' || !description) return details;
+  const preview = '\nBefore\n' + diff.oldText + '\nAfter\n' + diff.newText;
+  if (!description.endsWith(preview)) return details;
+  for (const [before, after] of [['oldText','newText'], ['oldString','newString'],
+    ['old_text','new_text'], ['old_string','new_string']]) {
+    if (input[before] !== diff.oldText || input[after] !== diff.newText) continue;
+    // Match only a whole, projected argument record. Never serialize raw
+    // metadata into the card or rewrite JSON embedded in a message or diff.
+    const lines = description.slice(0, -preview.length).split('\n');
+    const index = lines.findLastIndex(line => line.startsWith('{') && line.endsWith('}'));
+    if (index < 0) return details;
+    try {
+      const args = JSON.parse(lines[index]);
+      if (args[before] !== diff.oldText || args[after] !== diff.newText) return details;
+      lines[index] = JSON.stringify({ ...args, [before]:'[see Before]', [after]:'[see After]' });
+    } catch { return details; }
+    return { ...details, description:lines.join('\n') + preview };
+  }
+  return details;
+}
+
 async function answers(input, ask) {
   const { questions } = input;
   if (!questions.length) invalidParams();
@@ -126,7 +156,7 @@ export async function respond(method, params, events, ask) {
   if (method === 'session/request_permission') {
     if (!params.toolCall || !Array.isArray(params.options)) invalidParams();
     const optionId = await approval({
-      ...events.approvalDetails(params.toolCall),
+      ...approvalDetails(events, params.toolCall),
       options:params.options.map(o => ({ id:o.optionId, label:o.name, kind:o.kind })),
     }, ask);
     return optionId === null ? cancelled() : { outcome:{ outcome:'selected', optionId } };

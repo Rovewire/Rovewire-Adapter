@@ -275,7 +275,13 @@ const bursts = String.raw`
         {id,result:{sessionId:'active',...modes('default')}},
         mode('default'), update('config_option_update',modes('auto')), mode('plan'));
     } else if (method === 'session/set_config_option') {
-      send({id,result:modes(params.value)}, update('config_option_update',modes('default')));
+      if (params.value === 'default') {
+        send({id,result:{}}, update('available_commands_update',{availableCommands:[{name:'review'}]}));
+      } else if (params.value === 'plan') {
+        const choices = modes('auto');
+        choices.configOptions[0].options = choices.configOptions[0].options.filter(o => o.value !== 'plan');
+        send({id,result:choices});
+      } else send({id,result:modes(params.value)}, update('config_option_update',modes('default')));
     } else if (method === 'session/prompt') {
       prompt=id;
       send(question(id), question(String(id)), cancel('absent'), cancel(id), cancel(id));
@@ -296,6 +302,23 @@ test('setup and selection use the last applicable frame in a single stdout write
   assert.equal(config.commands[0].id, 'help');
   await assert.rejects(driver.select('permission','auto'), {code:'execution_failed'});
   assert.deepEqual(changes.map(e => e.config.permission), ['default']);
+});
+
+test('a command notification cannot resurrect an unconfirmed preset, but a fresh native picker can', timed, async t => {
+  const changes = [], commands = Promise.withResolvers();
+  const driver = await client(t, 'ordered', { args:['-e',bursts], onEvent:({config}) => {
+    changes.push(config);
+    if (config.commands?.[0].id === 'review') commands.resolve();
+  } });
+  assert.equal((await driver.open()).config.permission, 'plan');
+  await assert.rejects(driver.select('permission','default'), error =>
+    error.code === 'outcome_unknown' && !error.currentObserved);
+  await commands.promise;
+  assert.ok(changes.every(c => c.permission === undefined));
+  assert.deepEqual(changes.at(-1).permissions.map(o => o.id), ['default','plan','auto']);
+  await assert.rejects(driver.select('permission','plan'), {code:'outcome_unknown',currentObserved:true});
+  assert.equal(changes.at(-1).permission, 'auto');
+  assert.deepEqual(changes.at(-1).permissions.map(o => o.id), ['default','auto']);
 });
 
 test('read replay observes post-response settings without creating a live interaction', timed, async t => {
