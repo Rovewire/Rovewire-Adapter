@@ -413,3 +413,19 @@ test('Kimi compaction distinguishes a rejected command from an unconfirmed exit'
   await next.list().catch(() => {});
   await rejected;
 });
+
+test('an image-only user turn separates anonymous answers without replaying bytes', timed, async t => {
+  const driver = await client(t,'image-boundary');
+  const {history} = await driver.open({id:'source',replay:true,readOnly:true});
+  assert.deepEqual(history.slice(-2),[{role:'assistant',text:'before'},{role:'assistant',text:'after'}]);
+});
+
+test('Kimi marks the model stream separately from local status notices for replay', timed, async t => {
+  const events = [];
+  const driver = await client(t,'normal',{onEvent:event=>events.push(event)});
+  await driver.open();
+  await driver.prompt({text:'notice'});
+  assert.deepEqual(events.filter(e=>e.type==='text'),[
+    {type:'text',text:'Retrying'},{type:'text',text:'reply',tagged:true},
+  ]);
+});

@@ -1834,3 +1834,49 @@ for (const success of [true,false]) {
     assert.equal(r.native.prompts.length,2);
   });
 }
+
+for (const scenario of ['notice','limit','first-block']) {
+  test('imported answers compare the complete native stream after ' + scenario, async t => {
+    const r = rig(t,'kimi-code','2.11.0');
+    r.native.capabilities.readOnlyReplay = true;
+    const user = {role:'user',text:'original'};
+    const external = {cwd:r.root, title:'Local',config, history:[user]};
+    r.native.sessions.set('local',external);
+    await r.host.inventory();
+    const [item] = (await r.send('catalog.list')).sessions;
+    const s = await r.bind(item);
+    const {turn} = await s.begin('again');
+    const answer = scenario === 'notice' ? 'answer 🧪' : 'A'.repeat(400*1024) + 'final';
+    const chunk = (text, tagged) => turn.emit({type:'text',text,tagged});
+    if (scenario === 'notice') {
+      chunk('retrying');
+      chunk(answer.slice(0,-1),true);
+      chunk('second notice');
+      chunk(answer.slice(-1),true);
+    } else if (scenario === 'limit') {
+      chunk(answer.slice(0,10));
+      chunk(answer.slice(10));
+    } else chunk(answer);
+    turn.finish();
+    const before = await s.settled();
+    const visible = JSON.stringify(before.records);
+    if (scenario === 'notice') assert.match(visible,/retrying/);
+    else {
+      assert.match(visible,/window_limit/);
+      assert.doesNotMatch(visible,/final/);
+    }
+    assert.doesNotMatch(visible,/digest|tagged/);
+    await r.restart();
+    const request = {role:'user',text:'again'};
+    external.history = [user,request,{role:'assistant',text:answer.slice(0,-1)+'X'}];
+    await r.host.inventory();
+    await r.send('session.bind',{native_handle:item.native_handle,mode:'read'},{error:'history_unavailable'});
+    external.history = [user,request,{role:'assistant',text:answer.slice(0,2)},
+      {role:'assistant',text:answer.slice(2)},user];
+    await r.host.inventory();
+    const again = await r.bind(item,'read');
+    const delta = await again.history(before.checkpoint);
+    assert.deepEqual(delta.records.map(e=>e.payload.blocks[0].text),['original']);
+    assert.equal(r.native.prompts.length,1);
+  });
+}

@@ -142,7 +142,7 @@ export class TurnEvents {
     }
   }
 
-  update(update) {
+  update(update, tagged = false) {
     switch (update.sessionUpdate) {
       case 'agent_message_chunk':
       case 'agent_message_delta':
@@ -150,7 +150,7 @@ export class TurnEvents {
       case 'agent_thought_delta': {
         const text = messageText(update);
         const type = update.sessionUpdate.startsWith('agent_message_') ? 'text' : 'reasoning';
-        if (text) this.emit({ type, text });
+        if (text) this.emit({ type, text, ...(tagged && type === 'text' && {tagged}) });
         break;
       }
       case 'tool_call':

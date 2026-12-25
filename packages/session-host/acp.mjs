@@ -62,7 +62,11 @@ class Replay {
       ['agent_message_chunk','agent_message_delta'].includes(update.sessionUpdate) ? 'assistant' : undefined;
     if (!role) return;
     const text = messageText(update);
-    if (!text) return;
+    if (!text) {
+      // An image-only prompt can separate two otherwise anonymous replies.
+      if (role === 'user' && this.items.at(-1)?.role === 'assistant') this.#id = Symbol();
+      return;
+    }
     const last = this.items.at(-1);
     const same = last?.role === role && this.#id === update.messageId;
     this.#size += Buffer.byteLength(text);
@@ -184,7 +188,11 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
       onEvent({ type:'config', config:config.snapshot });
     } else if (update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
       onEvent({type:'title', title:update.title});
-    } else turn?.events.update(turn.compaction?.receive(update) ?? update);
+    } else if (turn) {
+      // In Kimi 2.11.0 model deltas carry an ID, unlike retry notices.
+      const tagged = agent === 'kimi-code' && version === '2.11.0' && stringId(update.messageId);
+      turn.events.update(turn.compaction?.receive(update) ?? update, tagged);
+    }
   }
 
   async function onRequest(method, params, { signal:requestSignal }) {

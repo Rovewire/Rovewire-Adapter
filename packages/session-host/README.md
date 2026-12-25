@@ -84,9 +84,13 @@ Kimi starts with project watching disabled unless the user set
 - To see later messages from the original client, release the session,
   refresh the agent's session list and open the imported session again.
   The adapter compares the stored text with native history before appending
-  new messages. If a previous message changed or disappeared, it returns
-  `history_unavailable` and preserves the existing records. Reload the
-  conversation before sending a message if its revision changed.
+  new messages. If an earlier message changed or disappeared, it returns
+  `history_unavailable` and preserves the existing records. Local command
+  output stays visible even if the agent leaves it out of its transcript.
+  After a confirmed Kimi compaction, earlier assistant replies can also
+  disappear from native replay. The adapter retains the original replies
+  and checks every user message, every remaining reply and all later turns.
+  Reload the conversation before sending a message if its revision changed.
 
 ## Development checks
 

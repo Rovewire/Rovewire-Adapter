@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { alias, Rejection } from '@rovewire-labs/common/session-exchange';
@@ -186,35 +186,48 @@ const unavailable = () => { throw new Rejection('history_unavailable'); };
 // identifier: identical requests and answers can legitimately occur twice.
 function prefix(journal, session, messages) {
   let page;
-  let localTurn = false;
+  let turn;
   let index = 0, sequence = 0;
+
+  function matchAnswer(expected) {
+    // Confirmed compaction may omit an earlier assistant reply. Any
+    // retained text and all later replies must still match in full.
+    if (sequence <= session.compactedThrough && messages[index]?.role !== 'assistant') return;
+    const hash = expected.digest && createHash('sha256');
+    let length = 0;
+    while (length < expected.length && messages[index]?.role === 'assistant') {
+      const {text} = messages[index++];
+      if (hash) hash.update(text, 'utf16le');
+      else if (!expected.startsWith(text, length)) unavailable();
+      length += text.length;
+    }
+    if (length !== expected.length || (hash && hash.digest('hex') !== expected.digest)) unavailable();
+  }
+
   do {
     page = journal.history(session, {view_id:session.id, checkpoint:page?.checkpoint});
     for (const {kind, payload} of page.records) {
       sequence++;
       if (kind === 'turn.changed') {
-        // Only a known non-admission or an ephemeral native command may
-        // lack a counterpart. A failed terminal status alone is insufficient.
-        localTurn = payload.status === 'running' &&
-          journal.find('local-turn', session.id, payload.turn_id)?.local === true;
+        if (payload.status === 'running') turn = journal.find('local-turn', session.id, payload.turn_id);
+        else {
+          // Check the full stream even if the entire answer exceeded the
+          // display budget and there was no message.committed event.
+          if (turn?.digest) matchAnswer(turn);
+          turn = undefined;
+        }
         continue;
       }
-      if (localTurn || kind !== 'message.committed') continue;
+      if (turn?.local || kind !== 'message.committed') continue;
+      if (turn?.digest && payload.role === 'assistant') continue;
       const text = payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
       if (!text) continue;
-      // Kimi's confirmed compaction can drop earlier answers from ACP
-      // replay while retaining every user input. Never drop a local record,
-      // overlook a changed reply or relax checks beyond that boundary.
-      if (sequence <= session.compactedThrough && payload.role === 'assistant' &&
-          messages[index]?.role !== 'assistant') continue;
-      const item = messages[index++];
-      if (item?.role !== payload.role) unavailable();
-      // Native assistant text may be split around tool calls. User message
-      // boundaries must stay exact even if two prompts have the same text.
-      let matched = item.text;
-      while (payload.role === 'assistant' && matched.length < text.length &&
-          messages[index]?.role === 'assistant') matched += messages[index++].text;
-      if (matched !== text) unavailable();
+      if (payload.role === 'assistant') matchAnswer(text);
+      else {
+        // User message boundaries stay exact, even for repeated prompts.
+        const item = messages[index++];
+        if (item?.role !== payload.role || item.text !== text) unavailable();
+      }
     }
   } while (page.has_more);
   return index;
@@ -226,7 +239,6 @@ export function appendNativeHistory(journal, session, history) {
   const messages = [];
   for (const item of history) {
     if (!['user','assistant'].includes(item?.role) || typeof item.text !== 'string') unavailable();
-    if (Buffer.byteLength(item.text) > 384 * 1024) throw new Rejection('payload_too_large');
     if (item.role === 'user' && identifier(item.guide) &&
         journal.find('zcode-guide', session.id, item.guide)?.guided === true) continue;
     if (item.text) messages.push(item);
@@ -234,6 +246,7 @@ export function appendNativeHistory(journal, session, history) {
   const start = session.sequence ? prefix(journal, session, messages) : 0;
   for (let i = start; i < messages.length; i++) {
     const item = messages[i];
+    if (Buffer.byteLength(item.text) > 384 * 1024) throw new Rejection('payload_too_large');
     journal.message(session, item.role, item.text);
   }
 }

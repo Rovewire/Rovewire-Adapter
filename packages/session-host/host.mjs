@@ -512,7 +512,8 @@ export class Host {
     if (!this.#pool.get(s.id) && s.native && !this.#flags.resume && !this.#flags.load)
       fault('history_unavailable');
     const attempt = randomUUID(), turn = randomUUID();
-    const run = new Turn({peer, attempt, turn, root:s.root, changed:() => this.#notify(s.id)});
+    const run = new Turn({peer, attempt, turn, root:s.root, nativeHistory:s.nativeHistory,
+      changed:() => this.#notify(s.id)});
     run.compact = nativeCompact ||
       kimiBuiltin(this.install.agent, this.install.version, s.config, input.text) === 'compact';
     const ids = {attempt_id:attempt, turn_id:turn, client_message_id:x.body.client_message_id};
@@ -591,15 +592,10 @@ export class Host {
     }
     try {
       const changed = this.#journal.atomic(() => {
-        if (s.nativeHistory) {
-          // Native control replies stay visible locally even when the agent
-          // stores no conversation messages for that command.
-          const rejected = !dispatched && (outcome === 'failed' || outcome === 'interrupted');
-          if (rejected || replay === 'local' || replay === 'compacted')
-            this.#journal.remember({local:true}, 'local-turn', s.id, run.window.turn);
-          if (replay === 'compacted' && outcome === 'completed') s.compactedThrough = s.sequence;
-        }
-        return run.settle(this.#journal, s, outcome, gap);
+        // Local replies stay visible even when the agent stores no messages.
+        const rejected = !dispatched && (outcome === 'failed' || outcome === 'interrupted');
+        if (s.nativeHistory && replay === 'compacted' && outcome === 'completed') s.compactedThrough = s.sequence;
+        return run.settle(this.#journal, s, outcome, gap, rejected || replay === 'local' || replay === 'compacted');
       });
       if (changed) this.#observe({changes:true});
     } catch {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { TurnWindow } from '@rovewire-labs/common/live-window';
 import { textBlocks } from '@rovewire-labs/common/journal';
 import { alias, Rejection, toolArguments } from '@rovewire-labs/common/session-exchange';
@@ -42,6 +43,7 @@ export class Turn {
   #parts = [];
   #bytes = 0;
   #truncated = false;
+  #replay;
   #tools = new Map();
   #order = 0;
   #split = false;
@@ -51,7 +53,8 @@ export class Turn {
   #closed = false;
   abort = new AbortController();
 
-  constructor({peer, attempt, turn, root, changed}) {
+  constructor({peer, attempt, turn, root, changed, nativeHistory}) {
+    if (nativeHistory) this.#replay = { length:0 };
     this.peer = peer;
     this.window = new TurnWindow(attempt, turn);
     this.interactions = new Interactions(this.window, changed);
@@ -66,12 +69,29 @@ export class Turn {
 
   get plan() { return this.#plan; }
 
+  // Hash only imported answers. A bounded display can omit entire chunks.
+  // Preserve JS code units across deltas, even a split surrogate pair.
+  #track(text, tagged = false) {
+    const r = this.#replay;
+    if (!r) return;
+    if (r.length && r.tagged !== tagged) r.mixed = true;
+    if (!tagged && r.tagged) return;
+    if (!r.hash || r.tagged !== tagged) {
+      r.tagged = tagged;
+      r.hash = createHash('sha256');
+      r.length = 0;
+    }
+    r.hash.update(text, 'utf16le');
+    r.length += text.length;
+  }
+
   event(update) {
     if (this.#closed) return;
     const w = this.window;
     const {type, text} = update;
     if (type === 'text' || type === 'reasoning') {
       if (typeof text !== 'string' || !text) return;
+      if (type === 'text') this.#track(text, update.tagged);
       const last = this.#parts.at(-1);
       const append = !this.#split && last?.kind === type;
       const id = append ? last.id : this.#parts.length
@@ -121,7 +141,7 @@ export class Turn {
     }
   }
 
-  settle(journal, session, outcome, gap) {
+  settle(journal, session, outcome, gap, local = false) {
     const turn = this.window.turn;
     const baseline = this.window.baseline();
     // Keep each final tool snapshot once. Arguments and outputs were bounded
@@ -155,6 +175,11 @@ export class Turn {
         code:gap ?? 'window_limit', path:'/assistant', disposition:gap ? 'not_recorded' : 'truncated',
         required:false, recoverable:gap !== 'provider_ineligible',
       });
+    }
+    const r = this.#replay;
+    if (r && local) journal.remember({local:true}, 'local-turn', session.id, turn);
+    else if (r?.length && (r.mixed || this.#truncated)) {
+      journal.remember({length:r.length, digest:r.hash.digest('hex')}, 'local-turn', session.id, turn);
     }
     journal.end(session, outcome);
     return !!changes;

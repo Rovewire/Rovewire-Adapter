@@ -80,6 +80,10 @@ function handlePrompt(blocks) {
     chunk('Compaction cancelled.', 'foreign');
     update('agent_message_chunk', {messageId:'model', content:{type:'text',text:'Compaction cancelled.'}});
     update('session_info_update', {title:'past prompt reply'});
+  } else if (text === 'notice') {
+    chunk('Retrying');
+    update('agent_message_chunk', {messageId:'model',content:{type:'text',text:'reply'}});
+    done();
   } else if (text === 'interact' || text === 'cancel') {
     update('tool_call', { toolCallId:'read', status:'pending', title:'Read file', rawInput:{ path:'sample' } });
     update('tool_call_update', { toolCallId:'read', status:'in_progress' });
@@ -197,6 +201,11 @@ for await (const line of createInterface({ input:process.stdin })) {
           update('agent_message_chunk', { messageId, content:{ type:'text', text } });
         }
         update('tool_call', { toolCallId:'past', status:'completed' });
+        if (scenario === 'image-boundary') {
+          chunk('before');
+          update('user_message_chunk', {content:{type:'image',mimeType:'image/png',data:'YWJj'}});
+          chunk('after');
+        }
       }
       const mode = method === 'session/resume' ? 'auto' : method === 'session/load' ? 'plan' : 'default';
       reply(id, { ...(method === 'session/new' || method === 'session/fork' ? {sessionId} : {}),
