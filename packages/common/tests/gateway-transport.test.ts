@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { getEventListeners, once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -6,6 +8,7 @@ import {
   createGatewayTransport,
   dshSubmissionScope,
   isGatewayError,
+  type GatewayStreams,
   type GatewayTransportOptions,
 } from '@rovewire-labs/common/gateway-transport';
 import {
@@ -138,6 +141,203 @@ test('a failed connect against a pipe-holding descendant returns boundedly inste
 const describe = {
   op: 'host.describe', request_id: 'aa112233-4455-4677-8899-aabbccddeeff', body: {}, target: {},
 };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((accept, decline) => {
+    resolve = accept;
+    reject = decline;
+  });
+  return { promise, resolve, reject };
+}
+
+async function deliverLateStream(opening: { resolve(streams: GatewayStreams): void }): Promise<void> {
+  const readable = new PassThrough();
+  const writable = new PassThrough();
+  const closed = Promise.all([once(readable, 'close'), once(writable, 'close')]);
+  opening.resolve({ readable, writable });
+  await closed;
+  assert.equal(writable.writableEnded, false);
+  assert.equal(writable.readableLength, 0);
+}
+
+test('attached Hello times out during open without waiting for detach or writing to a late stream', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const opening = deferred<GatewayStreams>();
+  const detaching = deferred<void>();
+  const dispose = t.mock.fn(() => detaching.promise);
+  const transport = createGatewayTransport({
+    attach: { open: () => opening.promise, dispose },
+    connectTimeoutMs: 30,
+    shutdownTimeoutMs: 7,
+  });
+  const { signal } = new AbortController();
+  const failed = assert.rejects(transport.connect({ signal }), { code: 'timeout' });
+  t.mock.timers.tick(30);
+  await failed;
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+  assert.equal(transport.state, 'disconnected');
+  assert.equal(dispose.mock.callCount(), 1);
+
+  const closed = transport.close();
+  t.mock.timers.tick(7);
+  await closed;
+  detaching.reject(new Error('late detach failure'));
+  await deliverLateStream(opening);
+  assert.equal(dispose.mock.callCount(), 1);
+  assert.equal(transport.state, 'closed');
+});
+
+test('an attached request spends one budget on Hello, opening the RPC stream and reading its reply', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const core = new FakeCore();
+  const attach = createAttachedGateway(core);
+  const hello = await attach.open();
+  const negotiating = deferred<GatewayStreams>();
+  const requested = deferred<void>();
+  const opening = deferred<GatewayStreams>();
+  attach.open = () => {
+    if (!core.connections) return negotiating.promise;
+    requested.resolve();
+    return opening.promise;
+  };
+  const transport = attachTransport(core, { attach, requestTimeoutMs: 50 });
+  t.after(() => transport.close());
+  const { signal } = new AbortController();
+  const failed = assert.rejects(transport.hostExchange(describe, { signal }), { code: 'timeout' });
+  t.mock.timers.tick(17);
+  negotiating.resolve(hello);
+  await requested.promise;
+  t.mock.timers.tick(21);
+  const readable = new PassThrough();
+  const writable = new PassThrough();
+  const written = once(writable, 'data');
+  opening.resolve({ readable, writable });
+  await written;
+  t.mock.timers.tick(11);
+  assert.equal(readable.destroyed, false);
+  t.mock.timers.tick(1);
+  await failed;
+  assert.equal(readable.destroyed, true);
+  assert.equal(writable.destroyed, true);
+  assert.equal(getEventListeners(signal, 'abort').length, 0);
+  assert.equal(transport.running, true);
+  assert.equal(core.detached, 0);
+});
+
+test('aborting an attached RPC while opening frees its slot and prevents a late write', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const core = new FakeCore();
+  const attach = createAttachedGateway(core);
+  const transport = attachTransport(core, { attach, maxPendingCalls: 1 });
+  t.after(() => transport.close());
+  const linkedSession = await transport.connect();
+  const opening = deferred<GatewayStreams>();
+  const open = t.mock.fn(() => opening.promise);
+  attach.open = open;
+  const controller = new AbortController();
+  const options = { signal: controller.signal, linkedSession };
+  const failed = assert.rejects(transport.hostExchange(describe, options), { code: 'aborted' });
+  assert.equal(open.mock.callCount(), 1);
+  controller.abort();
+  await failed;
+  await assert.rejects(transport.hostExchange(describe, options), { code: 'aborted' });
+  assert.equal(open.mock.callCount(), 1);
+  await deliverLateStream(opening);
+  assert.equal(transport.session, linkedSession);
+  assert.equal(core.detached, 0);
+});
+
+test('an overdue attached open cannot send a request before the timer callback runs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const core = new FakeCore();
+  const attach = createAttachedGateway(core);
+  const transport = attachTransport(core, { attach });
+  t.after(() => transport.close());
+  const linkedSession = await transport.connect();
+  const opening = deferred<GatewayStreams>();
+  attach.open = () => opening.promise;
+  const failed = assert.rejects(transport.hostExchange(describe, { linkedSession, timeoutMs: 8 }), { code: 'timeout' });
+  // Advance the clock without dispatching timers, as after a busy event loop.
+  t.mock.timers.setTime(Date.now() + 8);
+  await deliverLateStream(opening);
+  await failed;
+  assert.equal(transport.session, linkedSession);
+});
+
+test('an attached Hello waiter may abort or time out independently of the negotiating caller', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const core = new FakeCore();
+  const opening = deferred<GatewayStreams>();
+  const open = t.mock.fn(() => opening.promise);
+  const transport = attachTransport(core, { attach: { open } });
+  t.after(() => transport.close());
+  const first = transport.connect();
+  const controller = new AbortController();
+  const cancelled = assert.rejects(transport.connect({ signal: controller.signal }), { code: 'aborted' });
+  const short = assert.rejects(transport.hostExchange(describe, { timeoutMs: 5 }), { code: 'timeout' });
+  controller.abort();
+  t.mock.timers.tick(5);
+  await Promise.all([cancelled, short]);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.equal(transport.state, 'connecting');
+  opening.resolve(await createAttachedGateway(core).open());
+  assert.equal(await first, transport.session);
+  assert.equal(open.mock.callCount(), 1);
+  assert.deepEqual(core.calls.map(call => call.method), ['hello']);
+});
+
+test('disconnect during an attached Hello permits immediate reconnect and discards the old stream', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const core = new FakeCore();
+  const opening = deferred<GatewayStreams>();
+  const attach = { open: () => opening.promise };
+  const transport = attachTransport(core, { attach });
+  t.after(() => transport.close());
+  const cancelled = assert.rejects(transport.connect(), { code: 'disconnected' });
+  await transport.disconnect();
+  attach.open = createAttachedGateway(core).open;
+  const session = await transport.connect();
+  await cancelled;
+  await deliverLateStream(opening);
+  assert.equal(transport.session, session);
+  assert.equal(core.connections, 1);
+});
+
+test('disconnect cancels attached reads and opens, bounds detach and allows a fresh Hello', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const core = new FakeCore();
+  const attach = createAttachedGateway(core);
+  const transport = attachTransport(core, { attach, shutdownTimeoutMs: 20 });
+  t.after(() => transport.close());
+  const linkedSession = await transport.connect();
+  const readable = new PassThrough();
+  const writable = new PassThrough();
+  const written = once(writable, 'data');
+  attach.open = async () => ({ readable, writable });
+  const reading = assert.rejects(transport.hostExchange(describe, { linkedSession }), { code: 'disconnected' });
+  await written;
+
+  const opening = deferred<GatewayStreams>();
+  const detaching = deferred<void>();
+  attach.open = () => opening.promise;
+  attach.dispose = () => detaching.promise;
+  const waiting = assert.rejects(transport.hostExchange(describe, { linkedSession }), { code: 'disconnected' });
+  const disconnected = transport.disconnect();
+  await Promise.all([reading, waiting]);
+  assert.equal(readable.destroyed, true);
+  const short = assert.rejects(transport.connect({ timeoutMs: 4 }), { code: 'timeout' });
+  t.mock.timers.tick(4);
+  await short;
+  t.mock.timers.tick(16);
+  await disconnected;
+  opening.reject(new Error('late open failure'));
+  detaching.reject(new Error('late detach failure'));
+  Object.assign(attach, createAttachedGateway(core));
+  assert.notEqual(await transport.connect(), linkedSession);
+  assert.equal(core.connections, 2);
+});
 
 test('R3 rejects a mismatched response and never retries a lost call on another method', async t => {
   const core = new FakeCore();
