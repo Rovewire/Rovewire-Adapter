@@ -32,9 +32,12 @@ A native process starts when a session needs it or the user requests history
 discovery. Each adapter allows up to two native processes, including an
 in-flight listing. It keeps at most one idle resumable session warm for a
 minute. A native process with an unanswered background question keeps its
-slot until the question closes or the session is released. An explicit release waits for process exit. Reopening reads the
-native state again. A connection loss with an uncertain outcome never
-causes an automatic prompt or selection retry.
+slot until the question closes or the session is released. An explicit
+release waits up to seven seconds for confirmation of process exit.
+If the adapter reports `release_pending`, the slot stays reserved until
+the process exits. Reopening reads the native state again. A connection
+loss with an uncertain outcome never causes an automatic prompt or
+selection retry.
 
 A Windows installation or project can be selected on a reachable network
 share. Select a folder below the share root. The state database and connection
@@ -60,6 +63,9 @@ session to load changed project settings.
 - `mode.list` and `mode.select` carry execution modes when the agent exposes
   them separately. Permission profiles use `permission.list` and
   `permission.select`. Keep opaque identifiers intact, including slashes.
+  With Cline 3.0.77, choose Plan or Act before the first prompt. The
+  execution mode becomes read-only when the task starts or reloads.
+  Approval settings remain independent.
 - Respond to an approval with the original option ID. A preset is interpreted
   by the agent. Rovewire never evaluates the tool against a local policy.
   Expired or changed questions invalidate their previous revision.
@@ -103,8 +109,10 @@ session to load changed project settings.
   disappear from native replay. The adapter retains the original replies
   and checks every user message, every remaining reply and all later turns.
   Hermes can replace entire turns with a summary. When compressing an
-  imported session, the adapter checks the native summary marker and
-  stores a digest of the compressed transcript. Later imports must match
+  imported session, the adapter checks the native summary marker and the
+  reported message count before saving a digest. If replay omits rows,
+  including tool rows, the adapter cannot confirm the compression.
+  Later imports must match
   that transcript and any messages since, even if a question was repeated.
   Reload the conversation before sending a message if its revision changed.
 
@@ -131,6 +139,15 @@ test system that permits network and PID namespaces, run the test command
 inside `unshare --net --pid --fork --mount-proc --kill-child` after bringing
 up loopback in that namespace. This contains the native background process
 without stopping an existing Hermes service.
+
+For a direct test, pass the adapter ID and the absolute path to the CLI
+entry. The test verifies the selected installation and reports both the CLI
+and adapter versions. Set `ROVEWIRE_AGENT_KIND` to `npm` (default),
+`managed_package` or `native`. For `npm` and `managed_package`, set
+`ROVEWIRE_AGENT_ROOT` to the absolute package root. If an npm package
+wraps a platform binary, supply that binary as the entry and the outer
+package as the root. For Kimi Code, the test infers the npm root when
+`KIMI_ENTRY` points to the package’s `dist/main.mjs` and no root is set.
 
 ```sh
 node tests/native.real.mjs kimi-code "$KIMI_ENTRY"
