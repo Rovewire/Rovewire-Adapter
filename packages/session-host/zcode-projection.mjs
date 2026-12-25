@@ -175,9 +175,12 @@ export function fileDiff(path, patches) {
 export function emitRows(turn, rows, emit) {
   for (const row of rows) {
     if (row.turnId !== turn.id) continue;
-    const key = row.kind + '/' + (row.entityId ?? row.rowId);
+    // ZCode can continue a length-limited response in the same row under
+    // a new message ID. A single message can also contain several rows.
+    const textRow = row.kind === 'assistantText' || row.kind === 'reasoning';
+    const key = row.kind + '/' + (textRow ? row.rowId : row.entityId ?? row.rowId);
     const last = turn.sent.get(key);
-    if (row.kind === 'assistantText' || row.kind === 'reasoning') {
+    if (textRow) {
       if (typeof row.text !== 'string' || row.text === last) continue;
       if (last && !row.text.startsWith(last)) {
         if (last.startsWith(row.text)) continue;
@@ -220,24 +223,84 @@ function approvalOption(v) {
   return { id: v.optionId, label: v.label, kind };
 }
 
+function permissionRequest(p) {
+  const options = p.options.map(approvalOption);
+  // V4 advertises these grants separately from the ordinary decision list.
+  // The broker commits the mode change and resolves the current request.
+  const modes = [];
+  function includeMode(id, label) {
+    const supplied = options.find(v => v.id === id);
+    if (!supplied) options.push({ id, label, kind: 'custom' });
+    modes.push(supplied?.label ?? label);
+  }
+  if (p.modeSwitch === 'choose') includeMode('allowAndSwitchGuarded', 'Autonomous mode');
+  if (p.fullAccessOption) {
+    includeMode(p.fullAccessOption.optionId, p.fullAccessOption.label);
+  } else if (p.modeSwitch === 'choose' || p.modeSwitch === 'fullAccessOnly') {
+    includeMode('fullAccess', 'Full access');
+  }
+  const notes = [display(p.detail)];
+  if (modes.length) notes.push(`Choosing ${modes.join(' or ')} approves this request and changes ` +
+    'the permission mode for this session and its queued inputs.');
+  return { kind: 'approval', title: p.summary || p.toolName, options,
+    description: notes.filter(Boolean).join('\n') || undefined };
+}
+
+// Match the field order used by the native elicitation broker. Unrecognized
+// schema properties do not consume a question index.
+function mcpFields(schema) {
+  const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
+  return Object.entries(schema?.properties ?? {})
+    .filter(([, field]) => Array.isArray(field?.enum) ||
+      ['string', 'boolean', 'integer', 'number'].includes(field?.type))
+    .map(([name]) => ({ required: required.has(name) }));
+}
+
 async function question(p, request) {
+  const plan = p.schema?.interaction === 'plan_approval';
+  const mcp = p.schema?.interaction === 'mcp_elicitation';
   const items = p.questions?.length ? p.questions : [{ question: p.prompt, options: p.options }];
-  const questions = items.map((q, i) => ({
-    id: 'answer_' + i, label: q.question, multiple: Boolean(q.multiSelect),
-    allowCustom: p.freeText === true,
-    options: (q.options ?? []).map(o => ({ id: o.value ?? o.optionId, label: o.label })),
-  }));
-  const result = await request({ kind: 'question', title: p.prompt, questions });
+  const fields = mcp ? mcpFields(p.schema.requestedSchema) : [];
+  const questions = items.map((q, i) => {
+    const options = q.options ?? [];
+    // A text field's placeholder is ignored by the broker if sent as a value.
+    const choices = mcp ? options.filter(o => o.value !== '__zcode_free_text__') : options;
+    const showHeader = mcp && q.header && q.header !== q.question && !q.question.endsWith('\n' + q.header);
+    return {
+      id: 'answer_' + i, multiple: Boolean(q.multiSelect),
+      label: showHeader ? q.header + '\n' + q.question : q.question,
+      allowCustom: p.freeText === true || choices.length < options.length,
+      ...(fields.length === items.length && fields[i]),
+      options: choices.map(o => ({ id: o.value ?? o.optionId, label: o.label })),
+    };
+  });
+  const input = { kind: 'question', title: p.prompt, questions };
+  if (plan) {
+    const details = items.flatMap(q => q.options ?? []).filter(o => o.description)
+      .map(o => o.label + ' — ' + o.description);
+    input.description = [p.input?.plan, ...details].filter(v => typeof v === 'string' && v).join('\n\n');
+  }
+  if (mcp) input.allowDecline = true;
+  const result = await request(input);
   if (result === null) return { action: 'cancel' };
-  if (!Array.isArray(result?.answers) || result.answers.length !== questions.length ||
-      !result.answers.every(row => Array.isArray(row) && row.length && row.every(v => typeof v === 'string'))) {
+  if (mcp && result?.decision === 'decline') return { action: 'decline' };
+  if (!Array.isArray(result?.answers) || result.answers.length !== questions.length) {
     throw failure('invalid_response');
   }
-  // Native AskUserQuestion indexes answers by the exact question text.
-  // MCP and plan approval also consume these keys via the same broker.
-  const answers = Object.fromEntries(items.map((q, i) => [q.question,
-    q.multiSelect ? result.answers[i] : result.answers[i][0]]));
-  return { action: 'accept', content: { answers } };
+  // Plan approval uses a fixed broker key independent of the displayed
+  // prompt. MCP field descriptions can repeat. Both accept answer_N directly.
+  const positional = plan || mcp;
+  const entries = [];
+  for (const [i, q] of questions.entries()) {
+    const row = result.answers[i];
+    if (!Array.isArray(row) || !row.every(v => typeof v === 'string') ||
+        (!row.length && q.required !== false) || (!q.multiple && row.length > 1)) {
+      throw failure('invalid_response');
+    }
+    if (row.length) entries.push([positional ? q.id : items[i].question, q.multiple ? row : row[0]]);
+  }
+  const answers = Object.fromEntries(entries);
+  return { action: 'accept', content: positional ? answers : { answers } };
 }
 
 export async function interactionCommand(interaction, request) {
@@ -246,12 +309,9 @@ export async function interactionCommand(interaction, request) {
   if (p.kind === 'userInput') {
     answer = await question(p, request);
   } else if (p.kind === 'permission') {
-    const options = p.options.map(approvalOption);
-    if (p.fullAccessOption && !options.some(v => v.id === p.fullAccessOption.optionId)) {
-      options.push(approvalOption(p.fullAccessOption));
-    }
-    const selected = await request({ kind: 'approval', title: p.summary || p.toolName,
-      description: display(p.detail), options });
+    const input = permissionRequest(p);
+    const { options } = input;
+    const selected = await request(input);
     if (selected !== null && !options.some(v => v.id === selected)) throw failure('invalid_response');
     answer = selected === null ? { action: 'cancel' } : { optionId: selected };
     if (selected === 'workflowRefine') {

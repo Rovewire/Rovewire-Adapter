@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { TurnWindow } from '@rovewire-labs/common/live-window';
+import { Interactions } from '../interactions.mjs';
 import { connect } from '../zcode.mjs';
 import { configuration, configCommand, emitRows, interactionCommand, fileDiff } from '../zcode-projection.mjs';
 import { Subscription, TopicFrames } from '../zcode-rpc.mjs';
@@ -268,6 +270,24 @@ test('terminal projection may precede sendText ACK, including cumulative text, p
   assert.deepEqual(events.find(e => e.type === 'usage'), { type: 'usage', used: 82, total: 200 });
 });
 
+test('a length continuation keeps the row cursor when the transcript ID changes', limit, async t => {
+  const { instance, events } = await driver(t, 'continuation');
+  await instance.open();
+  assert.deepEqual(await instance.prompt({ text: 'Continue' }), { stopReason: 'end_turn' });
+  assert.deepEqual(events.filter(e => e.type === 'text').map(e => e.text), ['上半段', '下半段', '结尾']);
+});
+
+test('reasoning parts with one message ID remain distinct across snapshots', () => {
+  const turn = { id: 't', sent: new Map() }, events = [];
+  const first = { kind: 'reasoning', turnId: 't', entityId: 'response', assistantResponseId: 'response',
+    rowId: 1, text: 'First', state: 'complete' };
+  const second = { ...first, rowId: 2, text: 'Second' };
+  const emit = event => events.push(event);
+  emitRows(turn, [first, second], emit);
+  emitRows(turn, structuredClone([first, second]), emit);
+  assert.deepEqual(events.map(e => e.text), ['First', 'Second']);
+});
+
 test('gap recovery joins checksummed UTF-8 fragments, ignores duplicates and emits only the missing suffix', limit, async t => {
   const { instance, events } = await driver(t, 'gap');
   await instance.open();
@@ -417,7 +437,8 @@ test('an explicit cancellation grants nothing, while an advertised full-access I
     fullAccessOption: { optionId: 'fullAccess', kind: 'custom', label: 'Full access' },
   } };
   const declined = await interactionCommand(item, async input => {
-    assert.equal(input.description, undefined);
+    assert.match(input.description, /Full access/);
+    assert.doesNotMatch(input.description, /password|sensitive detail/);
     return null;
   });
   assert.deepEqual(declined.payload.answer, { action: 'cancel' });
@@ -429,12 +450,130 @@ test('an explicit cancellation grants nothing, while an advertised full-access I
   { action: 'cancel' });
 });
 
-test('native plan approval retains the actual question and approval value', async () => {
-  const result = await interactionCommand({ interactionId: 'plan', payload: {
-    kind: 'userInput', prompt: 'Proceed?', freeText: true, schema: { interaction: 'plan_approval' },
-    questions: [{ question: 'Proceed?', options: [{ value: 'approve', label: 'Approve' }] }],
-  } }, async () => ({ answers: [['approve']] }));
-  assert.deepEqual(result.payload.answer, { action: 'accept', content: { answers: { 'Proceed?': 'approve' } } });
+// Exercise the actual card and reply parser between a V4 pending interaction
+// and the resolveInteraction command, including optional and reordered fields.
+function nativeCard(payload) {
+  const pending = new Interactions(new TurnWindow('attempt', 'turn'), () => {});
+  const item = { interactionId: 'native', kind: payload.kind, anchorRowId: 11, createdAt: 1234, payload };
+  const command = interactionCommand(item, input => pending.offer(input));
+  const [card] = pending.cards;
+  const respond = answer => {
+    pending.prepare({
+      body: { interaction_id: card.interaction_id, revision: card.revision, answer },
+      if_match: { interaction_revision: card.revision },
+    })();
+    return command;
+  };
+  return { card, respond };
+}
+
+test('ExitPlanMode shows the plan and sends approval or feedback independently of the event reason', async () => {
+  const prompt = 'ExitPlanMode changes session mode after user plan approval';
+  const plan = '## Migration\n\n1. 备份数据\n2. Verify the import.';
+  const payload = {
+    kind: 'userInput', prompt, freeText: true, toolCallId: 'plan-1', toolName: 'ExitPlanMode',
+    input: { plan }, schema: { interaction: 'plan_approval', toolName: 'ExitPlanMode' },
+    questions: [{ header: 'Plan', question: prompt, options: [
+      { value: 'approve', label: 'Approve', description: 'Exit plan mode and start implementation.' },
+    ] }],
+  };
+  for (const value of ['approve', '  Keep the old files.\nWait for review.  ']) {
+    const { card, respond } = nativeCard(payload);
+    assert.ok(card.prompt.includes(plan));
+    assert.match(card.prompt, /Exit plan mode and start implementation/);
+    assert.equal(card.questions[0].text, prompt);
+    assert.deepEqual(card.questions[0].options, [{ id: 'approve', label: 'Approve' }]);
+    const choice = value === 'approve' ? { selected_ids: [value] } : { selected_ids: [], custom: value };
+    assert.deepEqual(await respond({ answers: [{ id: 'answer_0', ...choice }] }), {
+      type: 'resolveInteraction',
+      payload: { interactionId: 'native', answer: { action: 'accept', content: { answer_0: value } } },
+    });
+  }
+  const { respond } = nativeCard(payload);
+  assert.deepEqual((await respond({ decision: 'cancel' })).payload.answer, { action: 'cancel' });
+});
+
+test('modeSwitch exposes only advertised mode grants and keeps them out of one-time shortcuts', async () => {
+  const once = { optionId: 'allowOnce', label: 'Allow once', kind: 'allowOnce', response: { decision: 'allow' } };
+  const deny = { optionId: 'deny', label: 'Deny', kind: 'deny', response: { decision: 'deny' } };
+  const permission = { kind: 'permission', toolCallId: 'edit-1', toolName: 'Edit',
+    summary: 'Edit a.txt?', detail: { path: 'a.txt' }, freeText: true, options: [once, deny] };
+  const choose = { ...permission, modeSwitch: 'choose',
+    options: [once, { optionId: 'allowAlways', label: 'Always allow in this project', kind: 'allowAlways' }, deny],
+    fullAccessOption: { optionId: 'fullAccess', label: 'Full access', kind: 'custom',
+      response: { decision: 'deny', reason: 'Full access requires V4 approval' } },
+  };
+  for (const id of ['allowAndSwitchGuarded', 'fullAccess', 'allowAlways']) {
+    const { card, respond } = nativeCard(choose);
+    assert.deepEqual(card.choices.map(o => o.id),
+      ['allowOnce', 'allowAlways', 'deny', 'allowAndSwitchGuarded', 'fullAccess']);
+    assert.equal(card.choices[1].label, 'Always allow in this project');
+    assert.deepEqual(card.available_decisions, ['allow_once', 'decline', 'cancel']);
+    assert.match(card.prompt, /a\.txt/);
+    assert.match(card.prompt, /Autonomous mode/);
+    assert.match(card.prompt, /Full access/);
+    assert.match(card.prompt, /queued inputs/);
+    assert.deepEqual((await respond({ value: id })).payload.answer, { optionId: id });
+  }
+  const fullOnly = { ...permission, modeSwitch: 'fullAccessOnly' };
+  const { card, respond } = nativeCard(fullOnly);
+  assert.deepEqual(card.choices.map(v => v.id), ['allowOnce', 'deny', 'fullAccess']);
+  assert.throws(() => respond({ value: 'allowAndSwitchGuarded' }), { message: 'unsupported_semantics' });
+  assert.deepEqual((await respond({ value: 'fullAccess' })).payload.answer, { optionId: 'fullAccess' });
+  const plain = nativeCard(permission);
+  assert.deepEqual(plain.card.choices.map(v => v.id), ['allowOnce', 'deny']);
+  assert.deepEqual((await plain.respond({ decision: 'allow_once' })).payload.answer, { optionId: 'allowOnce' });
+  const guarded = { optionId: 'allowAndSwitchGuarded', label: 'Allow and switch to Autonomous mode', kind: 'custom' };
+  const expanded = nativeCard({ ...choose, options: [...choose.options, guarded, choose.fullAccessOption] });
+  assert.deepEqual(expanded.card.choices.filter(v => v.id === guarded.optionId),
+    [{ id: guarded.optionId, label: guarded.label }]);
+  assert.equal(expanded.card.choices.filter(v => v.id === 'fullAccess').length, 1);
+  assert.deepEqual((await expanded.respond({ decision: 'cancel' })).payload.answer, { action: 'cancel' });
+});
+
+test('MCP elicitation keeps field positions, native values and omitted fields with duplicate descriptions', async () => {
+  const requestedSchema = { type: 'object', required: ['from', 'to', 'overwrite'], properties: {
+    from: { type: 'string', title: 'Source', description: 'Location' },
+    note: { type: 'string', description: 'Optional note' },
+    to: { type: 'string', title: 'Destination', description: 'Location', enum: ['a/1', 'a/2'], enumNames: ['A', 'B'] },
+    overwrite: { type: 'boolean', description: 'Overwrite?' },
+    suffix: { type: 'string', description: 'Suffix' },
+  } };
+  const prompt = 'Copy settings', serverName = 'local';
+  const entry = [{ value: '__zcode_free_text__', label: 'Type your answer' }];
+  const payload = {
+    kind: 'userInput', prompt, toolName: 'McpElicitation', toolCallId: 'copy-1', freeText: true,
+    input: { message: prompt, serverName, requestedSchema },
+    schema: { interaction: 'mcp_elicitation', serverName, requestedSchema },
+    questions: [
+      { header: 'Source', question: 'Location', options: entry },
+      { header: 'note', question: 'Optional note', options: entry },
+      { header: 'Destination', question: 'Location', options: [{ value: 'a/1', label: 'A' }, { value: 'a/2', label: 'B' }] },
+      { header: 'overwrite', question: 'Overwrite?', options: [{ value: 'true', label: 'Yes' }, { value: 'false', label: 'No' }] },
+      { header: 'suffix', question: 'Suffix', options: entry },
+    ],
+  };
+  const { card, respond } = nativeCard(payload);
+  assert.equal(card.questions[0].text, 'Source\nLocation');
+  assert.equal(card.questions[2].text, 'Destination\nLocation');
+  assert.deepEqual(card.questions[0].options, []);
+  assert.equal(card.questions[0].allow_custom, true);
+  assert.deepEqual(card.questions[2].options[1], { id: 'a/2', label: 'B' });
+  assert.deepEqual(card.available_decisions, ['decline', 'cancel']);
+  const answers = [
+    { id: 'answer_4', selected_ids: [], custom: '' },
+    { id: 'answer_3', selected_ids: ['false'] },
+    { id: 'answer_2', selected_ids: ['a/2'] },
+  ];
+  assert.throws(() => respond({ answers }), { message: 'unsupported_semantics' });
+  answers.push({ id: 'answer_0', selected_ids: [], custom: '  输入  ' });
+  assert.deepEqual((await respond({ answers })).payload.answer, {
+    action: 'accept', content: { answer_0: '  输入  ', answer_2: 'a/2', answer_3: 'false', answer_4: '' },
+  });
+  for (const decision of ['cancel', 'decline']) {
+    const reply = await nativeCard(payload).respond({ decision });
+    assert.deepEqual(reply.payload.answer, { action: decision });
+  }
 });
 
 test('image content is uploaded with its digest, then sent by reference only', limit, async t => {

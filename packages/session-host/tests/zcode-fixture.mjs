@@ -148,6 +148,18 @@ function start(sourceCommandId) {
     send({ id: 'pending-v3', method: 'interaction/requestPermission', params: { sessionId } });
     deltas(append(call), patch({ pendingInteractions: [permission] }));
     deltas(patch({ pendingInteractions: [permission] }));
+  } else if (scenario === 'continuation') {
+    // A length stop with no tool calls reopens the completed row. The next
+    // response keeps its cumulative text but gets a new transcript identity.
+    const first = { ...answer('上半段'), assistantResponseId: 'out', state: 'complete' };
+    const next = { ...first, entityId: 'next', assistantResponseId: 'next', state: 'streaming' };
+    deltas(append(first));
+    deltas(upsert(next));
+    deltas({ op: 'row.delta', rowId: next.rowId, path: 'text', append: '下半段' });
+    deltas(upsert({ ...next, text: '上半段下半段', state: 'complete' }));
+    // A separate part of the same message gets its own row.
+    deltas(append({ ...next, rowId: 13, text: '结尾', state: 'complete' }));
+    done();
   } else if (scenario === 'gap' || scenario === 'lost-tail') {
     deltas(append(answer('你')));
     wire(channel, { kind: 'deltas', deltas: [append(answer('wrong'))] },
