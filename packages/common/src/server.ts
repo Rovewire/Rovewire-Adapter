@@ -41,7 +41,7 @@ async function read(socket: Socket, frameLimit: number, reserve: () => boolean):
 const loading = new Set([
   'session.create', 'session.bind', 'session.resume', 'session.fork_latest', 'session.rename',
   'model.select', 'reasoning.select', 'permission.select', 'mode.select',
-  'message.submit', 'command.invoke', 'context.compact',
+  'message.submit', 'queue.update', 'command.invoke', 'context.compact',
   'sync.snapshot', 'sync.pull', 'state.read', 'history.page',
 ]);
 async function dispatch(host: Connector, token: Buffer, value: unknown, signal: AbortSignal, extend: () => void) {
@@ -89,6 +89,7 @@ export function serve(host: Connector, token: string, port: number, media = fals
     // Expiry must be visible before the next pending native operation can
     // dispatch. The socket close event is delivered on a later event turn.
     const expire = () => { controller.abort(); socket.destroy(); };
+    const receivedAt = performance.now();
     let timer = setTimeout(expire, 35000);
     socket.on('error', expire);
     socket.once('close', () => {
@@ -105,7 +106,14 @@ export function serve(host: Connector, token: string, port: number, media = fals
     })
       .then(value => dispatch(host, secret, value, controller.signal, () => {
         clearTimeout(timer);
-        timer = setTimeout(expire, 100000);
+        // Receiving and validating a large request is part of the same
+        // session budget, which must expire before the Gateway link does.
+        const remaining = 100000 - (performance.now() - receivedAt);
+        if (remaining <= 0) {
+          expire();
+          throw new Error();
+        }
+        timer = setTimeout(expire, remaining);
       }))
       .then(body => {
         if (socket.destroyed) return;

@@ -746,7 +746,8 @@ test('session.create cannot register a project after project discovery expires',
   assert.deepEqual(calls,['project/list']);
 });
 
-test('a cold submit gets the session deadline but cannot start a turn after expiry',{timeout:10000},async t=>{
+for(const op of ['message.submit','queue.update'])
+test(op+' gets the session deadline but cannot dispatch after expiry',{timeout:10000},async t=>{
   const world=new FakeService('');
   const env=setup(world);
   const token='b'.repeat(64);
@@ -756,7 +757,9 @@ test('a cold submit gets the session deadline but cannot start a turn after expi
   const route={session:made.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'};
   const state=await call(env,{target,route},'state.read');
   world.pool.members.get(id)!.attempt='previous';
-  const request={method:'host_exchange',revision:3,request_id:randomUUID(),op:'message.submit',target,route,
+  const request=op==='queue.update'?{method:'host_exchange',revision:3,request_id:randomUUID(),op,target,route,
+    if_match:{profile_epoch:env.host.capabilities.profile_epoch,queue_revision:alias(id,[])},
+    body:{action:'remove',item_id:'queued'}}:{method:'host_exchange',revision:3,request_id:randomUUID(),op,target,route,
     if_match:{profile_epoch:env.host.capabilities.profile_epoch,head:state.result.head},
     body:{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:'expired draft'}]}};
   const original=world.channelCall.bind(world);
@@ -802,6 +805,7 @@ test('a cold submit gets the session deadline but cannot start a turn after expi
   assert.deepEqual(replay,failed);
   assert.equal(world.turnsStarted,0);
 
+  if(op==='queue.update')return;
   // Losing the connection after turn/start was sent has a different outcome.
   const controller=new AbortController();
   const sent={...request,request_id:randomUUID(),body:{...request.body,client_message_id:randomUUID()}};
