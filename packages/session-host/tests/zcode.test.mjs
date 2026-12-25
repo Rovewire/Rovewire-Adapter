@@ -81,6 +81,7 @@ test('explicit read binding cannot issue commands or answer old interactions', l
   const { instance } = await driver(t, 'history');
   const opened = await instance.open({ id: 'sess_old', replay: true, readOnly: true });
   assert.equal(opened.history.length, 2);
+  assert.equal(Object.hasOwn(opened.config, 'imageInput'), false);
   await assert.rejects(instance.prompt({ text: 'Never send' }), { code: 'unsupported_capability' });
   await assert.rejects(instance.select('permission', 'build'), { code: 'unsupported_capability' });
   await assert.rejects(instance.rename('Project notes'), { code: 'unsupported_capability' });
@@ -159,17 +160,73 @@ for (const [scenario, code] of [['unconfirmed', 'outcome_unknown'], ['stale', 's
   });
 }
 
-test('the 0.18 live picker contributes only model options and their default effort', limit, async t => {
-  const { instance } = await driver(t, 'catalog');
+test('the 0.18 picker supplies image support for the confirmed provider and model', limit, async t => {
+  const { instance, events } = await driver(t, 'catalog');
   const { config, history } = await instance.open({ replay: true });
   assert.equal(config.permission, 'build');
+  assert.equal(config.imageInput, true);
   assert.equal(config.models[1].id, 'other/org/model');
   assert.equal(config.models[1].label, 'Other');
   assert.deepEqual(history, []);
-  assert.doesNotMatch(JSON.stringify(config), /private provider/);
+  assert.doesNotMatch(JSON.stringify(config), /private provider|inputFormat|supportsImage/);
   const selected = await instance.select('model', 'other/org/model');
   assert.equal(selected.model, 'other/org/model');
   assert.equal(selected.reasoning, 'high');
+  assert.equal(selected.imageInput, false);
+  assert.deepEqual(events.at(-1), { type: 'config', config: selected });
+  assert.equal((await instance.select('model', 'local/test')).imageInput, true);
+});
+
+test('resume and native model changes refresh image input even for identical model names', limit, async t => {
+  const { instance, events } = await driver(t, 'catalog');
+  const { config } = await instance.open({ id: 'sess_old' });
+  assert.equal(config.model, 'other/org/model');
+  assert.equal(config.imageInput, false);
+  await instance.prompt({ text: 'Continue' });
+  const changes = events.filter(e => e.type === 'config').map(e => e.config);
+  assert.deepEqual(changes.map(c => [c.model, c.imageInput]), [
+    ['local/test', true], ['other/test', false], ['unlisted/test', undefined],
+  ]);
+  assert.equal(Object.hasOwn(changes.at(-1), 'imageInput'), false);
+});
+
+test('current-only updates refresh image support without replacing the picker or v4 selection', limit, async t => {
+  const { instance, events } = await driver(t, 'image-updates');
+  const { config } = await instance.open();
+  // A newer settings notification arrived before the picker snapshot.
+  assert.equal(config.imageInput, false);
+  assert.equal(config.models.length, 3);
+  assert.deepEqual(events, []);
+  await instance.prompt({ text: 'Continue' });
+  const changes = events.filter(e => e.type === 'config').map(e => e.config);
+  assert.deepEqual(changes.map(c => c.imageInput), [true, undefined, false, undefined]);
+  assert.equal(Object.hasOwn(changes[1], 'imageInput'), false);
+  assert.equal(Object.hasOwn(changes[3], 'imageInput'), false);
+  for (const change of changes) {
+    assert.equal(change.model, 'local/test');
+    assert.equal(change.permission, 'build');
+    assert.deepEqual(change.models, config.models);
+  }
+  const selected = await instance.select('model', 'other/org/model');
+  assert.equal(selected.reasoning, 'high');
+  assert.equal(selected.imageInput, false);
+});
+
+test('workspace model metadata must supply a literal boolean for the active model', () => {
+  const state = { provider: 'other', model: 'org/model', mode: 'build' };
+  const entry = { value: 'other/org/model', name: 'Model', modelProviderId: 'other' };
+  const project = option => configuration(state, {
+    configOptions: [{ id: 'model', options: [option] }], slashCommands: [],
+  });
+  for (const supportsImage of [true, false]) {
+    const properties = { inputFormat: { supportsImage } };
+    assert.equal(project({ ...entry, properties }).imageInput, supportsImage);
+    assert.equal(Object.hasOwn(project({ ...entry, properties, modelProviderId: 'other/org' }), 'imageInput'), false);
+  }
+  for (const supportsImage of [undefined, null, 'false', 0, 1]) {
+    const config = project({ ...entry, properties: { inputFormat: { supportsImage } } });
+    assert.equal(Object.hasOwn(config, 'imageInput'), false);
+  }
 });
 
 test('0.18 mode-only catalogs retain observed model, effort and edit mode', () => {
@@ -497,6 +554,13 @@ test('loopback config targets only the supplied isolated provider', () => {
   assert.equal(rule.config.api.type, 'openai-chat-completions');
   assert.deepEqual(rule.config.personalModelIds, ['sample', 'rovewire-other']);
   assert.equal(rule.providerId, 'test');
+  assert.deepEqual(config.modelConfigRules, {
+    providerModelRules: ['sample', 'rovewire-other'].map(modelId => ({
+      providerId: 'test', modelId, config: { properties: { inputFormat: { supportsImage: true } } },
+    })),
+    manualProviderModelRules: [],
+  });
+  assert.equal(zcodeLoopbackConfig(provider, provider.model).config.modelConfigRules.providerModelRules.length, 1);
   assert.deepEqual(config.defaultModelSelection, { providerId: rule.providerId, modelId: provider.model,
     options: { reasoningLevel: 'enabled' } });
   assert.throws(() => zcodeLoopbackConfig({ ...provider, openAIBaseURL: 'https://example.org' }));

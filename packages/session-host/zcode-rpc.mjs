@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { crc32 } from 'node:zlib';
+import { superviseStdio } from './rpc.mjs';
 
 // The app-server's strict NDJSON schema rejects a JSON-RPC version field.
 // Only local, stable codes leave this module. Native diagnostics can contain
@@ -37,46 +38,28 @@ export class ZCodeRpc {
   #child;
   #seq = 0;
   #pending = new Map();
-  #closed = false;
+  #io;
   #onWire;
+  #onState;
   #deferred;
 
-  constructor({ command, args, env, cwd, signal }, onWire) {
+  constructor({ command, args, env, cwd, signal }, onWire, onState) {
     if (!isAbsolute(command) || !isAbsolute(cwd)) throw failure('invalid_host_binary');
     if (signal?.aborted) throw failure('cancelled');
     this.#onWire = onWire;
+    this.#onState = onState;
     try {
-      this.#child = spawn(command, args, {
+      this.#child = childProcess.spawn(command, args, {
         cwd, env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
       });
     } catch {
       throw failure('unavailable');
     }
-    const child = this.#child;
-    const abort = () => this.close();
-    this.exited = new Promise(resolve => {
-      const exited = () => {
-        signal?.removeEventListener('abort', abort);
-        this.#stop('unavailable');
-        child.stdout.destroy();
-        child.stdin.destroy();
-        resolve();
-      };
-      child.once('exit', exited);
-      child.on('error', () => {
-        this.#stop('unavailable');
-        if (!child.pid) exited();
-      });
-    });
-    signal?.addEventListener('abort', abort, { once: true });
-    child.stdin.on('error', () => this.#stop('unavailable'));
-    child.stdout.on('error', () => this.#stop('unavailable'));
-    child.stdout.on('end', () => this.#stop('unavailable'));
     // LF is the only delimiter. Decode after joining to preserve split UTF-8.
     let parts = [], size = 0;
-    child.stdout.on('data', chunk => {
+    const onData = chunk => {
       try {
-        for (let start = 0; start < chunk.length && !this.#closed;) {
+        for (let start = 0; start < chunk.length && !this.#io.closed;) {
           const end = chunk.indexOf(10, start);
           const part = chunk.subarray(start, end < 0 ? chunk.length : end);
           size += part.length;
@@ -89,17 +72,28 @@ export class ZCodeRpc {
           start = end + 1;
         }
       } catch {
-        this.#stop('invalid_response');
+        this.#io.stop('invalid_response');
       }
+    };
+    this.#io = superviseStdio(this.#child, {
+      signal, onData,
+      onStop:code => {
+        parts = [];
+        this.#deferred = this.#onWire = this.#onState = undefined;
+        for (const finish of this.#pending.values()) finish(failure(code));
+      },
     });
+    this.exited = this.#io.exited;
   }
 
-  #write(message) {
+  #write(message, onDispatch) {
+    if (!this.#io.writable) throw failure('unavailable');
     const line = JSON.stringify(message) + '\n';
     const length = Buffer.byteLength(line);
     if (length > maxLine) throw failure('payload_too_large');
     if (this.#child.stdin.writableLength + length > 2 * maxLine) throw failure('unavailable');
     this.#child.stdin.write(line);
+    onDispatch?.();
   }
 
   // After a history-first snapshot ZCode can start a runtime in the
@@ -122,8 +116,10 @@ export class ZCodeRpc {
     if (typeof method === 'string') {
       if (id === undefined) {
         if (method === 'v4/conversation/frame') this.#onWire(params);
+        else if (method === 'state.updated') this.#onState?.(params);
         return;
       }
+      if (!this.#io.writable) return;
       // The broker races the legacy request against v4/command. A legacy
       // response (including an error) would settle it ahead of the user.
       if (method === 'interaction/requestPermission' || method === 'interaction/requestUserInput') return;
@@ -147,8 +143,8 @@ export class ZCodeRpc {
     this.#pending.get(id)?.(Object.hasOwn(msg, 'error') ? nativeFailure(msg.error) : null, msg.result);
   }
 
-  async call(method, params, { signal, timeoutMs = 30000, onResult } = {}) {
-    if (this.#closed || this.#pending.size >= 64) throw failure('unavailable');
+  async call(method, params, { signal, timeoutMs = 30000, onResult, onDispatch } = {}) {
+    if (!this.#io.writable || this.#pending.size >= 64) throw failure('unavailable');
     if (signal?.aborted) throw failure('cancelled');
     const id = ++this.#seq;
     return new Promise((resolve, reject) => {
@@ -167,29 +163,16 @@ export class ZCodeRpc {
         }
       };
       const abort = () => finish(failure('cancelled'));
-      const timer = setTimeout(() => finish(failure('timeout')), timeoutMs);
+      const timer = setTimeout(() => finish(failure('timeout')), timeoutMs).unref();
       signal?.addEventListener('abort', abort, { once: true });
       this.#pending.set(id, finish);
-      try { this.#write({ id, method, params }); }
+      try { this.#write({ id, method, params }, onDispatch); }
       catch (err) { finish(failure(err?.code === 'payload_too_large' ? err.code : 'unavailable')); }
     });
   }
 
-  #stop(code) {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.#deferred = undefined;
-    for (const finish of this.#pending.values()) finish(failure(code));
-    const child = this.#child;
-    child.stdin.end();
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-    const term = setTimeout(() => child.kill('SIGTERM'), 1000);
-    const kill = setTimeout(() => child.kill('SIGKILL'), 3500);
-    this.exited.then(() => { clearTimeout(term); clearTimeout(kill); });
-  }
-
   close() {
-    this.#stop('cancelled');
+    this.#io.stop('cancelled');
     return this.exited;
   }
 }
@@ -227,7 +210,7 @@ export class TopicFrames {
       }
       if (!this.#partial) {
         this.#partial = { ordinal, id, count, logicalBytes, crc: checksum.value, chunks: [], size: 0 };
-        this.#timeout = setTimeout(() => { this.clear(); this.onGap(); }, 30000);
+        this.#timeout = setTimeout(() => { this.clear(); this.onGap(); }, 30000).unref();
       }
       const p = this.#partial;
       if (p.ordinal !== ordinal || p.id !== id || p.count !== count ||
@@ -289,7 +272,7 @@ export class Subscription {
     const method = first ? 'v4/conversation/subscribe' : 'v4/conversation/resync';
     const params = first ? this.params : { ...this.target, base: null, forceSnapshot: true };
     const pending = this.#pending = Promise.withResolvers();
-    const timer = setTimeout(() => pending.reject(failure('timeout')), 60000);
+    const timer = setTimeout(() => pending.reject(failure('timeout')), 60000).unref();
     this.#frames.clear();
     try {
       const ack = this.rpc.call(method, params, {

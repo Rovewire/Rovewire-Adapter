@@ -333,7 +333,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     }
   }
 
-  async function prompt({ text, images = [], signal:cancel }) {
+  async function prompt({ text, images = [], signal:cancel, onDispatch }) {
     requireIdle();
     if (cancel?.aborted) throw failure('cancelled');
     if (images.length && !capabilities.images) throw failure('unsupported_capability');
@@ -356,7 +356,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     };
     cancel?.addEventListener('abort', abort, { once:true });
     try {
-      const result = await call('session/prompt', { sessionId, prompt:blocks }, { timeoutMs:0 });
+      const result = await call('session/prompt', { sessionId, prompt:blocks }, { timeoutMs:0, onDispatch });
       if (!stringId(result?.stopReason)) throw failure('outcome_unknown');
       return { stopReason:result.stopReason };
     } catch (err) {

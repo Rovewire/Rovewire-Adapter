@@ -6,6 +6,7 @@ import { crc32 } from 'node:zlib';
 
 const scenario = process.argv[2];
 const historyOnly = ['history', 'foreign'].includes(scenario);
+const livePicker = ['catalog', 'image-updates'].includes(scenario);
 const cwd = process.cwd();
 const workspace = { workspacePath: cwd, workspaceKey: cwd };
 const send = message => process.stdout.write(JSON.stringify(message) + '\r\n');
@@ -33,6 +34,25 @@ const catalog = {
 const baseConfig = { provider: 'local', model: 'test', thoughtLevels: ['low', 'high'], thought: 'low',
   mode: 'build', planEnabled: false, followupMode: 'queue' };
 let sessionId, pendingCreate, state, channel, header, upload, connectionId;
+
+function pickerModel(providerId, modelId, label, supportsImage) {
+  return {
+    ref: { providerId, modelId }, label,
+    properties: {
+      inputFormat: { supportsText: true, supportsImage, supportsVideo: false, supportsAudio: false, supportsPdf: false },
+      outputFormat: { supportsText: true },
+    },
+  };
+}
+
+function modelUpdate(revision, supportsImage, extra = {}) {
+  const current = pickerModel('local', 'test', 'Local', supportsImage);
+  send({ method: 'state.updated', params: {
+    type: 'state.updated', scope: 'session', sessionId, workspace, revision, reason: 'model_changed',
+    patch: { mode: { current: 'yolo' }, model: { current: current.ref, available: [current] } },
+    ...extra,
+  } });
+}
 
 function wire(feed, payload, { from = feed.seq, seq = ++feed.seq, fragment = false } = {}) {
   const { topic, subscriptionId } = feed;
@@ -86,6 +106,25 @@ function done(phase = 'completedSuccess') {
 }
 
 function start(sourceCommandId) {
+  if (scenario === 'image-updates') {
+    modelUpdate(21, true, { sessionId: 'sess_unrelated' });
+    modelUpdate(22, true, { workspace: { ...workspace, workspaceKey: 'elsewhere' } });
+    modelUpdate(23, true, { scope: 'workspace' });
+    modelUpdate(6, true);
+    modelUpdate(4, false);
+    modelUpdate(7, 'false');
+    modelUpdate(8, false);
+    modelUpdate(9, false);
+    modelUpdate(10, true, { patch: { model: {
+      current: { providerId: 'local', modelId: 'test' }, available: [],
+    } } });
+  }
+  if (scenario === 'catalog') {
+    // Native model changes can arrive independently of a local select command.
+    deltas(patch({ config: { ...state.config, provider: 'local', model: 'test' } }));
+    deltas(patch({ config: { ...state.config, provider: 'other', model: 'test' } }));
+    deltas(patch({ config: { ...state.config, provider: 'unlisted', model: 'test' } }));
+  }
   if (scenario === 'rename') {
     wire(channel, { kind: 'deltas', deltas: [{ op: 'state.updated', patch: {
       revision: 1, meta: { title: 'Stale title', titleSource: 'custom' },
@@ -262,14 +301,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.deepEqual(params, { workspace, sessionIds: ['sess_old'] });
     reply(id, { sessions: scenario === 'foreign' ? [] : [{ sessionId: 'sess_old', workspace }] });
   } else if (method === 'session/resume') {
-    assert.equal(scenario, 'catalog');
+    assert.ok(livePicker);
     assert.equal(params.sessionId, sessionId);
     assert.deepEqual(params.workspace, workspace);
-    reply(id, { session: { sessionId }, settings: {
+    if (scenario === 'image-updates') modelUpdate(5, false);
+    reply(id, { session: { sessionId }, runtime: { stateRevision: 4 }, settings: {
       mode: { current: 'yolo' }, model: { available: [
-        { ref: { providerId: 'local', modelId: 'test' }, label: 'Local' },
-        { ref: { providerId: 'other', modelId: 'org/model' }, label: 'Other',
+        pickerModel('local', 'test', 'Local', true),
+        { ...pickerModel('other', 'org/model', 'Other', false),
           reasoning: { defaultLevel: 'high' }, extension: 'private provider diagnostic' },
+        pickerModel('other', 'test', 'Local', false),
       ] },
     }, messages: [{ role: 'user', text: 'unrelated' }] });
   } else if (method === 'v4/command') {
@@ -287,7 +328,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       snapshot(feed, { workspaceId: cwd, sessions: [{ workspaceId: cwd, sessionId: 'sess_old',
         lastActivityAt: 1234, title: 'Older session' }] });
     } else if (topic === 'workspace-config/' + cwd) {
-      snapshot(feed, { workspaceId: cwd, config: scenario === 'catalog'
+      snapshot(feed, { workspaceId: cwd, config: livePicker
         ? { ...catalog, configOptions: catalog.configOptions.slice(0, 1) } : catalog });
     } else {
       assert.ok(topic.startsWith('conversation/'));
@@ -297,7 +338,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       sessionId = topic.slice(13);
       channel = feed;
-      state = { sessionId, revision: 1, config: baseConfig, control: { phase: 'draft' },
+      const config = scenario === 'catalog' && sessionId === 'sess_old'
+        ? { ...baseConfig, provider: 'other', model: 'org/model' } : baseConfig;
+      state = { sessionId, revision: 1, config, control: { phase: 'draft' },
         meta: { title: 'Older session', titleSource: 'generated' },
         inputRouting: { mode: 'startNow' }, pendingInteractions: [], queue: { items: [] },
         rows: sessionId === 'sess_new' ? { window: [], totalCount: 0 } : { window: history.slice(-1), totalCount: 3 } };

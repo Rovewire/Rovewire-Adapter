@@ -1,11 +1,71 @@
-import { spawn } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { isAbsolute } from 'node:path';
 
 const maxFrame = 8 * 1024 * 1024;
+const maxImageFrame = 24 * 1024 * 1024;
 const maxPending = 64;
 const maxReverse = 16;
 const failure = code => Object.assign(new Error(code), { code });
 const validId = id => Number.isSafeInteger(id) || (typeof id === 'string' && id.length <= 256);
+
+// The root can exit before its final stdout read, or a descendant can keep the
+// pipe open indefinitely. Stop sending on exit, then give the reader a bounded
+// opportunity to consume complete replies. Explicit shutdown skips this grace.
+export function superviseStdio(child, { signal, onData, onStop, spawnFailure = 'unavailable' }) {
+  const { promise:exited, resolve } = Promise.withResolvers();
+  let gone = false, closed = false, finished = false;
+  let drain, term, kill;
+  const abort = () => stop('cancelled');
+  const eof = () => stop('unavailable');
+
+  function stop(code) {
+    if (!closed) {
+      closed = true;
+      signal?.removeEventListener('abort', abort);
+      child.stdout.off('data', onData);
+      onStop(code);
+      if (!gone) {
+        child.stdin.end();
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          // Let stdin EOF shut down the agent's services before escalation.
+          term = setTimeout(() => child.kill('SIGTERM'), 1000).unref();
+          kill = setTimeout(() => child.kill('SIGKILL'), 3500).unref();
+        }
+      }
+    }
+    if (!gone || finished) return;
+    finished = true;
+    clearTimeout(drain);
+    clearTimeout(term);
+    clearTimeout(kill);
+    child.stdout.destroy();
+    child.stdin.destroy();
+    // A final ACK can share the last read with the terminal notification.
+    // Let the driver's awaiting command consume both before its exit handler.
+    setImmediate(resolve);
+  }
+
+  child.once('exit', () => {
+    gone = true;
+    if (closed || child.stdout.readableEnded || child.stdout.destroyed) eof();
+    else drain = setTimeout(eof, 500).unref();
+  });
+  child.on('error', () => {
+    if (!child.pid) gone = true;
+    stop(spawnFailure);
+  });
+  child.stdin.on('error', () => { if (!gone) eof(); });
+  child.stdout.on('error', eof);
+  child.stdout.once('end', eof);
+  child.stdout.once('close', eof);
+  child.stdout.on('data', onData);
+  signal?.addEventListener('abort', abort, { once:true });
+  return {
+    exited, stop,
+    get closed() { return closed; },
+    get writable() { return !closed && !gone && !!child.pid && child.stdin.writable; },
+  };
+}
 
 // Carry native error details only to the driver. They never belong in a reply or log.
 function remoteError(error) {
@@ -28,7 +88,7 @@ export class StdioRpc {
   #decoder = new TextDecoder('utf-8', { fatal: true });
   #partial = Buffer.alloc(0);
   #length = 0;
-  #closed = false;
+  #io;
   #notify;
   #request;
 
@@ -37,38 +97,28 @@ export class StdioRpc {
     if (signal?.aborted) throw failure('cancelled');
     this.#notify = onNotification;
     this.#request = onRequest;
-    const child = this.#child = spawn(command, args, {
+    const child = this.#child = childProcess.spawn(command, args, {
       cwd, env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
     });
-    const abort = () => this.#stop('cancelled');
-    this.exited = new Promise(resolve => {
-      // Close pipes ourselves after exit. A grandchild may have inherited a
-      // descriptor and would otherwise keep a dead session alive indefinitely.
-      const finished = () => {
-        signal?.removeEventListener('abort', abort);
-        this.#stop('unavailable');
-        child.stdout.destroy();
-        child.stdin.destroy();
-        resolve();
-      };
-      child.once('exit', finished);
-      child.on('error', () => {
-        this.#stop('spawn_failed');
-        if (!child.pid) finished();
-      });
+    this.#io = superviseStdio(child, {
+      signal, spawnFailure:'spawn_failed',
+      onData:chunk => {
+        try { this.#read(chunk); }
+        catch { this.#io.stop('invalid_response'); }
+      },
+      onStop:code => {
+        for (const finish of this.#pending.values()) finish(failure(code));
+        for (const controller of this.#reverse.values()) controller.abort();
+        this.#reverse.clear();
+        this.#partial = Buffer.alloc(0);
+        this.#notify = this.#request = undefined;
+      },
     });
-    child.stdin.on('error', () => this.#stop('unavailable'));
-    child.stdout.on('error', () => this.#stop('unavailable'));
-    child.stdout.on('end', () => this.#stop('unavailable'));
-    child.stdout.on('data', chunk => {
-      try { this.#read(chunk); }
-      catch { this.#stop('invalid_response'); }
-    });
-    signal?.addEventListener('abort', abort, { once: true });
+    this.exited = this.#io.exited;
   }
 
   #read(chunk) {
-    for (let offset = 0; offset < chunk.length && !this.#closed;) {
+    for (let offset = 0; offset < chunk.length && !this.#io.closed;) {
       const end = chunk.indexOf(10, offset);
       const size = (end < 0 ? chunk.length : end) - offset;
       const length = this.#length + size;
@@ -102,8 +152,9 @@ export class StdioRpc {
           return;
         }
         const task = this.#notify?.(msg.method, msg.params);
-        if (task?.then) task.catch(() => this.#stop('invalid_response'));
+        if (task?.then) task.catch(() => this.#io.stop('invalid_response'));
       } else {
+        if (!this.#io.writable) return;
         if (!validId(msg.id) || this.#reverse.has(msg.id) || this.#reverse.size >= maxReverse) {
           throw failure('invalid_response');
         }
@@ -134,27 +185,33 @@ export class StdioRpc {
     } finally {
       this.#reverse.delete(id);
     }
-    if (!this.#closed) {
+    if (this.#io.writable) {
       try { await this.#send({ id, ...response }); }
-      catch { this.#stop('unavailable'); }
+      catch { if (this.#io.writable) this.#io.stop('unavailable'); }
     }
   }
 
-  async #send(message) {
-    if (this.#closed) throw failure('unavailable');
+  async #send(message, onDispatch) {
+    if (!this.#io.writable) throw failure(this.#child.pid ? 'unavailable' : 'spawn_failed');
+    // The gateway admits up to 16 MiB of raw images, encoded as base64 here.
+    const imagePrompt = message.method === 'session/prompt' && Array.isArray(message.params?.prompt) &&
+      message.params.prompt.some(block => block?.type === 'image');
     const line = JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n';
     const bytes = Buffer.byteLength(line);
-    if (bytes > maxFrame + 1) throw failure('payload_too_large');
-    if (this.#child.stdin.writableLength + bytes > 2 * maxFrame) throw failure('backpressure');
+    if (bytes > (imagePrompt ? maxImageFrame : maxFrame) + 1) throw failure('payload_too_large');
+    const queueLimit = imagePrompt ? maxImageFrame + 1 : 2 * maxFrame;
+    if (this.#child.stdin.writableLength + bytes > queueLimit) throw failure('backpressure');
     return new Promise((resolve, reject) => {
       this.#child.stdin.write(line, err => err ? reject(failure('unavailable')) : resolve());
+      // A false return still enqueued the frame. A later error is ambiguous.
+      onDispatch?.();
     });
   }
 
   notify(method, params) { return this.#send({ method, params }); }
 
-  async call(method, params, { timeoutMs = 15000, signal, onResult } = {}) {
-    if (this.#closed) throw failure('unavailable');
+  async call(method, params, { timeoutMs = 15000, signal, onResult, onDispatch } = {}) {
+    if (!this.#io.writable) throw failure(this.#child.pid ? 'unavailable' : 'spawn_failed');
     if (signal?.aborted) throw failure('cancelled');
     if (this.#pending.size >= maxPending) throw failure('backpressure');
     const id = ++this.#sequence;
@@ -171,31 +228,15 @@ export class StdioRpc {
         resolve(result);
       };
       const abort = () => finish(failure('cancelled'));
-      const timer = timeoutMs ? setTimeout(() => finish(failure('timeout')), timeoutMs) : undefined;
+      const timer = timeoutMs ? setTimeout(() => finish(failure('timeout')), timeoutMs).unref() : undefined;
       this.#pending.set(id, finish);
       signal?.addEventListener('abort', abort, { once: true });
-      this.#send({ id, method, params }).catch(finish);
+      this.#send({ id, method, params }, onDispatch).catch(finish);
     });
   }
 
-  #stop(code) {
-    if (this.#closed) return;
-    this.#closed = true;
-    for (const finish of this.#pending.values()) finish(failure(code));
-    for (const controller of this.#reverse.values()) controller.abort();
-    this.#reverse.clear();
-    const child = this.#child;
-    child.stdin.end();
-    this.#partial = Buffer.alloc(0);
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-    // Allow stdin EOF to shut down the agent's own services before escalation.
-    const term = setTimeout(() => child.kill('SIGTERM'), 1000);
-    const kill = setTimeout(() => child.kill('SIGKILL'), 3500);
-    this.exited.then(() => { clearTimeout(term); clearTimeout(kill); });
-  }
-
   close() {
-    this.#stop('cancelled');
+    this.#io.stop('cancelled');
     return this.exited;
   }
 }

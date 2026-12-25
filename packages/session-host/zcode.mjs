@@ -66,11 +66,13 @@ export async function connect(options) {
   const workspace = { workspaceKey: cwd, workspacePath: cwd };
   const clientId = randomUUID(), connectionId = randomUUID();
   const topics = new Map();
-  const rpc = new ZCodeRpc(options, wire => topics.get(wire?.topic)?.receive(wire));
+  const rpc = new ZCodeRpc(options, wire => topics.get(wire?.topic)?.receive(wire), modelUpdate);
   let closed = false, opening = false, sessionId, state, current, active, catalog = emptyCatalog();
   let conversationFeed, listing, modelChoices = [], passive = false, readLocked = false;
   let titleInfo, renaming = false, selecting = false;
   const sessions = new Map();
+  const modelInputs = new Map();
+  const modelKey = (provider, model) => JSON.stringify([provider, model]);
 
   function shutdown(error) {
     if (closed) return;
@@ -124,14 +126,14 @@ export async function connect(options) {
     await rpc.call('v4/conversation/unsubscribe', sub.target);
   }
 
-  async function command(type, payload, { id = sessionId, commandId = randomUUID(), base } = {}) {
+  async function command(type, payload, { id = sessionId, commandId = randomUUID(), base, onDispatch } = {}) {
     const envelope = {
       commandId, clientId, sessionId: id, workspace, issuedAt: Date.now(), type, payload,
       ...(pluginDiscoveryUi && { pluginDiscoveryUi }), ...base,
     };
     let ack;
     try {
-      ack = await rpc.call('v4/command', envelope, { timeoutMs: 60000 });
+      ack = await rpc.call('v4/command', envelope, { timeoutMs: 60000, onDispatch });
     } catch (error) {
       if (error.code === 'unavailable' && !signal?.aborted) throw failure('outcome_unknown');
       if (error.code !== 'timeout') throw error;
@@ -190,8 +192,35 @@ export async function connect(options) {
     return { items: [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt) };
   }
 
+  // The legacy settings revision is independent of the v4 conversation
+  // revision. A current-only notification can race the full picker snapshot.
+  function observeInputs({ available, current }, revision) {
+    function record(ref, value) {
+      if (!validId(ref?.providerId) || !validId(ref.modelId)) return;
+      const key = modelKey(ref.providerId, ref.modelId);
+      if (modelInputs.get(key)?.revision >= revision) return;
+      modelInputs.set(key, { revision, imageInput: typeof value === 'boolean' ? value : undefined });
+    }
+    for (const item of available) record(item?.ref, item?.properties?.inputFormat?.supportsImage);
+    // A selection can outlive its registry entry. Only that model loses
+    // its evidence when the current-only picker returns no match.
+    if (current && !available.some(item => item?.ref?.providerId === current.providerId &&
+        item?.ref?.modelId === current.modelId)) record(current);
+  }
+
+  function modelUpdate(event) {
+    if (closed || passive || !sessionId || event?.type !== 'state.updated' ||
+        event.scope !== 'session' || event.sessionId !== sessionId ||
+        (event.workspace && event.workspace.workspaceKey !== workspace.workspaceKey) ||
+        !Number.isSafeInteger(event.revision) || event.revision < 0) return;
+    if (!Array.isArray(event.patch?.model?.available)) return;
+    observeInputs(event.patch.model, event.revision);
+    if (state?.sessionId === sessionId) updateConfig();
+  }
+
   function updateConfig() {
-    const next = configuration(state.config, catalog, modelChoices);
+    const { provider, model } = state.config;
+    const next = configuration(state.config, catalog, modelChoices, modelInputs.get(modelKey(provider, model)));
     if (JSON.stringify(current) === JSON.stringify(next)) return;
     current = next;
     if (!opening && !passive) onEvent({ type: 'config', config: next });
@@ -213,7 +242,7 @@ export async function connect(options) {
     // 0.18.x omits models from workspace-config. On an already activated
     // session, the compatibility resume endpoint reuses its live record
     // and includes the model picker (session/read limits it to the current
-    // entry). Never use this snapshot for history, effective config or input.
+    // entry). The conversation feed still owns the effective selection.
     const snapshot = await rpc.call('session/resume', { sessionId, workspace })
       .catch(error => {
         if (error.code === 'cancelled' || error.code === 'unavailable') throw error;
@@ -221,6 +250,8 @@ export async function connect(options) {
       });
     const available = snapshot?.settings?.model?.available;
     if (snapshot?.session?.sessionId !== sessionId || !Array.isArray(available)) return;
+    const revision = snapshot.runtime?.stateRevision;
+    observeInputs(snapshot.settings.model, Number.isSafeInteger(revision) ? revision : -1);
     modelChoices = available.filter(v => validId(v?.ref?.providerId) && validId(v.ref.modelId))
       .map(v => ({
         value: v.ref.providerId + '/' + v.ref.modelId, name: v.label ?? v.ref.modelId,
@@ -283,6 +314,7 @@ export async function connect(options) {
   }
 
   async function attach(id) {
+    modelInputs.clear();
     sessionId = id;
     titleInfo = undefined;
     conversationFeed = await subscribe('conversation/' + id, update, passive ? { historyFirst: true } : {});
@@ -577,7 +609,7 @@ export async function connect(options) {
     turn.submitted = true;
     turn.before = [...state.rows.keys()].at(-1) ?? -1;
     const ack = await command('sendText', { text, ...(attachments.length && { attachments }) },
-      { commandId: turn.commandId });
+      { commandId: turn.commandId, onDispatch: turn.onDispatch });
     if (active !== turn) return;
     if (ack.result?.delivery && ack.result.delivery !== 'startNow') throw failure('outcome_unknown');
     turn.accepted = true;
@@ -594,7 +626,7 @@ export async function connect(options) {
     }
   }
 
-  async function prompt({ text, images = [], signal: turnSignal }) {
+  async function prompt({ text, images = [], signal: turnSignal, onDispatch }) {
     await requireSession();
     if (turnSignal?.aborted) throw failure('cancelled');
     if (active || renaming || ['running', 'prewarming'].includes(state.control.phase)) throw failure('session_busy');
@@ -602,7 +634,7 @@ export async function connect(options) {
       throw failure('invalid_request');
     }
     const turn = active = {
-      ...Promise.withResolvers(), commandId: randomUUID(), signal: turnSignal, sent: new Map(),
+      ...Promise.withResolvers(), commandId: randomUUID(), signal: turnSignal, onDispatch, sent: new Map(),
       diffPaths: new Set(), requests: new Map(), planUpdatedAt: state.plan?.updatedAt,
     };
     turn.abort = () => {

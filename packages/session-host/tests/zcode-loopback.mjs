@@ -6,6 +6,7 @@ export function zcodeLoopbackConfig({ openAIBaseURL, model, apiKey }, other) {
     throw new Error('Expected the local test provider');
   }
   const providerId = 'test';
+  const personalModelIds = other && other !== model ? [model, other] : [model];
   return {
     schemaVersion: 1,
     config: {
@@ -19,11 +20,17 @@ export function zcodeLoopbackConfig({ openAIBaseURL, model, apiKey }, other) {
             group: 'standard-personal',
             access: { type: 'api-key', apiKey },
             api: { type: 'openai-chat-completions', baseUrl: openAIBaseURL },
-            personalModelIds: other && other !== model ? [model, other] : [model],
+            personalModelIds,
           },
         }],
       },
-      modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
+      modelConfigRules: {
+        // ZCode defaults unrecognized model IDs to text-only, including the alternate model.
+        providerModelRules: personalModelIds.map(modelId => ({
+          providerId, modelId, config: { properties: { inputFormat: { supportsImage: true } } },
+        })),
+        manualProviderModelRules: [],
+      },
     },
   };
 }

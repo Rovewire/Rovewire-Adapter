@@ -6,11 +6,16 @@ const option = (id, label = id, description) =>
 const choices = items => items.map(v => option(v.value, v.name, v.description));
 const unique = items => [...new Map(items.map(v => [v.id, v])).values()];
 
-export function configuration(state, catalog, modelChoices = []) {
+export function configuration(state, catalog, modelChoices = [], modelInput) {
   const values = id => catalog.configOptions.find(v => v.id === id)?.options ?? [];
   const model = state.provider && state.model ? state.provider + '/' + state.model : undefined;
   const available = values('model');
   const models = choices(available.length ? available : modelChoices);
+  // Model IDs may contain slashes. Match the complete native selection on
+  // every snapshot and config change, without inferring support from a name.
+  const selected = model && available.find(v => v.value === model &&
+    (v.modelProviderId === undefined || v.modelProviderId === state.provider));
+  const imageInput = modelInput ? modelInput.imageInput : selected?.properties?.inputFormat?.supportsImage;
   // Some app-server versions expose only the current model. Never read a
   // personal provider file or send a model just because it exists in a preset.
   if (model && !models.some(v => v.id === model)) models.push(option(model, state.model));
@@ -26,6 +31,7 @@ export function configuration(state, catalog, modelChoices = []) {
     : choices(values('thought_level'));
   return {
     models: unique(models), ...(model && { model }),
+    ...(typeof imageInput === 'boolean' && { imageInput }),
     reasoningOptions: unique(levels), ...(state.thought && { reasoning: state.thought }),
     permissions: unique(permissions), ...(permission && { permission }),
     modes: plan ? [plan, ...(underlying ? [underlying] : [])] : [],
