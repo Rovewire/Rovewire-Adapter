@@ -2264,3 +2264,27 @@ test('withdrawing another workspace keeps the original native background form an
   assert.equal(await withdrawn,null);
   assert.equal(r.host.processCount,0);
 });
+
+test('a native scan checks grants again after listing and isolates a replaced project', async t => {
+  const r = rig(t);
+  r.native.sessions.set('first',{cwd:r.root,title:'First',history:[],config});
+  r.native.sessions.set('second',{cwd:r.install.workspaces.other.root,title:'Second',history:[],config});
+  let checks = 0;
+  r.install.verify = ({catalog}) => {
+    assert.deepEqual([...catalog],['project','other']);
+    return ++checks === 2 ? new Set(['project']) : catalog;
+  };
+  await r.host.inventory();
+  assert.equal(checks,2);
+  // Even when both paths are available again, no record from the replaced
+  // directory should have been attached to the previous grant.
+  const {sessions} = await r.send('catalog.list');
+  assert.deepEqual(sessions.map(item => item.title),['First']);
+  await r.host.inventory();
+  assert.equal((await r.send('catalog.list')).sessions.length,2);
+  const started = r.native.connections.length;
+  r.install.verify = () => { throw failure('invalid_host_binary'); };
+  await assert.rejects(r.host.inventory(), {code:'invalid_host_binary'});
+  assert.equal(r.native.connections.length,started);
+  assert.equal(r.host.processCount,0);
+});

@@ -201,6 +201,15 @@ export class Host {
     return false;
   }
 
+  #inventoryWorkspaces() {
+    // Always check the installation, profile, state and token. A single
+    // unavailable project must not block discovery in the other projects.
+    const workspaces = this.install.workspaces;
+    const catalog = new Set(Object.keys(workspaces));
+    const available = this.install.verify?.({catalog}) ?? catalog;
+    return Object.fromEntries(Object.entries(workspaces).filter(([id]) => available.has(id)));
+  }
+
   // Discovery lists native handles without opening a session or sending a
   // prompt. Only an exact, authorized workspace can import a native record.
   async inventory() {
@@ -208,11 +217,12 @@ export class Host {
     const scan = async () => {
       if (this.#closing || this.#active.size || this.#creatingNative) fault('session_busy');
       const features = await this.#pool.inventory(() => this.#inventory.scan(this.install.state, options =>
-        this.connect({...this.#options(options.cwd), ...options}), this.install.workspaces));
+        this.connect({...this.#options(options.cwd), ...options}), this.#inventoryWorkspaces()));
       if (this.#closing) fault('gateway_unavailable');
       if (this.#creatingNative) fault('session_busy');
       this.#observe(features);
-      return this.#inventory.reconcile(this.#journal, this.install.workspaces);
+      // Listing can outlive a directory change. Recheck before importing any rows.
+      return this.#inventory.reconcile(this.#journal, this.#inventoryWorkspaces());
     };
     this.#scanning = scan().finally(() => { this.#scanning = undefined; });
     return this.#scanning;
