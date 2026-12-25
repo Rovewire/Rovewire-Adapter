@@ -38,7 +38,7 @@ function safeRoot(path){
 
 function checkPaths(c, grants) {
   const pins = [];
-  function pin(path, directory=true) {
+  function pin(path, directory=true, checks=pins) {
     const root = native(path);
     const stamp = current => {
       const s = statSync(current,{bigint:true});
@@ -46,7 +46,7 @@ function checkPaths(c, grants) {
       return [current,s.dev,s.ino,s.birthtimeNs,...(directory ? [] : [s.size,s.mtimeNs])].join('|');
     };
     const initial = stamp(root);
-    pins.push(() => { if (initial !== stamp(native(path))) fail('invalid_request'); });
+    checks.push(() => { if (initial !== stamp(native(path))) fail('invalid_request'); });
     return root;
   }
   const home = pin(homedir());
@@ -83,11 +83,13 @@ function checkPaths(c, grants) {
   const roots = [...new Set(Object.values(homes).flat().filter(Boolean))]
     .map(path => !existsSync(path) ? path : active.has(path) ? pin(path) : native(path));
   for (const root of roots) { separate(root,state); separate(root,token); }
-  const base = pins.slice();
+  const projects = new Map();
   const seen = new Set();
   for (const g of grants) {
     if(!selectedPath(g.path))fail('invalid_request');
-    const path = pin(g.path);
+    const checks=[];
+    const path = pin(g.path,true,checks);
+    projects.set(g.workspace_id,{path,checks});
     safeRoot(path);
     if (contains(path,home) || seen.has(path)) fail('invalid_request');
     seen.add(path);
@@ -96,7 +98,17 @@ function checkPaths(c, grants) {
     for (const root of roots) separate(path,root);
     if (![...g.read,...g.write,...g.create].every(p=>/^[a-f0-9]{64}$/.test(p))) fail('invalid_request');
   }
-  return (checkGrants = true) => { for (const check of checkGrants ? pins : base) check(); };
+  return scope => {
+    for (const check of pins) check();
+    // The Gateway describes the host before every exchange. An unrelated
+    // volume going offline must not break that probe or another project.
+    if (scope===false || scope?.op==='host.describe') return;
+    for (const [id,{path,checks}] of projects) {
+      if (scope?.target?.workspace_id && scope.target.workspace_id!==id) continue;
+      if (scope?.project && scope.project!==path) continue;
+      for (const check of checks) check();
+    }
+  };
 }
 
 const table = grants => Object.fromEntries(grants.map(({workspace_id,path,...access})=>
@@ -147,7 +159,7 @@ async function start(c, instanceId, verify) {
     verify();
     const installation=await qualify(exe,native(codexHome),c.state_dir);
     const host = new Host(installation,config);
-    const server = serve({exchange(...args){verify();return host.exchange(...args);}},token,c.listen.port);
+    const server = serve({exchange(...args){verify(args[1]);return host.exchange(...args);}},token,c.listen.port);
     await once(server,'listening');
     return {version:installation.version,port:server.address().port,
       inventory:()=>host.inventory(),
@@ -172,7 +184,7 @@ async function start(c, instanceId, verify) {
   const {claudeHistory,antigravityHistory}=await import('./dist/native-history.js');
   const host=new Host(install,runTurn);
   await host.discoverHistory();
-  const server=serve({exchange(...args){verify();return host.exchange(...args);},close:()=>host.close()},token,c.listen.port);
+  const server=serve({exchange(...args){verify(args[1]);return host.exchange(...args);},close:()=>host.close()},token,c.listen.port);
   await once(server,'listening');
   return {version:install.version,port:server.address().port,busy:()=>host.busy,
     async inventory(){
@@ -225,7 +237,7 @@ try {
       config=request;
       verify=checkPaths(config,config.workspaces);
       remember(config.workspaces);
-      runtime=await start(config,instance_id,()=>verify());
+      runtime=await start(config,instance_id,scope=>verify(scope));
       const {port,version,agent_dir,session_dir}=runtime;
       send({ready:true,...(runtime.health?{provider_health:true}:{}),instance_id,installation_id:config.installation_id,host_ref:config.host_ref,
         generation:config.generation,port,version,agent_dir,session_dir});

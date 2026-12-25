@@ -12,8 +12,8 @@ export async function startSessionHost(c, {home, token, table, verify, adapterVe
   const state = c.state_dir;
   verify();
   const native = await qualify({ agent, installation:c.installation, home, state });
-  function recheck() {
-    verify();
+  function recheck(scope) {
+    verify(scope);
     native.verify();
   }
   recheck();
@@ -23,7 +23,7 @@ export async function startSessionHost(c, {home, token, table, verify, adapterVe
   }, agent === 'zcode' ? zcode : acp);
   const server = serve({
     exchange(...args) {
-      recheck();
+      recheck(args[1]);
       return host.exchange(...args);
     },
     close:() => host.close(),

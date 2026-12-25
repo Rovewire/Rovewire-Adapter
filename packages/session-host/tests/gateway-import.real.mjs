@@ -2,7 +2,7 @@
 // a later explicit project grant can attach its session to the Gateway.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -87,6 +87,28 @@ test('native discovery, read import and continuation with real ' + agent, {timeo
       assert.match(text(records),/RW_CONTINUED/);
       assert.ok(provider.requests.slice(requests).some(r => r.resumed));
       t.diagnostic('The read-only import made no model request. The next native prompt included prior context.');
+      await writer('session.release',{},{profile_epoch:current.profile_epoch});
+      // A removable volume may disappear before the owner's next update.
+      // Revoke it while missing, then verify the same identity on return.
+      const other = join(root,'secondary');
+      mkdirSync(other);
+      await gateway.writable(other);
+      renameSync(other,join(root,'secondary-offline'));
+      assert.ok((await writer('state.read')).controls.can_submit);
+      await gateway.writable();
+      const detached = join(root,'disconnected');
+      renameSync(profile.cwd,detached);
+      try {
+        await gateway.revoke();
+        await assert.rejects(writer('state.read'),{code:'grant_denied'});
+      } finally {
+        renameSync(detached,profile.cwd);
+      }
+      await gateway.readOnly();
+      const restored = await bind('read');
+      assert.equal((await restored('state.read')).controls.can_submit,false);
+      assert.match(text((await restored('history.page')).records),/RW_CONTINUED/);
+      t.diagnostic('Revocation completed without the project. Read-only history returned with the same folder.');
     });
   } finally {
     await provider.close();

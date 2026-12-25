@@ -143,10 +143,11 @@ export async function withManagedGateway(t, { root, entry, profile, agent = 'kim
       }
     }
     let revision = slot.grants_revision;
-    async function authorize(write) {
+    async function authorize(write, remove = false, other) {
       const updated = await control('host.update_grants', {
         expected_grants_revision:revision, grants_revision:revision + 1,
-        workspaces:[write ? grant : { ...grant, write:[], create:[] }],
+        workspaces:remove ? [] : [write ? grant : { ...grant, write:[], create:[] },
+          ...(other ? [{...grant, workspace_id:'extra', path:other}] : [])],
       });
       assert.equal(updated.chat_ready,write);
       assert.equal(updated.grants_revision,++revision);
@@ -154,7 +155,7 @@ export async function withManagedGateway(t, { root, entry, profile, agent = 'kim
     await exercise({
       call, host_ref, version:slot.version, adapterVersion:metadata.version,
       inventory:() => control('host.inventory'),
-      readOnly:() => authorize(false), writable:() => authorize(true),
+      readOnly:() => authorize(false), writable:other => authorize(true,false,other), revoke:() => authorize(false,true),
     });
     assert.equal((await control('host.unregister')).state, 'stopped');
   } finally {

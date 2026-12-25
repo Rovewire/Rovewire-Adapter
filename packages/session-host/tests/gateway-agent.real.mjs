@@ -29,21 +29,47 @@ async function controls(session) {
     switches.push(kind);
     return result.current;
   }
-  const state = await view();
+  async function list(op, key) {
+    const seen = new Set();
+    const rows = [];
+    let page, current;
+    do {
+      const data = await session(op, page ? {page} : {});
+      if (current) assert.deepEqual(data.current, current);
+      current = data.current;
+      rows.push(...data[key]);
+      if (!data.has_more) return {current, [key]:rows};
+      assert.ok(data.next && !seen.has(data.next), 'non-advancing cursor for ' + op);
+      seen.add(data.next);
+      page = data.next;
+    } while (true);
+  }
+  let state = await view();
   const offers = name => state.capabilities.operations[name]?.enabled;
   if (offers('model.list')) {
-    const {models} = await session('model.list');
+    let {models} = await list('model.list','models');
     assert.ok(models.length);
     const choice = models.find(m => m.model_id.endsWith('rovewire-other'));
     if (choice && choice.model_id !== state.model.model_id) {
       const selection = { provider_id:choice.provider_id, model_id:choice.model_id };
       const model = await choose('model', 'model', selection);
       assert.equal(model.model_id, choice.model_id);
+      state = await view();
+      models = (await list('model.list','models')).models;
+    }
+    const active = models.find(m => m.provider_id === state.model.provider_id && m.model_id === state.model.model_id);
+    if (offers('reasoning.select') && active?.efforts?.length) {
+      const effort = active.efforts.find(v => /^(on|enabled|high|medium|true)$/i.test(v)) ?? active.efforts[0];
+      const model = await choose('reasoning','model',{
+        provider_id:active.provider_id, model_id:active.model_id, reasoning_effort:effort,
+      });
+      assert.equal(model.reasoning_effort,effort);
+      state = await view();
     }
   }
   for (const [kind, field, key] of [['mode','mode','mode_id'], ['permission','permissions','preset_id']]) {
     if (!offers(kind + '.list')) continue;
-    const {current, items} = await session(kind + '.list');
+    const {current, items} = await list(kind + '.list','items');
     assert.deepEqual(current, (await view())[field]);
     const original = current[key];
     if (!items.some(v => v.id === original)) continue;
@@ -132,7 +158,7 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
       const target = {session_id:opened.session_id, binding_id:opened.binding_id};
       const session = (op, body, match) => call(op, target, body, match);
       const state = await session('state.read');
-      for (const op of ['model.select','mode.select','permission.select']) {
+      for (const op of ['model.select','reasoning.select','mode.select','permission.select']) {
         assert.equal(opened.manifest.operations[op]?.enabled, state.capabilities.operations[op]?.enabled, op);
       }
       const switches = await controls(session);

@@ -71,7 +71,7 @@ export class Host {
 
   #options(cwd) {
     const {agent, command, args, env, verify} = this.install;
-    verify?.();
+    verify?.({project:cwd});
     return { agent, command, args, env, cwd };
   }
 
@@ -309,7 +309,7 @@ export class Host {
         }
       }
       if (this.#closing || this.#pool.get(s.id) !== slot) fault('outcome_unknown');
-      this.install.verify?.();
+      this.install.verify?.({project:s.root});
       s.config = slot.config;
       this.#observe(caps, s.config);
       this.#journal.atomic(() => {
@@ -437,7 +437,7 @@ export class Host {
       if (run.abort.signal.aborted) fault('cancelled');
       if (input.images.length && !slot.driver.capabilities.images) fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);
-      this.install.verify?.();
+      this.install.verify?.({project:s.root});
       dispatched = true;
       const reply = await slot.driver.prompt({...input, signal:run.abort.signal});
       if (reply.stopReason === 'end_turn') outcome = 'completed';
