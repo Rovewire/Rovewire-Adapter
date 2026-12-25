@@ -173,6 +173,36 @@ test('writer deadline retains ownership until the child close event',async t=>{
   assert.equal(pool.size,0);
 });
 
+test('app-server exit drains buffered replies without waiting on an inherited stdout handle',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const signals:string[]=[];
+  const child=Object.assign(new EventEmitter(),{
+    stdin:new PassThrough(),stdout:new PassThrough(),exitCode:null,signalCode:null,
+    kill(signal:string){signals.push(signal);return true}
+  });
+  const spawn=t.mock.method(cp,'spawn',()=>child);
+  syncBuiltinESMExports();
+  t.after(()=>{spawn.mock.restore();syncBuiltinESMExports()});
+  const rpc=new Rpc({exe:'fake',home:'fake',version:'fake',verify:()=>{}},()=>{});
+  const read=rpc.call('thread/read',{});
+  const missing=assert.rejects(rpc.call('turn/start',{}),/outcome_unknown/);
+  const close=rpc.close();
+  child.stdout.write('{"id":1,"result":');
+  child.emit('exit',0,null);
+  assert.equal(child.stdout.destroyed,false);
+  await assert.rejects(rpc.call('thread/list',{}),/outcome_unknown/);
+  child.stdout.write('{"thread":"last"}}\n');
+  assert.deepEqual(await read,{thread:'last'});
+  t.mock.timers.tick(500);
+  await missing;
+  await close;
+  assert.equal(child.stdout.destroyed,true);
+  assert.equal(child.stdin.destroyed,true);
+  child.emit('close');
+  t.mock.timers.tick(5000);
+  assert.deepEqual(signals,[]);
+});
+
 test('reader close is bounded even when initialize never replies',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const signals:string[]=[];

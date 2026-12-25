@@ -58,15 +58,34 @@ export class Rpc implements Channel{
   private chunks:Buffer[]=[];
   readonly exited:Promise<void>;
   private fault=false;
+  private gone=false;
   private forceTimer:NodeJS.Timeout|undefined;
   private closing:Promise<void>|undefined;
   constructor(private readonly i:Installation,private readonly handle:Handler){
     const child=this.child=launch(i);
-    this.exited=new Promise(resolve=>child.once('close',()=>{
-      clearTimeout(this.forceTimer);
-      this.fail();
-      resolve();
-    }));
+    this.exited=new Promise(resolve=>{
+      let drain:NodeJS.Timeout|undefined;
+      const finish=()=>{
+        child.off('close',finish);
+        clearTimeout(drain);
+        clearTimeout(this.forceTimer);
+        this.gone=true;
+        this.fail();
+        child.stdout.destroy();
+        child.stdin.destroy();
+        resolve();
+      };
+      // A descendant can retain the stdout handle long after app-server
+      // exits. Preserve replies already in the pipe without tying the slot
+      // to an unrelated process. EOF alone never proves process exit.
+      child.once('exit',()=>{
+        this.gone=true;
+        clearTimeout(this.forceTimer);
+        if(child.stdout.readableEnded||child.stdout.destroyed)finish();
+        else drain=setTimeout(finish,500).unref();
+      });
+      child.once('close',finish);
+    });
     child.on('error',()=>this.fail());
     child.stdin.on('error',()=>this.fail());
     child.stdout.on('error',()=>this.fail());
@@ -96,7 +115,7 @@ export class Rpc implements Channel{
     this.child.stdin.end();
   }
   private send(msg:Native){
-    if(this.fault||!this.child.stdin.writable)throw new Rejection('outcome_unknown');
+    if(this.gone||this.fault||!this.child.stdin.writable)throw new Rejection('outcome_unknown');
     const line=JSON.stringify(msg)+'\n';
     if(Buffer.byteLength(line)+this.child.stdin.writableLength>8388608)throw new Rejection('backpressure');
     this.child.stdin.write(line);
@@ -127,8 +146,8 @@ export class Rpc implements Channel{
   }
   reply(id:number|string,result:Native,failed=false){this.send(failed?{id,error:result}:{id,result})}
   private signalChild(signal:'SIGTERM'|'SIGKILL'){
-    if(this.child.exitCode!==null||this.child.signalCode!==null)return;
-    // A failed signal still leaves the writer reserved until close.
+    if(this.gone||this.child.exitCode!==null||this.child.signalCode!==null)return;
+    // A failed signal still leaves the writer reserved until exit.
     try{this.child.kill(signal)}catch{}
   }
   close(){
@@ -137,6 +156,7 @@ export class Rpc implements Channel{
     });
   }
   drain(force=false){
+    if(this.gone)return;
     if(!force||this.i.sharedEndpoint){this.child.stdin.end();return}
     if(this.forceTimer||this.child.exitCode!==null||this.child.signalCode!==null)return;
     // Only the owned stdio child may be signalled. Leave the second half
