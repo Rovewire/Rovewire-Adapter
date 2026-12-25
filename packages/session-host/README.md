@@ -56,7 +56,8 @@ new shares. If a folder moves, select it again to establish its identity.
   [session titles](https://agentclientprotocol.com/announcements/session-titles-stabilized).
   ZCode uses its native v4 title update and reads back the stored title.
   The stored response determines the resulting title.
-- ZCode v4 exposes native commands through `command.list`. The adapter uses
+- Read native slash commands with `input.candidates` and `kind: "command"`.
+  Invoke a listed command with `command.invoke`. ZCode v4 uses
   typed requests for `/compact`, `/goal <objective>` and `/goal resume`.
   When ZCode allows compaction, `context.compact` uses the same native
   operation. Nonempty instructions return `unsupported_semantics`.

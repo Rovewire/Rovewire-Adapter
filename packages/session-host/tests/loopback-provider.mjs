@@ -26,13 +26,16 @@ async function readBody(req) {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
 }
 
+const compactPrompt = text => typeof text === 'string' && /^\/(?:compact|compress)(?: |$)/.test(text);
+
 function conversation(protocol, body) {
   const items = protocol === 'responses' ? body.input : body.messages;
   if (protocol === 'responses' && typeof items === 'string') {
-    return { hasToolResult: false, resumed: Boolean(body.previous_response_id) };
+    return { hasToolResult:false, resumed:Boolean(body.previous_response_id),
+      ...(compactPrompt(items) && {hasCompactPrompt:true}) };
   }
   if (!Array.isArray(items) || !items.length || !items.every(isObject)) throw Error();
-  let hasToolResult = false, hasImage = false;
+  let hasToolResult = false, hasImage = false, hasCompactPrompt = false;
   let resumed = protocol === 'responses' && Boolean(body.previous_response_id);
   let sawAssistant = false;
   for (const item of items) {
@@ -41,6 +44,8 @@ function conversation(protocol, body) {
         || (protocol === 'responses' && item.type === 'function_call_output')) {
       hasToolResult = true;
     } else if (item.role === 'user') {
+      hasCompactPrompt ||= Array.isArray(item.content)
+        ? item.content.some(part => compactPrompt(part?.text)) : compactPrompt(item.content);
       if (Array.isArray(item.content)) hasImage ||= item.content.some(part =>
         /^(?:image|input_image|image_url)$/.test(part?.type) &&
         (typeof part.source?.data === 'string' ? !!part.source.data :
@@ -51,7 +56,7 @@ function conversation(protocol, body) {
       if (!hasToolResult) resumed ||= sawAssistant;
     }
   }
-  return { hasToolResult, resumed, ...(hasImage && {hasImage}) };
+  return { hasToolResult, resumed, ...(hasImage && {hasImage}), ...(hasCompactPrompt && {hasCompactPrompt}) };
 }
 
 function declaredTools(protocol, body) {
@@ -358,7 +363,7 @@ function responses(res, reply) {
  * step's optional text precedes the call. Exhausted scripts return finalText.
  *
  * requests contains only index, protocol ('chat', 'responses', 'messages'),
- * stream, hasToolResult, resumed, optional hasImage, toolCount and toolCalled in memory. No
+ * stream, hasToolResult, resumed, optional hasImage and hasCompactPrompt, toolCount and toolCalled. No
  * headers, prompts, results, arguments or schemas are logged or written to disk.
  * The random per-instance apiKey is non-enumerable. No real credentials needed.
  */

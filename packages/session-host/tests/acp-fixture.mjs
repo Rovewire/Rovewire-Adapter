@@ -68,7 +68,19 @@ function handleResponse({ id, result, error:failure }) {
 
 function handlePrompt(blocks) {
   const text = blocks[0].text;
-  if (text === 'interact' || text === 'cancel') {
+  if (scenario.startsWith('compact-')) {
+    assert.equal(text,'/compact preserve filenames');
+    if (scenario === 'compact-reject') {
+      chunk('/compact failed: private native diagnostic');
+      done();
+      return;
+    }
+    chunk('Context compaction scheduled — it will run right after the current turn finishes.');
+    done();
+    chunk('Compaction cancelled.', 'foreign');
+    update('agent_message_chunk', {messageId:'model', content:{type:'text',text:'Compaction cancelled.'}});
+    update('session_info_update', {title:'past prompt reply'});
+  } else if (text === 'interact' || text === 'cancel') {
     update('tool_call', { toolCallId:'read', status:'pending', title:'Read file', rawInput:{ path:'sample' } });
     update('tool_call_update', { toolCallId:'read', status:'in_progress' });
     ask(text === 'interact' ? 'approval' : 'cancel', 'session/request_permission', { sessionId, ...permission });
@@ -125,6 +137,14 @@ for await (const line of createInterface({ input:process.stdin })) {
         }, _meta:{ steering:{ supported:scenario === 'steer' } } });
       break;
     case 'session/list':
+      if (scenario.startsWith('compact-')) {
+        reply(id, {sessions:[]});
+        if (scenario === 'compact-success')
+          chunk('Compaction completed.\n- Messages compacted: 23\n- Tokens before: 2,170\n- Tokens after: 731');
+        if (scenario === 'compact-error') chunk('Compaction failed: private native diagnostic');
+        if (scenario === 'compact-closed') process.stdin.destroy();
+        break;
+      }
       assert.deepEqual(p, { cursor:'opaque/1==', cwd:process.cwd() });
       reply(id, { sessions:[{ sessionId:'source', cwd:p.cwd, title:'Example', updatedAt:'2026-01-02T00:00:00Z',
         _meta:{ private:true } }, { sessionId:'missing-root' }], nextCursor:'opaque/2==' });
@@ -165,7 +185,8 @@ for await (const line of createInterface({ input:process.stdin })) {
         reply(id, { sessionId:'different' });
         break;
       }
-      update('available_commands_update', { availableCommands:[{ name:'init', description:'Initialize' }] });
+      update('available_commands_update', {availableCommands:scenario.startsWith('compact-')
+        ? [{name:'compact'}] : [{name:'init', description:'Initialize'}]});
       update('available_commands_update', { availableCommands:[{ name:'foreign' }] }, 'foreign');
       if (method === 'session/load') {
         if (scenario === 'read-import') update('current_mode_update', { currentModeId:'auto' });
@@ -204,6 +225,10 @@ for await (const line of createInterface({ input:process.stdin })) {
     case 'session/cancel':
       assert.equal(id, undefined);
       assert.equal(p.sessionId, sessionId);
+      if (scenario === 'compact-cancel') {
+        chunk('Compaction cancelled.');
+        break;
+      }
       cancelled = true;
       finishCancellation();
       break;

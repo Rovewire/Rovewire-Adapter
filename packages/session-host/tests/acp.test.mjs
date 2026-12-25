@@ -363,3 +363,42 @@ test('session titles require the negotiated ACP capability and a stored value', 
   const older = await client(t);
   assert.equal(older.rename,undefined);
 });
+
+for (const [scenario,expected] of [['success','end_turn'],['error','failed'],['cancel','cancelled']]) {
+  test('Kimi waits for the native compaction result after ACP end_turn: ' + scenario, timed, async t => {
+    const ready = Promise.withResolvers();
+    const events = [];
+    const driver = await client(t, 'compact-' + scenario, {onEvent:event => {
+      events.push(event);
+      if (event.title === 'past prompt reply') ready.resolve();
+    }});
+    await driver.open();
+    const controller = new AbortController();
+    const result = driver.prompt({text:'/compact preserve filenames', signal:controller.signal, compact:true});
+    await ready.promise;
+    await assert.rejects(driver.prompt({text:'new task'}), {code:'session_busy'});
+    if (scenario === 'cancel') controller.abort();
+    else await driver.list();
+    assert.equal((await result).stopReason, expected);
+    assert.doesNotMatch(JSON.stringify(events),/private native diagnostic/);
+  });
+}
+
+test('Kimi compaction distinguishes a rejected command from an unconfirmed exit', timed, async t => {
+  const events = [];
+  const first = await client(t, 'compact-reject', {onEvent:event => events.push(event)});
+  await first.open();
+  const input = {text:'/compact preserve filenames',compact:true};
+  assert.equal((await first.prompt(input)).stopReason,'failed');
+  assert.doesNotMatch(JSON.stringify(events),/private native diagnostic/);
+  await first.close();
+  const ready = Promise.withResolvers();
+  const next = await client(t, 'compact-closed', {onEvent:event => {
+    if (event.title === 'past prompt reply') ready.resolve();
+  }});
+  await next.open();
+  const rejected = assert.rejects(next.prompt(input), {code:'outcome_unknown'});
+  await ready.promise;
+  await next.list().catch(() => {});
+  await rejected;
+});

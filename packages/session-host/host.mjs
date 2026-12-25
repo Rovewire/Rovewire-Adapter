@@ -6,7 +6,7 @@ import { Inventory, title, appendNativeHistory } from './inventory.mjs';
 import {
   alias, entry, exchange, isWrite, receipt, Rejection, respond, status,
 } from '@rovewire-labs/common/session-exchange';
-import { choices, directory, identifier, normalize, page, profile, selection } from './controls.mjs';
+import { choices, compactCommand, directory, identifier, normalize, page, profile, selection } from './controls.mjs';
 import { readChanges } from './changes.mjs';
 import { SessionPool } from './pool.mjs';
 import { prompt, Turn } from './turn.mjs';
@@ -62,8 +62,7 @@ export class Host {
   }
 
   #compactCommand(config) {
-    if (this.install.agent !== 'zcode') return;
-    return config?.commands.find(item => /^\/?(?:compact|compress)$/i.test(item.id))?.id;
+    return compactCommand(this.install.agent, this.install.version, config);
   }
 
   #observe(features, config) {
@@ -251,7 +250,7 @@ export class Host {
     }, {
       ...(own && {active_attempt_id:run.window.attempt, turn_id:run.window.turn,
         can_cancel:!run.abort.signal.aborted,
-        can_steer:!!slot?.session && !!slot.driver.capabilities.steer && !this.#locks.has(s.id) &&
+        can_steer:!run.compact && !!slot?.session && !!slot.driver.capabilities.steer && !this.#locks.has(s.id) &&
           !waiting.summary.blocking && !run.abort.signal.aborted}),
       can_respond:!!(writable && owner?.peer === peer && waiting?.summary.count),
       can_release:!!(writable && slot?.recoverable && !slot.busy && !run &&
@@ -471,29 +470,31 @@ export class Host {
     const compact = x.op === 'context.compact';
     const command = compact || x.op === 'command.invoke';
     const commandId = compact ? this.#compactCommand(s.config) : x.body.command_id;
-    const commandArgs = compact ? '' : x.body.arguments;
-    if (compact && x.body.instructions) fault('unsupported_semantics');
+    const commandArgs = compact ? x.body.instructions ?? '' : x.body.arguments;
+    if (compact && commandArgs && this.install.agent !== 'kimi-code') fault('unsupported_semantics');
     if (x.if_match.head !== head(s)) fault('stale_revision');
     if (x.body.acknowledged_queue_revision !== undefined) fault('unsupported_semantics');
     if (this.#active.size >= 2) fault('backpressure');
     if (command && !s.config.commands.some(item => item.id === commandId))
       fault('unsupported_capability');
+    const nativeCompact = compact || command && commandId === this.#compactCommand(s.config);
     const input = command
       ? {text:('/' + commandId.replace(/^\//,'') + ' ' + commandArgs).trimEnd(), images:[],
-        commandId, commandArgs}
+        commandId, commandArgs, compact:nativeCompact}
       : prompt(x, this.#flags.images && s.config?.imageInput !== false);
     if (!this.#pool.get(s.id) && s.native && !this.#flags.resume && !this.#flags.load)
       fault('history_unavailable');
     const attempt = randomUUID(), turn = randomUUID();
     const run = new Turn({peer, attempt, turn, root:s.root, changed:() => this.#notify(s.id)});
+    run.compact = nativeCompact;
     const ids = {attempt_id:attempt, turn_id:turn, client_message_id:x.body.client_message_id};
     if (command) delete ids.client_message_id;
     return {
       commit:() => {
-        if (!s.sequence && !s.origin && !s.nativeTitle) s.title = title(input.text || 'Image');
+        if (!compact && !s.sequence && !s.origin && !s.nativeTitle) s.title = title(input.text || 'Image');
         s.active = turn;
         this.#journal.event(s, 'turn.changed', turn, { turn_id:turn, status:'running' });
-        this.#journal.message(s, 'user', input.text, x.body.client_message_id);
+        if (!compact) this.#journal.message(s, 'user', input.text, x.body.client_message_id);
         this.#journal.save(s);
         return { receipt:receipt(x,'accepted',ids), ...(x.op === 'command.invoke' && {command_id:commandId}) };
       },
@@ -521,6 +522,7 @@ export class Host {
       // or dispatch a pending prompt using different native settings.
       if (changedSettings(before, slot.config)) fault('stale_revision');
       if (input.commandId && !slot.config.commands.some(item => item.id === input.commandId)) fault('stale_revision');
+      if (input.compact && this.#compactCommand(slot.config) !== input.commandId) fault('stale_revision');
       if (input.images.length && (!slot.driver.capabilities.images || slot.config.imageInput === false))
         fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);
@@ -599,7 +601,7 @@ export class Host {
         fault('unsupported_semantics');
       if (!run?.matches(x, peer) || x.if_match.head !== head(s)) fault('stale_revision');
       const driver = this.#pool.get(s.id)?.driver;
-      if (!driver?.capabilities.steer || !driver.steer) fault('unsupported_capability');
+      if (run.compact || !driver?.capabilities.steer || !driver.steer) fault('unsupported_capability');
       const {text} = prompt(x, false);
       await driver.steer(text);
       return {commit:() => ({

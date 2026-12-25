@@ -1,5 +1,6 @@
 import { watch } from 'node:fs';
 import { StdioRpc } from './rpc.mjs';
+import { compactCommand } from './controls.mjs';
 import { SessionConfig, failure } from './acp-config.mjs';
 import { messageText, TurnEvents } from './acp-events.mjs';
 import { invalidParams, respond } from './acp-interactions.mjs';
@@ -75,6 +76,42 @@ class Replay {
   }
 }
 
+// Kimi 2.11.0 acknowledges /compact before its background operation ends.
+// Keep the same prompt slot until its local, untagged completion arrives.
+// A normal model message, a different session or a transport exit cannot
+// establish success. Never forward the diagnostic from a failed provider.
+function kimiCompaction() {
+  const terminal = Promise.withResolvers();
+  let accepted = false;
+  return {
+    receive(update) {
+      if (update.sessionUpdate !== 'agent_message_chunk' || update.messageId != null ||
+          update.content?.type !== 'text' || typeof update.content.text !== 'string') return update;
+      const text = update.content.text;
+      if (/^Context compaction (started|scheduled) — /.test(text)) accepted = true;
+      else if (/^Compaction completed\.\n- Messages compacted: [\d,]+\n- Tokens before: [\d,]+\n- Tokens after: [\d,]+$/.test(text))
+        terminal.resolve('end_turn');
+      else if (text === 'Compaction cancelled.') terminal.resolve('cancelled');
+      else if (/^(?:\/compact|Compaction) failed:/.test(text)) {
+        accepted = true;
+        terminal.resolve('failed');
+        return {...update, content:textBlock('Compaction failed.')};
+      }
+      return update;
+    },
+    disconnected() { terminal.resolve(); },
+    async finish() {
+      if (!accepted) throw failure('outcome_unknown');
+      const deadline = setTimeout(() => terminal.resolve(), 180_000).unref();
+      try {
+        const stopReason = await terminal.promise;
+        if (!stopReason) throw failure('outcome_unknown');
+        return {stopReason};
+      } finally { clearTimeout(deadline); }
+    },
+  };
+}
+
 // Kimi waits for its project watchers before replying to session/new.
 // Some Windows redirectors (including WSL) cannot provide notifications.
 // Probe only the selected share. Do not edit settings or override an opt-in.
@@ -137,7 +174,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
       onEvent({ type:'config', config:config.snapshot });
     } else if (update.sessionUpdate === 'session_info_update' && stringId(update.title)) {
       onEvent({type:'title', title:update.title});
-    } else turn?.events.update(update);
+    } else turn?.events.update(turn.compaction?.receive(update) ?? update);
   }
 
   async function onRequest(method, params, { signal:requestSignal }) {
@@ -195,6 +232,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
       clientCapabilities:{ elicitation:{ form:{} }, session:{ configOptions:{ boolean:{} } }, plan:{} },
     }, { timeoutMs:30000 });
     capabilities = Object.freeze(negotiate(initialized));
+    void rpc.exited.then(() => turn?.compaction?.disconnected());
   } catch (err) {
     await rpc?.close();
     if (!rpc) throw translate(err, 'initialize');
@@ -344,12 +382,16 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     }
   }
 
-  async function prompt({ text, images = [], signal:cancel, onDispatch }) {
+  async function prompt({ text, images = [], signal:cancel, onDispatch, compact }) {
     requireIdle();
     if (cancel?.aborted) throw failure('cancelled');
     if (images.length && !capabilities.images) throw failure('unsupported_capability');
     const blocks = [textBlock(text), ...images.map(({ data, mimeType }) => ({ type:'image', data, mimeType }))];
     const active = { events:new TurnEvents(onEvent), controller:new AbortController() };
+    if (agent === 'kimi-code' && /^\/compact(?: |$)/.test(text)) {
+      if (compactCommand(agent, version, config.snapshot)) active.compaction = kimiCompaction();
+      else if (compact) throw failure('stale_revision');
+    }
     turn = active;
     let timer, uncertain = false;
     const abandon = () => {
@@ -369,6 +411,7 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
     try {
       const result = await call('session/prompt', { sessionId, prompt:blocks }, { timeoutMs:0, onDispatch });
       if (!stringId(result?.stopReason)) throw failure('outcome_unknown');
+      if (active.compaction && result.stopReason === 'end_turn') return await active.compaction.finish();
       return { stopReason:result.stopReason };
     } catch (err) {
       if (uncertain) throw failure('outcome_unknown');

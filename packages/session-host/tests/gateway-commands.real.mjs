@@ -9,12 +9,13 @@ import { requiredPath,withManagedGateway } from './gateway-support.mjs';
 import { startLoopbackProvider } from './loopback-provider.mjs';
 import { createProfile } from './native-profile.mjs';
 
-test('ZCode v4 handles a native compact after a completed exchange',{timeout:165000},async t=>{
-  const agent = 'zcode';
-  assert.equal(process.env.ROVEWIRE_AGENT,agent);
+const agent = process.env.ROVEWIRE_AGENT;
+test(agent + ' handles native compaction after a completed exchange',{timeout:300000},async t=>{
+  assert.ok(['zcode','kimi-code','minimax-code','hermes','copilot'].includes(agent));
   assert.ok(Object.values(networkInterfaces()).flat().every(a=>a.internal));
   const entry = requiredPath('ROVEWIRE_AGENT_ENTRY');
-  const installation = {entry_path:entry,kind:'managed_package',package_root:requiredPath('ROVEWIRE_AGENT_ROOT')};
+  const installation = {entry_path:entry,kind:process.env.ROVEWIRE_AGENT_KIND,
+    ...(process.env.ROVEWIRE_AGENT_ROOT && {package_root:requiredPath('ROVEWIRE_AGENT_ROOT')})};
   const root = mkdtempSync(join(tmpdir(),'rw-'));
   t.after(()=>rmSync(root,{recursive:true,force:true,maxRetries:3}));
   const provider = await startLoopbackProvider({requireAuth:false,reply:info =>
@@ -42,19 +43,28 @@ test('ZCode v4 handles a native compact after a completed exchange',{timeout:165
         t.diagnostic(JSON.stringify({op,end:final.payload.status,gaps:records.filter(e=>e.kind==='gap.recorded').map(e=>e.payload.code),calls:provider.requests.length}));
         assert.equal(final.payload.turn_id,receipt.turn_id);
         assert.equal(final.payload.status,'completed');
+        if (op === 'context.compact') {
+          assert.equal(records.filter(row => row.payload.role === 'user').length,3);
+          if (agent === 'kimi-code') {
+            const last = records.findLast(row=>row.payload.role === 'assistant');
+            assert.match(last.payload.blocks.map(b=>b.text).join(''),/Compaction completed/);
+          }
+        }
       }
       await submit('message.submit',{mode:'start',client_message_id:randomUUID(),
         content:[{id:'message',type:'text',text:'Summarize the working context of this sample.'}]});
       const {items} = await session('input.candidates',{kind:'command',query:''});
       t.diagnostic(JSON.stringify({version,commands:items.map(c=>c.id)}));
-      const compact = items.find(c=>c.id.replace(/^\//,'')==='compact');
+      const name = agent === 'hermes' ? 'compress' : 'compact';
+      const compact = items.find(c=>c.id.replace(/^\//,'')===name);
       assert.ok(compact,'No compact command published');
       await submit('command.invoke',{command_id:compact.id,arguments:''});
       const refreshed = await session('state.read');
       assert.ok(refreshed.capabilities.operations['context.compact'].enabled);
       await submit('message.submit',{mode:'start',client_message_id:randomUUID(),
         content:[{id:'followup',type:'text',text:'Summarize a second temporary task.'}]});
-      await submit('context.compact',{});
+      await submit('context.compact',agent === 'kimi-code' ? {instructions:'Preserve project details.'} : {});
+      assert.ok(!provider.requests.some(r=>r.hasCompactPrompt),'A slash command reached the model as user text');
       const state = await session('state.read');
       assert.ok(state.controls.can_submit);
     });

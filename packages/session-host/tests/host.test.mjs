@@ -1524,3 +1524,32 @@ test('an old writer cannot dispatch over an unseen native tail after a managed t
   await s.settled();
   assert.equal(r.native.prompts.length,2);
 });
+
+test('Kimi context compaction carries instructions without adding a user prompt', async t => {
+  const r = rig(t,'kimi-code','2.11.0');
+  r.native.initial.commands = [{id:'compact'}];
+  const s = await r.create();
+  assert.equal(s.manifest.operations['context.compact'].enabled,true);
+  const started = r.native.started.promise;
+  await s.call('context.compact',{instructions:'Keep filenames.'},{match:{head:s.head}});
+  const turn = await started;
+  assert.equal(turn.text,'/compact Keep filenames.');
+  assert.equal((await s.state()).controls.can_steer,false);
+  turn.finish();
+  assert.ok((await s.settled()).records.every(row=>row.payload.role !== 'user'));
+});
+
+test('a Kimi skill named compact cannot be invoked by a native context operation on cold resume', async t => {
+  const r = rig(t,'kimi-code','2.11.0');
+  r.native.initial.commands = [{id:'compact'}];
+  const s = await r.create();
+  await s.call('session.release');
+  const [external] = r.native.sessions.values();
+  external.config.commands.push({id:'skill:compact'});
+  const {receipt} = await s.call('context.compact',{},{match:{head:s.head}});
+  assert.equal(receipt.state,'accepted');
+  const {records,view} = await s.settled('failed');
+  assert.ok(records.some(row => row.kind === 'gap.recorded' && row.payload.code === 'stale_revision'));
+  await s.call('context.compact',{},{match:{head:view.head},error:'unsupported_capability'});
+  assert.equal(r.native.prompts.length,0);
+});

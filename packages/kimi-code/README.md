@@ -35,6 +35,11 @@ release and reopen the session. Local projects and shares that support
 notifications keep their normal behavior. An explicit `KIMI_CODE_WATCH`
 setting takes precedence.
 
+Kimi Code 2.11.0 runs `/compact` in the background. Rovewire waits for the
+native completion notice and supports instructions about what to retain.
+If a project has a skill named `compact`, the separate context action
+is unavailable because Kimi gives that skill precedence.
+
 On Windows, Kimi Code 2.11.0 can reject a relative `Read` or `Write` path
 inside a UNC project before requesting approval. Use the complete UNC file
 path in that case. Rovewire forwards the native approval options and does

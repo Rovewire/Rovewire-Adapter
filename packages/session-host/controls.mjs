@@ -29,6 +29,16 @@ export function normalize(config = {}) {
   return result;
 }
 
+// A workflow or a skill with the same name does not establish native
+// compaction. Kimi resolves skill:compact before its built-in command.
+export function compactCommand(agent, version, config) {
+  const commands = config?.commands ?? [];
+  if (agent === 'zcode') return commands.find(item => /^\/?(?:compact|compress)$/i.test(item.id))?.id;
+  if (agent === 'kimi-code' && version === '2.11.0' &&
+      !commands.some(item => item.id === 'skill:compact') && commands.some(item => item.id === 'compact'))
+    return 'compact';
+}
+
 export function page(items, body, revision) {
   const cursor = body.page ?? '';
   const offset = Number(cursor.split('.')[0]);
