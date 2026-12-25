@@ -50,7 +50,7 @@ import {
   toSummary
 } from './pi/discovery.js';
 import { PiDialogs } from './pi/dialogs.js';
-import { RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
+import { duringStartup, RpcPiRuntime, type OpenRuntimeOptions, type PiRuntime, type RuntimeFactory } from './pi/runtime.js';
 import { readPiModelDirectory, type PiModelChoice } from './pi/models.js';
 import type { HostDescribe, HostInputCandidate, HostInputKind, HostLive, HostLiveFrame, PiRuntimeStatus } from './protocol.js';
 import { fileCandidates } from './pi/references.js';
@@ -238,6 +238,8 @@ export class PiHostService {
   private readonly attemptSettleBaselines = new Map<string, number>();
   private readonly inflightSubmits = new Set<Promise<unknown>>();
   private readonly runtimeOpens = new Map<string, Promise<PiRuntime>>();
+  // An unverified runtime must never be exposed to session readers or writers.
+  private readonly failedStarts = new Map<string, PiRuntime>();
   private readonly runtimeProfiles = new Map<string, string>();
   private readonly cooling = new Map<string, NodeJS.Timeout>();
   private readonly users = new Map<string, number>();
@@ -249,7 +251,8 @@ export class PiHostService {
     string,
     { fingerprint: string; promise: Promise<OpenResult> }
   >();
-  private closing = false;
+  private readonly shutdown = new AbortController();
+  private get closing() { return this.shutdown.signal.aborted; }
   private recovering: Promise<RecoveryReport> | undefined;
   // Journal updates for one request are serialized so submit and cancel cannot
   // race the atomic file replacement.
@@ -295,7 +298,10 @@ export class PiHostService {
     this.factory = config.runtimeFactory ?? RpcPiRuntime.open;
   }
 
-  get busy(){return this.activeAttempts.size>0 || this.runtimeOpens.size>0 || this.managing.size>0}
+  get busy() {
+    return this.activeAttempts.size > 0 || this.runtimeOpens.size > 0 || this.managing.size > 0 ||
+      this.createFlights.size > 0 || this.failedStarts.size > 0;
+  }
 
   private sessions(path:string){
     if(!this.instanceId.startsWith('managed-'))return this.config.sessionDir;
@@ -413,6 +419,7 @@ export class PiHostService {
   }
 
   async open(peer: string, request: OpenRequest): Promise<OpenResult> {
+    this.shutdown.signal.throwIfAborted();
     const key = request.native_session_id;
     const previous = this.openFlights.get(key);
     const work = (async () => {
@@ -567,6 +574,9 @@ export class PiHostService {
     const fingerprint = sha256Hex(
       canonicalJson({ workspace_id: workspace.id, request_id: request.request_id, profile: profile.profile })
     );
+    if (this.failedStarts.has(sessionId) || this.drains.has(sessionId)) {
+      throw new HostError('busy', 'Pi writer is closing');
+    }
     const pending = this.createFlights.get(sessionId);
     if (pending) {
       if (pending.fingerprint !== fingerprint) {
@@ -656,18 +666,13 @@ export class PiHostService {
           entries: []
         };
       }
-      const opened = await this.openRuntime({
-        workspace: workspace.path,
+      const {runtime, state} = await this.openRuntime({
+        workspaceId: workspace.id,
         nativeSessionId: nativeId,
         profile: profile.profile,
         configDefault: true
       });
-      const runtime = opened.runtime;
       try {
-        const state = await runtime.state();
-        if (state.session_id !== nativeId) {
-          throw new HostError('conflict', 'Pi created a different session ID');
-        }
         const sessionFile = state.session_file;
         if (!sessionFile) throw new HostError('execution_failed', 'Pi did not report a session file');
         const binding: Binding = {
@@ -704,12 +709,11 @@ export class PiHostService {
           entries: []
         };
       } catch (error) {
-        await runtime.close();
-        this.removeRuntime(runtime);
+        await this.discardStartup(sessionId, runtime);
         throw error;
       }
     } catch (error) {
-      await this.releaseLease(sessionId);
+      if (!this.failedStarts.has(sessionId)) await this.releaseLease(sessionId);
       throw error;
     }
   }
@@ -1763,7 +1767,7 @@ export class PiHostService {
   // Invalidate the prior timer synchronously before a write can await I/O.
   private hold(id: string, write: boolean) {
     if (this.closing) throw new HostError('gateway_unavailable', 'the adapter is shutting down');
-    if (this.drains.has(id)) throw new HostError('busy', 'Pi writer is closing');
+    if (this.drains.has(id) || (write && this.failedStarts.has(id))) throw new HostError('busy', 'Pi writer is closing');
     if (write) this.stopCooling(id);
     this.users.set(id, (this.users.get(id) ?? 0) + 1);
     return { [Symbol.dispose]: () => {
@@ -1841,9 +1845,14 @@ export class PiHostService {
   }
 
   async close(): Promise<void> {
-    this.closing = true;
+    this.shutdown.abort(new HostError('gateway_unavailable', 'the adapter is shutting down'));
     for (const id of this.cooling.keys()) this.stopCooling(id);
-    await Promise.allSettled(this.drains.values());
+    // Wait for startup to either register the writer or transfer its lease
+    // to failedStarts before considering the remaining leases for release.
+    await Promise.allSettled([
+      ...this.drains.values(), ...this.openFlights.values(), ...this.runtimeOpens.values(),
+      ...[...this.createFlights.values()].map(flight => flight.promise)
+    ]);
     const closeRuntimes = async () => {
       const errors: unknown[] = [];
       for (const runtime of this.runtimes.values()) {
@@ -1855,8 +1864,17 @@ export class PiHostService {
           errors.push(error);
         }
       }
+      for (const [id, runtime] of this.failedStarts) {
+        try {
+          await runtime.close();
+          this.finishStartupExit(id, runtime);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      await Promise.allSettled(this.drains.values());
       for (const id of [...this.leasedSessions]) {
-        if (!this.runtimes.has(id)) await this.releaseLease(id);
+        if (!this.runtimes.has(id) && !this.failedStarts.has(id)) await this.releaseLease(id);
       }
       if (errors.length) throw new AggregateError(errors, 'Pi exit unconfirmed');
       this.windows.clear();
@@ -1921,6 +1939,9 @@ export class PiHostService {
       }
       return existing;
     }
+    if (this.failedStarts.has(binding.session_id) || this.drains.has(binding.session_id)) {
+      throw new HostError('busy', 'Pi writer is closing');
+    }
     const pending = this.runtimeOpens.get(binding.session_id);
     if (pending) return pending;
     const opening = (async () => {
@@ -1931,18 +1952,14 @@ export class PiHostService {
       if (!this.matchesBinding(file.header.cwd, binding)) {
         throw new HostError('grant_denied', 'session file moved outside its workspace');
       }
-      const opened = await this.openRuntime({
-        workspace: binding.workspace_path,
+      const {runtime} = await this.openRuntime({
+        workspaceId: binding.workspace_id,
+        nativeSessionId: binding.native_session_id,
         sessionFile: binding.session_file,
         profile
       });
-      const state = await opened.runtime.state();
-      if (state.session_id !== binding.native_session_id) {
-        await opened.runtime.close().catch(() => undefined);
-        throw new HostError('conflict', 'the opened Pi session does not match the binding');
-      }
-      this.registerRuntime(opened.sessionId, opened.runtime, digest);
-      return opened.runtime;
+      this.registerRuntime(binding.session_id, runtime, digest);
+      return runtime;
     })().finally(() => {
       this.runtimeOpens.delete(binding.session_id);
     });
@@ -1951,13 +1968,16 @@ export class PiHostService {
   }
 
   private async openRuntime(options: {
-    workspace: string;
-    nativeSessionId?: string;
+    workspaceId: string;
+    nativeSessionId: string;
     sessionFile?: string;
     profile: PiAgentProfile;
     /** Apply the adapter's configured provider/model as a new session's default only. */
     configDefault?: boolean;
-  }): Promise<{ runtime: PiRuntime; sessionId: string }> {
+  }): Promise<{ runtime: PiRuntime; state: PiSessionState }> {
+    if (this.closing) throw new HostError('gateway_unavailable', 'the adapter is shutting down');
+    const workspace = this.workspaceById(options.workspaceId).path;
+    const sessionId = this.localSessionId(options.workspaceId, options.nativeSessionId);
     const configuredTools = this.config.tools;
     let tools: string[] | undefined;
     if (options.profile.tools) {
@@ -1981,11 +2001,12 @@ export class PiHostService {
     const open: OpenRuntimeOptions = {
       piCli: this.config.piCli,
       ...(this.config.extensionPaths ? { extensionPaths: this.config.extensionPaths } : {}),
-      workspace: options.workspace,
+      workspace,
       agentDir: this.config.agentDir,
-      sessionDir: this.sessions(options.workspace),
-      ...(options.nativeSessionId ? { nativeSessionId: options.nativeSessionId } : {}),
-      ...(options.sessionFile ? { sessionFile: options.sessionFile } : {}),
+      sessionDir: this.sessions(workspace),
+      startupSignal: this.shutdown.signal,
+      onExitPending: runtime => this.retainStartup(sessionId, runtime),
+      ...(options.sessionFile ? { sessionFile: options.sessionFile } : { nativeSessionId: options.nativeSessionId }),
       ...(options.profile.model?.provider && options.profile.model.id
         ? { provider: options.profile.model.provider, model: options.profile.model.id }
         : options.configDefault && this.config.provider && this.config.model
@@ -1999,16 +2020,40 @@ export class PiHostService {
       ...(tools ? { tools } : {})
     };
     const runtime = await this.factory(open);
-    if (this.closing) {
-      await runtime.close().catch(() => undefined);
-      throw new HostError('gateway_unavailable', 'the adapter is shutting down');
+    try {
+      const state = await duringStartup(this.shutdown.signal, () => runtime.state());
+      this.shutdown.signal.throwIfAborted();
+      if (state.session_id !== options.nativeSessionId) {
+        throw new HostError('conflict', 'the opened Pi session does not match the binding');
+      }
+      return { runtime, state };
+    } catch (error) {
+      await this.discardStartup(sessionId, runtime);
+      throw error;
     }
-    const state = await runtime.state();
-    const sessionId = this.localSessionId(
-      this.workspaceIdForPath(options.workspace),
-      state.session_id
-    );
-    return { runtime, sessionId };
+  }
+
+  private async discardStartup(id: string, runtime: PiRuntime) {
+    try {
+      await runtime.close();
+    } catch {
+      this.retainStartup(id, runtime);
+      throw new HostError('outcome_unknown', 'Pi startup failed and process exit is pending');
+    }
+  }
+
+  private retainStartup(id: string, runtime: PiRuntime) {
+    this.failedStarts.set(id, runtime);
+    runtime.onExit(() => this.finishStartupExit(id, runtime));
+  }
+
+  private finishStartupExit(id: string, runtime: PiRuntime) {
+    if (this.failedStarts.get(id) !== runtime || this.drains.has(id)) return;
+    const drain = this.releaseLease(id).finally(() => {
+      this.failedStarts.delete(id);
+      this.drains.delete(id);
+    });
+    this.drains.set(id, drain);
   }
 
   private registerRuntime(
@@ -2081,12 +2126,6 @@ export class PiHostService {
     // A persisted binding is not a grant, including during recovery.
     const workspace = this.config.workspaces.find(item => item.id === binding.workspace_id);
     return !!workspace && samePath(binding.workspace_path, workspace.path) && inWorkspace(cwd, workspace.path);
-  }
-
-  private workspaceIdForPath(path: string): string {
-    const workspace = this.config.workspaces.find((item) => inWorkspace(path, item.path));
-    if (!workspace) throw new HostError('grant_denied', 'workspace is not registered');
-    return workspace.id;
   }
 
   private parseProfile(input: string | undefined, workspaceId: string): { profile: PiAgentProfile; digest: string } {

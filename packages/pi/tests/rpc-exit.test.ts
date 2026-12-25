@@ -152,3 +152,48 @@ test('Pi startup failure without pipes reports the native error and settles exit
   child.emit('close', -24, null);
   assert.equal(exited.mock.callCount(), 1);
 });
+
+test('a failed initialization hands the still-live Pi runtime back to its lease owner', async t => {
+  const {child, reply} = mockPi(t);
+  const retained = t.mock.fn((_runtime: import('../src/pi/runtime.js').PiRuntime) => {});
+  const failed = assert.rejects(RpcPiRuntime.open({
+    piCli: 'pi', workspace: '/workspace', agentDir: '/agent', sessionDir: '/sessions',
+    onExitPending: retained
+  }), {code:'outcome_unknown'});
+  child.stdout.write(reply({}) + '\n');
+  await setImmediate();
+  assert.ok(child.stdin.writableEnded);
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(child.kill.mock.callCount(), 1);
+  t.mock.timers.tick(1000);
+  await failed;
+  assert.equal(retained.mock.callCount(), 1);
+  const runtime = retained.mock.calls[0]!.arguments[0];
+  const exited = t.mock.fn();
+  runtime.onExit(exited);
+  assert.equal(exited.mock.callCount(), 0);
+  child.emit('exit', 1, null);
+  child.emit('close', 1, null);
+  await runtime.close();
+  assert.equal(exited.mock.callCount(), 1);
+});
+
+test('shutdown interrupts the initial Pi state read and waits for process exit', async t => {
+  const {child} = mockPi(t);
+  const controller = new AbortController();
+  const retained = t.mock.fn();
+  const failure = assert.rejects(RpcPiRuntime.open({
+    piCli:'pi', workspace:'/workspace', agentDir:'/agent', sessionDir:'/sessions',
+    startupSignal:controller.signal, onExitPending:retained
+  }), {name:'AbortError'});
+  assert.ok(child.stdin.readableLength);
+  controller.abort();
+  await setImmediate();
+  assert.equal(child.stdin.writableEnded, true);
+  assert.equal(child.kill.mock.callCount(), 0);
+  child.emit('exit', 0, null);
+  child.emit('close', 0, null);
+  await failure;
+  assert.equal(retained.mock.callCount(), 0);
+});
