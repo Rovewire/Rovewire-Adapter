@@ -220,14 +220,18 @@ export class Host {
 
   async update(workspaces) {
     if (this.#closing) fault('gateway_unavailable');
-    const revoked = Object.entries(this.install.workspaces).some(([id, ws]) => {
-      const next = workspaces[id];
-      return !next || ws.root !== next.root ||
-        ['read', 'write', 'create'].some(key => ws[key].some(peer => !next[key].includes(peer)));
-    });
-    if (revoked) {
+    const revoked = new Set();
+    for (const [id, ws] of Object.entries(this.install.workspaces)) {
+      const next = Object.hasOwn(workspaces, id) && workspaces[id];
+      if (!next || ws.root !== next.root ||
+          ['read', 'write', 'create'].some(key => ws[key].some(peer => !next[key].includes(peer))))
+        revoked.add(id);
+    }
+    if (revoked.size) {
       if (this.busy) fault('session_busy');
-      await this.#pool.prune(() => false);
+      // An unrelated mount disappearing must not withdraw a native question
+      // that is still live on an unchanged grant.
+      await this.#pool.prune(slot => slot.session && !revoked.has(slot.session.workspace));
     }
     if (this.#creatingNative) fault('session_busy');
     this.#inventory.reconcile(this.#journal, workspaces);

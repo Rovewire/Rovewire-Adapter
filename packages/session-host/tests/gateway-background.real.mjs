@@ -27,7 +27,9 @@ test('Kimi keeps an unanswered background form across a completed turn', {timeou
   }});
   try {
     const profile = await createProfile({agent:'kimi-code',entry,root,provider});
-    await withManagedGateway(t,{root,entry,profile},async ({call, host_ref, version}) => {
+    await withManagedGateway(t,{root,entry,profile},async ({call, host_ref, version, writable}) => {
+      const other = mkdtempSync(join(root,'secondary-'));
+      await writable(other);
       const {hosts} = await call('host.describe');
       const opened = await call('session.create',{host_ref,workspace_id:'ws'},{profile:{}},
         {profile_epoch:hosts[0].profile_epoch});
@@ -54,6 +56,8 @@ test('Kimi keeps an unanswered background form across a completed turn', {timeou
       const {pending:[card]} = await session('interaction.read');
       assert.equal(card.kind,'request_user_input');
       assert.equal(card.is_blocking,false);
+      await writable();
+      assert.deepEqual((await session('interaction.read')).pending,[card]);
       const next = await prompt('Continue independently of the pending question.');
       assert.equal(next.pending_interactions_summary.count,1);
       assert.deepEqual((await session('interaction.read')).pending,[card]);

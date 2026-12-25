@@ -2241,3 +2241,26 @@ for (const fork of [false,true]) {
     await s.settled();
   });
 }
+
+test('withdrawing another workspace keeps the original native background form answerable', async t => {
+  const r = rig(t,'kimi-code','2.11.0');
+  const s = await r.create();
+  const {turn} = await s.begin('background');
+  const answer = turn.ask(detachedQuestion);
+  turn.finish();
+  await s.settled();
+  const {pending:[card]} = await s.call('interaction.read');
+  await r.host.update({project:r.install.workspaces.project});
+  const reconnected = await r.bind(s.session);
+  assert.deepEqual((await reconnected.call('interaction.read')).pending,[card]);
+  await respond(reconnected,card,detachedAnswer);
+  assert.deepEqual(await answer,{answers:[['md']]});
+  assert.equal(r.native.connections.length,1);
+  const next = await reconnected.begin('another form');
+  const withdrawn = next.turn.ask(detachedQuestion);
+  next.turn.finish();
+  await reconnected.settled();
+  await r.host.update({});
+  assert.equal(await withdrawn,null);
+  assert.equal(r.host.processCount,0);
+});
