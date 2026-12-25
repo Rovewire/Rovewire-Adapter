@@ -33,6 +33,7 @@ export async function startSessionHost(c, {home, token, table, verify, adapterVe
     version:native.version, port:server.address().port,
     busy:() => host.busy,
     inventory:() => host.inventory(),
+    abortInventory:() => host.abortInventory(),
     update:grants => { native.verify(); return host.update(table(grants)); },
     stop:() => server.shutdown(),
   };

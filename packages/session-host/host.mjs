@@ -210,6 +210,8 @@ export class Host {
     return Object.fromEntries(Object.entries(workspaces).filter(([id]) => available.has(id)));
   }
 
+  abortInventory() { this.#inventory.abort(); }
+
   // Discovery lists native handles without opening a session or sending a
   // prompt. Only an exact, authorized workspace can import a native record.
   async inventory() {
@@ -879,7 +881,7 @@ export class Host {
     this.#closing = true;
     for (const id of this.#signals.keys()) this.#notify(id);
     for (const run of this.#active.values()) run.cancel();
-    this.#inventory.abort();
+    this.abortInventory();
     this.#pool.abort();
     await Promise.allSettled([...this.#operations, this.#scanning]);
     await Promise.allSettled([...this.#active.values()].map(run => run.done));

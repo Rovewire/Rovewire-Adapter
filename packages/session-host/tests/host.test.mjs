@@ -2301,3 +2301,20 @@ test('a native scan checks grants again after listing and isolates a replaced pr
   assert.equal(r.native.connections.length,started);
   assert.equal(r.host.processCount,0);
 });
+
+test('owner disconnect aborts only the running inventory and releases its slot', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const [session] = r.native.connections;
+  const scan = r.host.inventory();
+  const listing = r.native.connections.at(-1);
+  assert.notEqual(listing, session);
+  r.host.abortInventory();
+  assert.equal(listing.signal.aborted, true);
+  await assert.rejects(scan, {code:'host_unavailable'});
+  await listing.exited;
+  assert.equal(session.signal.aborted, false);
+  assert.equal((await s.state()).controls.can_submit, true);
+  await r.host.inventory();
+  assert.notEqual(r.native.connections.at(-1), listing);
+});

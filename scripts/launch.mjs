@@ -211,20 +211,76 @@ async function start(c, instanceId, verify) {
     async update(g){install.workspaces=table(g);await host.discoverHistory();},stop:()=>server.shutdown()};
 }
 
-async function* frames() {
-  let bytes=Buffer.alloc(0);
-  for await (const data of process.stdin) {
-    bytes=Buffer.concat([bytes,data]);
-    while(bytes.length>=4){
-      const n=bytes.readUInt32BE();
-      if(n>1048576)fail('invalid_request');
-      if(bytes.length<n+4)break;
-      yield JSON.parse(bytes.subarray(4,n+4).toString());
-      bytes=bytes.subarray(n+4);
+const maxFrame = 1048576;
+function ownerPipe(input) {
+  let bytes = Buffer.alloc(0);
+  let overflow = false;
+
+  async function* frames() {
+    for await (const data of input) {
+      bytes = Buffer.concat([bytes, data]);
+      while (bytes.length >= 4) {
+        const n = bytes.readUInt32BE();
+        if (n > maxFrame) fail('invalid_request');
+        if (bytes.length < n + 4) break;
+        const request = JSON.parse(bytes.subarray(4, n + 4).toString());
+        bytes = bytes.subarray(n + 4);
+        yield request;
+        if (overflow) fail('invalid_request');
+      }
     }
   }
+
+  async function inventory(runtime) {
+    if (!runtime.abortInventory) return runtime.inventory();
+    if (input.readableEnded || input.destroyed) fail('inventory_unavailable');
+
+    // The iterator is suspended at yield. A final stop frame can keep Node
+    // from emitting end until we consume it. Read ahead one frame's worth
+    // of bytes, leaving all parsing, dispatch and replies on the owner loop.
+    if (bytes.length > maxFrame + 4) {
+      overflow = true;
+      fail('invalid_request');
+    }
+    const pending = [bytes];
+    let size = bytes.length;
+    let cancelled = false;
+    const cancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      runtime.abortInventory();
+    };
+    const read = () => {
+      const data = input.read();
+      if (!data) return;
+      size += data.length;
+      if (size > maxFrame + 4) {
+        overflow = true;
+        input.off('readable', read);
+        cancel();
+      } else pending.push(data);
+    };
+    input.on('readable', read);
+    input.once('end', cancel);
+    input.once('close', cancel);
+    input.once('error', cancel);
+    try {
+      const scan = runtime.inventory();
+      read();
+      return await scan;
+    } finally {
+      input.off('readable', read);
+      input.off('end', cancel);
+      input.off('close', cancel);
+      input.off('error', cancel);
+      if (!overflow && pending.length > 1) bytes = Buffer.concat(pending, size);
+    }
+  }
+
+  return {frames, inventory};
 }
 function send(value) {
+  if (process.stdout.destroyed) return;
   const data=Buffer.from(JSON.stringify(value));
   const header=Buffer.alloc(4);
   header.writeUInt32BE(data.length);
@@ -241,79 +297,104 @@ function remember(grants) {
     knownRoots.set(g.workspace_id,identity);
   }
 }
-let config, runtime, verify, revision=0;
-try {
-  for await (const request of frames()) {
-    if (!config) {
-      const instance_id=process.argv[2];
-      if(!validLaunchContract(request) || request.agent_id!==JSON.parse(readFileSync(new URL('adapter.json',import.meta.url))).agent_id ||
-        !/^managed-[0-9]+-[a-z0-9]+$/.test(instance_id))fail('invalid_request');
-      config=request;
-      verify=checkPaths(config,config.workspaces);
-      remember(config.workspaces);
-      runtime=await start(config,instance_id,scope=>verify(scope));
-      const {port,version,agent_dir,session_dir}=runtime;
-      send({ready:true,...(runtime.health?{provider_health:true}:{}),instance_id,installation_id:config.installation_id,host_ref:config.host_ref,
-        generation:config.generation,port,version,agent_dir,session_dir});
-    } else if(request.op==='health' && runtime.health) {
-      send({provider_error:runtime.health()??null});
-    } else if(request.op==='host.inventory'&&request.host_ref===config.host_ref&&request.generation===config.generation){
-      // Only the private owner pipe sees candidate paths. Never publish titles or handles.
-      try{
-        const roots=new Map();
-        const identities=new Map();
-        const grants=config.workspaces.map(g=>g.path);
-        for(const {path:raw,count} of await runtime.inventory()){
-          const path=localPath(raw, process.platform==='win32', grants);
-          if(!path)continue;
-          if(!identities.has(path))identities.set(path,workspaceIdentity(path,grants));
-          const id=identities.get(path);
-          if(!id)continue;
-          if(!roots.has(id)){
-            try{
-              const root=native(path);
-              checkPaths(config,[{path:root,read:[],write:[],create:[]}]);
-              roots.set(id,{path:root,count:0});
-            }catch{identities.set(path,undefined);continue}
+async function openAdapter(config, instance_id) {
+  if (!validLaunchContract(config) || config.agent_id !== JSON.parse(readFileSync(new URL('adapter.json',import.meta.url))).agent_id ||
+      !/^managed-[0-9]+-[a-z0-9]+$/.test(instance_id)) fail('invalid_request');
+  let verify = checkPaths(config, config.workspaces);
+  remember(config.workspaces);
+  const runtime = await start(config, instance_id, scope => verify(scope));
+  async function update(workspaces) {
+    // An unplugged share must be revocable without touching it. Keep the
+    // original launcher, profile, token and state identities pinned.
+    verify(false);
+    const next = checkPaths(config, workspaces);
+    remember(workspaces);
+    await runtime.update(workspaces);
+    config.workspaces = workspaces;
+    verify = next;
+  }
+  return {runtime, update};
+}
+
+export async function runOwner(input, send, open = openAdapter) {
+  const pipe = ownerPipe(input);
+  let config, runtime, update, revision = 0, status = 0;
+  try {
+    for await (const request of pipe.frames()) {
+      if (!config) {
+        const instance_id = process.argv[2];
+        config = request;
+        ({runtime, update} = await open(config, instance_id));
+        const {port,version,agent_dir,session_dir}=runtime;
+        send({ready:true,...(runtime.health?{provider_health:true}:{}),instance_id,installation_id:config.installation_id,host_ref:config.host_ref,
+          generation:config.generation,port,version,agent_dir,session_dir});
+      } else if(request.op==='health' && runtime.health) {
+        send({provider_error:runtime.health()??null});
+      } else if(request.op==='host.inventory'&&request.host_ref===config.host_ref&&request.generation===config.generation){
+        // Only the private owner pipe sees candidate paths. Never publish titles or handles.
+        try{
+          const roots=new Map();
+          const identities=new Map();
+          const grants=config.workspaces.map(g=>g.path);
+          for(const {path:raw,count} of await pipe.inventory(runtime)){
+            const path=localPath(raw, process.platform==='win32', grants);
+            if(!path)continue;
+            if(!identities.has(path))identities.set(path,workspaceIdentity(path,grants));
+            const id=identities.get(path);
+            if(!id)continue;
+            if(!roots.has(id)){
+              try{
+                const root=native(path);
+                checkPaths(config,[{path:root,read:[],write:[],create:[]}]);
+                roots.set(id,{path:root,count:0});
+              }catch{identities.set(path,undefined);continue}
+            }
+            roots.get(id).count+=count;
           }
-          roots.get(id).count+=count;
-        }
-        const result={roots:[...roots.values()]};
-        if(Buffer.byteLength(JSON.stringify(result))>900000)fail('inventory_limit');
-        send(result);
-      }catch{send({error:'inventory_unavailable'})}
-    } else if(request.op==='stop'&&await runtime.busy()) {
-      send({error:'wait_confirmation'});
-    } else if(request.op==='stop'){
-      await runtime.stop();
-      runtime=undefined;
-      send({stopped:true});
-      break;
-    } else {
-      if(!validHostUpdateGrantsRequest(request)||request.host_ref!==config.host_ref||
-        request.generation!==config.generation||request.expected_grants_revision!==revision)fail('invalid_request');
-      const additive=config.workspaces.every(g=>request.workspaces.some(n=>
-        n.workspace_id===g.workspace_id&&n.path===g.path&&['read','write','create'].every(k=>
-          g[k].length===n[k].length&&g[k].every(p=>n[k].includes(p)))));
-      if((!additive||config.agent_id==='pi')&&await runtime.busy()){
+          const result={roots:[...roots.values()]};
+          if(Buffer.byteLength(JSON.stringify(result))>900000)fail('inventory_limit');
+          send(result);
+        }catch{send({error:'inventory_unavailable'})}
+      } else if(request.op==='stop'&&await runtime.busy()) {
         send({error:'wait_confirmation'});
-        continue;
+      } else if(request.op==='stop'){
+        const closing=runtime;
+        runtime=undefined;
+        await closing.stop();
+        send({stopped:true});
+        break;
+      } else {
+        if(!validHostUpdateGrantsRequest(request)||request.host_ref!==config.host_ref||
+          request.generation!==config.generation||request.expected_grants_revision!==revision)fail('invalid_request');
+        const additive=config.workspaces.every(g=>request.workspaces.some(n=>
+          n.workspace_id===g.workspace_id&&n.path===g.path&&['read','write','create'].every(k=>
+            g[k].length===n[k].length&&g[k].every(p=>n[k].includes(p)))));
+        if((!additive||config.agent_id==='pi')&&await runtime.busy()){
+          send({error:'wait_confirmation'});
+          continue;
+        }
+        await update(request.workspaces);
+        send({op:request.op,host_ref:config.host_ref,generation:config.generation,grants_revision:++revision});
       }
-      // An unplugged share must be revocable without touching it. Keep the
-      // original launcher, profile, token and state identities pinned.
-      verify(false);
-      const next=checkPaths(config,request.workspaces);
-      remember(request.workspaces);
-      await runtime.update(request.workspaces);
-      config.workspaces=request.workspaces;
-      verify=next;
-      send({op:request.op,host_ref:config.host_ref,generation:config.generation,grants_revision:++revision});
+    }
+  } catch(error) {
+    const code=error.code || error.message;
+    send({error:/^[a-z_]{1,48}$/.test(code)?code:'adapter_failed'});
+    status=1;
+  } finally {
+    if (runtime) {
+      try { await runtime.stop(); }
+      catch { status=1; }
     }
   }
-} catch(error) {
-  const code=error.code || error.message;
-  send({error:/^[a-z_]{1,48}$/.test(code)?code:'adapter_failed'});
-  process.exitCode=1;
-} finally {
-  if(runtime)await runtime.stop().catch(()=>{process.exitCode=1;});
+  return status;
+}
+
+if (import.meta.main) {
+  // A departing owner can close both ends before the final reply is written.
+  process.stdout.on('error', () => {
+    process.exitCode = 1;
+    process.stdin.destroy();
+  });
+  if (await runOwner(process.stdin, send)) process.exitCode=1;
 }
