@@ -464,7 +464,8 @@ export class Host {
     if (command && !s.config.commands.some(item => item.id === x.body.command_id))
       fault('unsupported_capability');
     const input = command
-      ? {text:('/' + x.body.command_id.replace(/^\//,'') + ' ' + x.body.arguments).trimEnd(), images:[]}
+      ? {text:('/' + x.body.command_id.replace(/^\//,'') + ' ' + x.body.arguments).trimEnd(), images:[],
+        commandId:x.body.command_id, commandArgs:x.body.arguments}
       : prompt(x, this.#flags.images && s.config?.imageInput !== false);
     if (!this.#pool.get(s.id) && s.native && !this.#flags.resume && !this.#flags.load)
       fault('history_unavailable');
@@ -488,12 +489,12 @@ export class Host {
           delete warm.pending;
         }
         this.#active.set(s.id, run);
-        run.done = this.#execute(s, input, run, command ? x.body.command_id : undefined);
+        run.done = this.#execute(s, input, run);
       },
     };
   }
 
-  async #execute(s, input, run, commandId) {
+  async #execute(s, input, run) {
     const before = s.config;
     let outcome = 'unknown', gap, slot;
     let dispatched = false;
@@ -505,7 +506,7 @@ export class Host {
       // or dispatch a pending prompt using different native settings.
       if (['provider','model','reasoning','mode','permission'].some(key =>
           before?.[key] !== undefined && before[key] !== slot.config[key])) fault('stale_revision');
-      if (commandId && !slot.config.commands.some(item => item.id === commandId)) fault('stale_revision');
+      if (input.commandId && !slot.config.commands.some(item => item.id === input.commandId)) fault('stale_revision');
       if (input.images.length && (!slot.driver.capabilities.images || slot.config.imageInput === false))
         fault('unsupported_semantics');
       this.#workspace(run.peer, s.workspace, true);

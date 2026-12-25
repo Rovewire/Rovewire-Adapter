@@ -31,8 +31,76 @@ export function nativeFailure(detail, fallback = 'execution_failed') {
 }
 
 const maxLine = 16 * 1024 * 1024;
+const maxPickerDrain = 64 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const validId = id => Number.isSafeInteger(id) || (typeof id === 'string' && id.length <= 256);
+
+// The native reader calls toString('utf8') on each pipe chunk independently.
+// Escape UTF-16 code units (including both halves of a surrogate pair) so any
+// byte boundary is safe. Bound the replacement work before joining the line.
+function encodeLine(message) {
+  const json = JSON.stringify(message);
+  if (json.length >= maxLine) throw failure('payload_too_large');
+  if (!/[^\x00-\x7f]/.test(json)) return json + '\n';
+  const escape = unit => '\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0');
+  const block = 16384;
+  let line = '';
+  for (let i = 0; i < json.length; i += block) {
+    line += json.slice(i, i + block).replace(/[^\x00-\x7f]/g, escape);
+    // ASCII length is the wire byte count. Reserve one byte for LF.
+    if (line.length >= maxLine) throw failure('payload_too_large');
+  }
+  return line + '\n';
+}
+
+// A compatibility resume returns the full history, including inline images.
+// Keep JSON syntax, escapes and UTF-8 intact for validation, eliding only long
+// ASCII runs inside strings. Never deliver the compacted value to a caller.
+class PickerDrain {
+  #buffer;
+  #length = 0;
+  #quoted = false;
+  #escaped = false;
+  #run = 0;
+
+  constructor(pending, buffer, length, part) {
+    // Match the native serializer's success prefix exactly, including the
+    // numeric ID and its delimiter. An ID in a nested field cannot opt in.
+    const previous = buffer.subarray(0, length);
+    const header = Buffer.concat([previous, part], 48).toString('latin1');
+    const match = /^\{"id":([1-9]\d{0,15}),"result":\{/.exec(header);
+    this.id = Number(match?.[1]);
+    if (!pending.get(this.id)?.optionalModelPicker) throw failure('invalid_response');
+
+    // Compaction only removes bytes, so the write cursor can never overtake
+    // the reader. Reuse the accumulated line instead of retaining two copies.
+    this.#buffer = buffer.length === maxLine ? buffer : Buffer.allocUnsafe(maxLine);
+    this.append(previous);
+    this.append(part);
+  }
+
+  append(bytes) {
+    for (const byte of bytes) {
+      if (this.#quoted && !this.#escaped && byte >= 32 && byte < 128 && byte !== 34 && byte !== 92) {
+        // Keep more than a complete \uXXXX escape across arbitrary chunks.
+        if (++this.#run > 256) continue;
+      } else {
+        this.#run = 0;
+        if (this.#escaped) this.#escaped = false;
+        else if (byte === 34) this.#quoted = !this.#quoted;
+        else if (this.#quoted && byte === 92) this.#escaped = true;
+      }
+      if (this.#length === maxLine) throw failure('invalid_response');
+      this.#buffer[this.#length++] = byte;
+    }
+  }
+
+  validate() {
+    const msg = JSON.parse(decoder.decode(this.#buffer.subarray(0, this.#length)));
+    if (msg.id !== this.id || Object.keys(msg).length !== 2 || !msg.result ||
+        typeof msg.result !== 'object' || Array.isArray(msg.result)) throw failure('invalid_response');
+  }
+}
 
 export class ZCodeRpc {
   #child;
@@ -42,6 +110,7 @@ export class ZCodeRpc {
   #onWire;
   #onState;
   #deferred;
+  #drain;
 
   constructor({ command, args, env, cwd, signal }, onWire, onState) {
     if (!isAbsolute(command) || !isAbsolute(cwd)) throw failure('invalid_host_binary');
@@ -56,18 +125,38 @@ export class ZCodeRpc {
       throw failure('unavailable');
     }
     // LF is the only delimiter. Decode after joining to preserve split UTF-8.
-    let parts = [], size = 0;
+    let buffer = Buffer.alloc(0), size = 0;
+    const append = part => {
+      const offset = size;
+      size += part.length;
+      if (size > maxPickerDrain) throw failure('invalid_response');
+      if (this.#drain) return this.#drain.append(part);
+      if (size > maxLine) {
+        this.#drain = new PickerDrain(this.#pending, buffer, offset, part);
+        buffer = Buffer.alloc(0);
+        return;
+      }
+      if (size > buffer.length) {
+        const capacity = Math.min(maxLine, Math.max(4096, size, buffer.length * 2));
+        const next = Buffer.allocUnsafe(capacity);
+        buffer.copy(next, 0, 0, offset);
+        buffer = next;
+      }
+      part.copy(buffer, offset);
+    };
     const onData = chunk => {
       try {
         for (let start = 0; start < chunk.length && !this.#io.closed;) {
           const end = chunk.indexOf(10, start);
-          const part = chunk.subarray(start, end < 0 ? chunk.length : end);
-          size += part.length;
-          if (size > maxLine) throw failure('invalid_response');
-          parts.push(part);
+          append(chunk.subarray(start, end < 0 ? chunk.length : end));
           if (end < 0) break;
-          if (size) this.#receive(JSON.parse(decoder.decode(Buffer.concat(parts, size))));
-          parts = [];
+          if (this.#drain) {
+            this.#drain.validate();
+            const { id } = this.#drain;
+            this.#drain = undefined;
+            this.#pending.get(id).finish(failure('payload_too_large'));
+          } else if (size) this.#receive(JSON.parse(decoder.decode(buffer.subarray(0, size))));
+          if (buffer.length > 65536) buffer = Buffer.alloc(0);
           size = 0;
           start = end + 1;
         }
@@ -78,9 +167,10 @@ export class ZCodeRpc {
     this.#io = superviseStdio(this.#child, {
       signal, onData,
       onStop:code => {
-        parts = [];
+        buffer = Buffer.alloc(0);
+        this.#drain = undefined;
         this.#deferred = this.#onWire = this.#onState = undefined;
-        for (const finish of this.#pending.values()) finish(failure(code));
+        for (const { finish } of this.#pending.values()) finish(failure(code));
       },
     });
     this.exited = this.#io.exited;
@@ -88,10 +178,8 @@ export class ZCodeRpc {
 
   #write(message, onDispatch) {
     if (!this.#io.writable) throw failure('unavailable');
-    const line = JSON.stringify(message) + '\n';
-    const length = Buffer.byteLength(line);
-    if (length > maxLine) throw failure('payload_too_large');
-    if (this.#child.stdin.writableLength + length > 2 * maxLine) throw failure('unavailable');
+    const line = encodeLine(message);
+    if (this.#child.stdin.writableLength + line.length > 2 * maxLine) throw failure('unavailable');
     this.#child.stdin.write(line);
     onDispatch?.();
   }
@@ -140,10 +228,10 @@ export class ZCodeRpc {
     if (id === undefined || Object.hasOwn(msg, 'error') === Object.hasOwn(msg, 'result')) {
       throw failure('invalid_response');
     }
-    this.#pending.get(id)?.(Object.hasOwn(msg, 'error') ? nativeFailure(msg.error) : null, msg.result);
+    this.#pending.get(id)?.finish(Object.hasOwn(msg, 'error') ? nativeFailure(msg.error) : null, msg.result);
   }
 
-  async call(method, params, { signal, timeoutMs = 30000, onResult, onDispatch } = {}) {
+  async call(method, params, { signal, timeoutMs = 30000, onResult, onDispatch, optionalModelPicker } = {}) {
     if (!this.#io.writable || this.#pending.size >= 64) throw failure('unavailable');
     if (signal?.aborted) throw failure('cancelled');
     const id = ++this.#seq;
@@ -162,10 +250,17 @@ export class ZCodeRpc {
           reject(failure('invalid_response'));
         }
       };
-      const abort = () => finish(failure('cancelled'));
-      const timer = setTimeout(() => finish(failure('timeout')), timeoutMs).unref();
+      const expire = code => {
+        finish(failure(code));
+        // An unfinished oversized line cannot outlive its sole exemption.
+        if (this.#drain?.id === id) this.#io.stop('invalid_response');
+      };
+      const abort = () => expire('cancelled');
+      const timer = setTimeout(() => expire('timeout'), timeoutMs).unref();
       signal?.addEventListener('abort', abort, { once: true });
-      this.#pending.set(id, finish);
+      this.#pending.set(id, {
+        finish, optionalModelPicker: method === 'session/resume' && optionalModelPicker === true,
+      });
       try { this.#write({ id, method, params }, onDispatch); }
       catch (err) { finish(failure(err?.code === 'payload_too_large' ? err.code : 'unavailable')); }
     });

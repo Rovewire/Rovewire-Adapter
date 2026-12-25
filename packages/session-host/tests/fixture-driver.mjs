@@ -82,7 +82,7 @@ export class FixtureDriver {
         return structuredClone(session.config);
       },
       steer: async text => { this.steers.push(text); },
-      prompt: async ({ text, images, signal, onDispatch }) => {
+      prompt: async ({ text, images, signal, onDispatch, commandId, commandArgs }) => {
         if (pending) throw failure('session_busy');
         onDispatch?.();
         const completion = Promise.withResolvers();
@@ -93,7 +93,7 @@ export class FixtureDriver {
         session.history.push({ role: 'user', text });
         let answer = '';
         const turn = {
-          text, images, signal, connection, config: structuredClone(session.config),
+          text, images, signal, connection, commandId, commandArgs, config: structuredClone(session.config),
           ask: options.request,
           emit: event => {
             if (event.type === 'text') answer += event.text;

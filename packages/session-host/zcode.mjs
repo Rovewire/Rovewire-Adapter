@@ -14,6 +14,62 @@ const validId = id => typeof id === 'string' && id.length > 0;
 const targetOf = ({ rowId, entityId }) => ({ rowId, entityId });
 const cas = state => ({ baseRevision: state.revision, baseLogEpoch: state.logEpoch });
 const terminal = new Set(['completedSuccess', 'completedInterrupted', 'failed', 'error']);
+const maxTextBytes = 64 * 1024;
+const commandName = id => id.replace(/^\//, '').toLowerCase();
+
+// V4 resolves init, workflow and published custom commands in its prompt
+// resolver. Compact and goal, in contrast, require typed submissions. The
+// CLI help includes forms that the app-server does not accept.
+function publishedCommands(commands, availability) {
+  return commands.flatMap(item => {
+    if (!validId(item?.name) || !/^\/?[^\s/][^\s]*$/u.test(item.name)) return [];
+    const name = commandName(item.name);
+    if (item.source === 'custom') {
+      // The custom resolver cannot claim reserved built-in names.
+      return ['compact', 'compress', 'goal', 'target', 'init', 'workflow'].includes(name) ? [] : [item];
+    }
+    if (item.source !== undefined && item.source !== 'builtin') return [];
+    if (name === 'compact' || name === 'compress') {
+      if (availability?.compact?.allowed === false) return [];
+      return [{ ...item, description: 'Compact the current conversation.' }];
+    }
+    if (name === 'goal' || name === 'target') {
+      return [{ ...item, description: availability?.resumeGoal?.allowed
+        ? 'Set or replace a goal with an objective, or use resume to continue the paused goal.'
+        : 'Set or replace a goal with an objective.' }];
+    }
+    return name === 'init' || name === 'workflow' ? [item] : [];
+  });
+}
+
+function slashCommand(id, args, text, config, state) {
+  if (!validId(id) || typeof args !== 'string') throw failure('invalid_request');
+  if (Buffer.byteLength(args) > maxTextBytes) throw failure('payload_too_large');
+  if (!config.commands.some(item => item.id === id)) throw failure('unsupported_capability');
+  const displayText = ('/' + id.replace(/^\//, '') + ' ' + args).trimEnd();
+  if (displayText !== text) throw failure('invalid_request');
+  if (state.inputRouting?.mode && state.inputRouting.mode !== 'startNow') throw failure('session_busy');
+  const name = commandName(id);
+  const input = args.trim();
+  if (name === 'compact' || name === 'compress') {
+    if (input) throw failure('unsupported_semantics');
+    return { type: 'compact', payload: {} };
+  }
+  if (name !== 'goal' && name !== 'target') return { type: 'sendText', payload: { text } };
+
+  const action = input.split(/\s+/, 1)[0].toLowerCase();
+  if (action === 'resume') {
+    if (input.length !== action.length) throw failure('unsupported_semantics');
+    if (!state.availability?.resumeGoal?.allowed) throw failure('unsupported_capability');
+    return { type: 'resumeGoal', payload: {}, base: cas(state) };
+  }
+  if (['pause', 'clear', 'show'].includes(action)) throw failure('unsupported_semantics');
+  const objective = action === 'replace' ? input.slice(action.length).trim() : input;
+  if (!objective) throw failure('invalid_request');
+  // The native goal schema counts Unicode code points, not UTF-16 units.
+  if (Array.from(objective).length > 4000) throw failure('payload_too_large');
+  return { type: 'sendGoalCommand', payload: { text: objective, displayText } };
+}
 
 function withdrawRequests(turn, pending) {
   if (!turn.requests.size) return;
@@ -66,7 +122,7 @@ export async function connect(options) {
   const workspace = { workspaceKey: cwd, workspacePath: cwd };
   const clientId = randomUUID(), connectionId = randomUUID();
   const topics = new Map();
-  const rpc = new ZCodeRpc(options, wire => topics.get(wire?.topic)?.receive(wire), modelUpdate);
+  const rpc = new ZCodeRpc(options, wire => topics.get(wire?.topic)?.receive(wire), sessionUpdate);
   let closed = false, opening = false, sessionId, state, current, active, catalog = emptyCatalog();
   let conversationFeed, listing, modelChoices = [], passive = false, readLocked = false;
   let titleInfo, renaming = false, selecting = false;
@@ -208,11 +264,30 @@ export async function connect(options) {
         item?.ref?.modelId === current.modelId)) record(current);
   }
 
-  function modelUpdate(event) {
+  function sessionUpdate(event) {
     if (closed || passive || !sessionId || event?.type !== 'state.updated' ||
         event.scope !== 'session' || event.sessionId !== sessionId ||
         (event.workspace && event.workspace.workspaceKey !== workspace.workspaceKey) ||
         !Number.isSafeInteger(event.revision) || event.revision < 0) return;
+    const turn = active;
+    if (turn?.goal && turn.submitted && !turn.ending) {
+      if (['goal_set', 'goal_replaced', 'goal_resumed'].includes(event.reason)) {
+        turn.goalRevision = event.revision;
+      } else if (['goal_continuation_completed', 'goal_continuation_failed'].includes(event.reason) &&
+          turn.goalRevision !== undefined && event.revision > turn.goalRevision) {
+        // A loop may yield to queued work without a final verifier. This
+        // notification has no command ID. Reconcile the coalesced V4 rows
+        // before considering it alongside our own terminal turn header.
+        const failed = event.reason === 'goal_continuation_failed';
+        void conversationFeed.refresh().then(() => {
+          if (turn !== active || turn.ending) return;
+          turn.loopEnded = failed ? 'failed' : 'completedSuccess';
+          advance(turn);
+        }).catch(() => {
+          if (turn === active && !turn.ending) shutdown(failure('outcome_unknown'));
+        });
+      }
+    }
     if (!Array.isArray(event.patch?.model?.available)) return;
     observeInputs(event.patch.model, event.revision);
     if (state?.sessionId === sessionId) updateConfig();
@@ -220,7 +295,9 @@ export async function connect(options) {
 
   function updateConfig() {
     const { provider, model } = state.config;
-    const next = configuration(state.config, catalog, modelChoices, modelInputs.get(modelKey(provider, model)));
+    const slashCommands = publishedCommands(catalog.slashCommands, state.availability);
+    const next = configuration(state.config, { ...catalog, slashCommands }, modelChoices,
+      modelInputs.get(modelKey(provider, model)));
     if (JSON.stringify(current) === JSON.stringify(next)) return;
     current = next;
     if (!opening && !passive) onEvent({ type: 'config', config: next });
@@ -243,7 +320,7 @@ export async function connect(options) {
     // session, the compatibility resume endpoint reuses its live record
     // and includes the model picker (session/read limits it to the current
     // entry). The conversation feed still owns the effective selection.
-    const snapshot = await rpc.call('session/resume', { sessionId, workspace })
+    const snapshot = await rpc.call('session/resume', { sessionId, workspace }, { optionalModelPicker:true })
       .catch(error => {
         if (error.code === 'cancelled' || error.code === 'unavailable') throw error;
         return null;
@@ -282,20 +359,26 @@ export async function connect(options) {
       if (active) withdrawRequests(active, state.pendingInteractions);
     } else {
       applyDeltas(state, deltas);
-      // Even a remove and re-add in one frame invalidates the old reply.
+      // Preserve intermediate evidence even when several state changes
+      // share a frame. Removing and re-adding a request invalidates it.
       for (const delta of deltas) {
-        if (!active?.requests.size) break;
-        if (delta.op === 'state.updated' && Object.hasOwn(delta.patch, 'pendingInteractions')) {
+        if (delta.op !== 'state.updated') continue;
+        if (Object.hasOwn(delta.patch, 'goal')) state.goal = delta.patch.goal;
+        if (active?.goal) {
+          const work = delta.patch.control?.activeWorks?.find(w => w.sourceCommandId === active.commandId);
+          if (work?.foregroundExecutionId) active.executionId = work.foregroundExecutionId;
+        }
+        if (active?.requests.size && Object.hasOwn(delta.patch, 'pendingInteractions')) {
           withdrawRequests(active, delta.patch.pendingInteractions);
         }
       }
     }
     if (!renaming && state.meta !== previous && (opening || state.revision >= revision)) updateTitle();
-    if (snapshot || deltas.some(d => d.patch?.config)) updateConfig();
+    if (snapshot || deltas.some(d => d.patch?.config || d.patch?.availability)) updateConfig();
     if (!active?.submitted) return;
     const turn = active;
     if (snapshot && state.total > state.rows.size && state.rows.keys().next().value > turn.before &&
-        ![...state.rows.values()].some(row => row.sourceCommandId === turn.commandId)) {
+        (turn.goal || ![...state.rows.values()].some(row => row.sourceCommandId === turn.commandId))) {
       // A forced snapshot contains only the native tail. Restore any omitted
       // rows in this turn before emitting later text or a terminal outcome.
       const view = state;
@@ -346,7 +429,7 @@ export async function connect(options) {
       pages.push(page.rows);
       before = page.rows[0]?.rowId;
       if (turn && (active !== turn || state !== view || before <= turn.before ||
-          page.rows.some(row => row.sourceCommandId === turn.commandId))) break;
+          (!turn.goal && page.rows.some(row => row.sourceCommandId === turn.commandId)))) break;
       more = page.hasMore;
     }
     return pages.reverse().flat();
@@ -505,7 +588,7 @@ export async function connect(options) {
       if (active === turn && !turn.ending) shutdown(failure('outcome_unknown'));
     }, 15000);
     if (!turn.accepted) return;
-    const work = state.control.activeWorks?.find(w => w.sourceCommandId === turn.commandId &&
+    const work = state.control.activeWorks?.find(w => ownsWork(turn, w) &&
       validId(w.foregroundExecutionId) && w.foregroundExecutionId.trim());
     if (!work) return;
     turn.stopping = true;
@@ -562,17 +645,52 @@ export async function connect(options) {
     else settle(turn, null, outcome === 'completedInterrupted' ? 'cancelled' : 'end_turn');
   }
 
+  function ownsWork(turn, work) {
+    if (work.sourceCommandId === turn.commandId) return true;
+    // The verifier shares the continuation loop's foreground execution,
+    // but its projection omits sourceCommandId.
+    return turn.goal && work.kind === 'goalVerifier' && !work.sourceCommandId &&
+      validId(turn.executionId) && work.foregroundExecutionId === turn.executionId;
+  }
+
+  // Bound missing admission evidence and gaps between goal iterations,
+  // never an active generation, verification or interaction.
+  function waitForEvidence(turn) {
+    if (turn.deadline || turn.signal?.aborted) return;
+    const deadline = turn.deadline = setTimeout(async () => {
+      try { await conversationFeed.refresh(); }
+      catch { /* The accepted input can no longer be attributed. */ }
+      if (active === turn && turn.deadline === deadline && !turn.ending) shutdown(failure('outcome_unknown'));
+    }, 30000);
+  }
+
   function advance(turn) {
     if (turn.ending || active !== turn || turn.recovering === state) return;
     const rows = [...state.rows.values()];
-    const source = rows.find(row => row.sourceCommandId === turn.commandId ||
+    // Setting a goal writes a completed controlOnly turn before any model
+    // work begins. All subsequent continuations reuse the same input ID.
+    const compact = turn.type === 'compact';
+    const headers = turn.goal || compact ? rows.filter(row => row.kind === 'turnHeader' &&
+      row.sourceCommandId === turn.commandId && row.executionKind !== 'controlOnly') : undefined;
+    const source = headers ? headers.at(-1) : rows.find(row => row.sourceCommandId === turn.commandId ||
       row.rootSourceCommandId === turn.commandId);
+    const marker = compact && rows.find(row => row.kind === 'timelineMarker' && row.marker?.type === 'compact' &&
+      row.sourceCommandId === turn.commandId)?.marker;
     if (source) turn.id = source.turnId;
-    const running = state.control.activeWorks?.some(w => w.sourceCommandId === turn.commandId);
-    if (!turn.id && !running && !turn.observed) return;
+    const work = state.control.activeWorks?.find(w => ownsWork(turn, w));
+    if (turn.goal && work?.foregroundExecutionId) turn.executionId = work.foregroundExecutionId;
+    const running = !!work;
+    if (!marker && !turn.id && !running && !turn.observed) return;
     turn.observed = true;
-    clearTimeout(turn.deadline);
-    if (turn.id) emitRows(turn, rows, onEvent);
+    if (headers?.length > 1) {
+      // A single frame (including a resync) may contain several iterations.
+      const groups = new Map(headers.map(h => [h.turnId, []]));
+      for (const row of rows) groups.get(row.turnId)?.push(row);
+      for (const [id, group] of groups) {
+        turn.id = id;
+        emitRows(turn, group, onEvent);
+      }
+    } else if (turn.id) emitRows(turn, rows, onEvent);
 
     const usage = state.usage?.contextWindow;
     if (usage && Number.isSafeInteger(usage.usedTokens) && usage.usedTokens >= 0 &&
@@ -587,10 +705,39 @@ export async function connect(options) {
         text: v.content, state: v.status === 'inProgress' ? 'in_progress' : v.status,
       })) });
     }
-    const header = rows.find(row => row.kind === 'turnHeader' && row.turnId === turn.id);
+    const header = headers ? source : rows.find(row => row.kind === 'turnHeader' && row.turnId === turn.id);
     const phase = state.control.phase;
-    const outcome = terminal.has(header?.state) ? header.state :
-      !running && terminal.has(phase) && header?.state !== 'running' ? phase : undefined;
+    let outcome = terminal.has(header?.state) ? header.state : undefined;
+    let waiting = false;
+    if (turn.goal) {
+      const status = state.goal?.status;
+      waiting = !header && !running && status !== 'verifying';
+      if (outcome === 'completedSuccess') {
+        if (running || status === 'verifying') outcome = undefined;
+        else if (status === 'failed') outcome = 'failed';
+        else if (status === 'paused' && phase === 'completedInterrupted') outcome = phase;
+        else if (status === 'active' || status === 'notSatisfied') {
+          outcome = turn.loopEnded;
+          waiting = !outcome;
+        }
+      }
+    } else if (compact) {
+      // A standalone manual compact may only have a timeline marker. Its
+      // control phase can still describe the previous conversation turn.
+      waiting = !header && !running && !marker;
+      if (!header && !running && marker) {
+        if (marker.status === 'success' || marker.status === 'noop') outcome = 'completedSuccess';
+        if (marker.status === 'failed') outcome = 'failed';
+        if (marker.status === 'cancelled') outcome = 'completedInterrupted';
+      }
+    } else if (!outcome && !running && terminal.has(phase) && header?.state !== 'running') {
+      outcome = phase;
+    }
+    if (waiting && turn.accepted && !state.pendingInteractions?.length) waitForEvidence(turn);
+    else {
+      clearTimeout(turn.deadline);
+      turn.deadline = undefined;
+    }
     if (outcome && turn.accepted) {
       void finish(turn, header, outcome).catch(() => settle(turn, failure('execution_failed')));
     } else if (!outcome) {
@@ -599,7 +746,7 @@ export async function connect(options) {
     }
   }
 
-  async function submit(turn, text, images) {
+  async function submit(turn, { type, payload, base }, images) {
     const attachments = [];
     for (const image of images) {
       attachments.push(await upload(rpc, workspace, connectionId, sessionId, image,
@@ -608,33 +755,32 @@ export async function connect(options) {
     if (active !== turn || turn.signal?.aborted) throw failure('cancelled');
     turn.submitted = true;
     turn.before = [...state.rows.keys()].at(-1) ?? -1;
-    const ack = await command('sendText', { text, ...(attachments.length && { attachments }) },
-      { commandId: turn.commandId, onDispatch: turn.onDispatch });
+    if (attachments.length) payload.attachments = attachments;
+    const ack = await command(type, payload, { commandId: turn.commandId, onDispatch: turn.onDispatch, base });
     if (active !== turn) return;
     if (ack.result?.delivery && ack.result.delivery !== 'startNow') throw failure('outcome_unknown');
     turn.accepted = true;
     advance(turn);
     if (turn.signal?.aborted) await stop(turn);
-    else if (!turn.observed) {
-      // A missing first frame must not leave a submitted prompt pending
-      // forever. This bounds admission only, never generation or user input.
-      turn.deadline = setTimeout(async () => {
-        try { await conversationFeed.refresh(); }
-        catch { /* The accepted input can no longer be attributed. */ }
-        if (active === turn && !turn.observed) shutdown(failure('outcome_unknown'));
-      }, 30000);
-    }
+    else if (!turn.observed) waitForEvidence(turn);
   }
 
-  async function prompt({ text, images = [], signal: turnSignal, onDispatch }) {
+  async function prompt({ text, images = [], commandId, commandArgs, signal: turnSignal, onDispatch }) {
     await requireSession();
     if (turnSignal?.aborted) throw failure('cancelled');
     if (active || renaming || ['running', 'prewarming'].includes(state.control.phase)) throw failure('session_busy');
     if (typeof text !== 'string' || !Array.isArray(images) || (!text.trim() && !images.length)) {
       throw failure('invalid_request');
     }
+    if (Buffer.byteLength(text) > maxTextBytes) throw failure('payload_too_large');
+    let submission = { type: 'sendText', payload: { text } };
+    if (commandId !== undefined || commandArgs !== undefined) {
+      if (images.length) throw failure('unsupported_semantics');
+      submission = slashCommand(commandId, commandArgs, text, current, state);
+    }
     const turn = active = {
       ...Promise.withResolvers(), commandId: randomUUID(), signal: turnSignal, onDispatch, sent: new Map(),
+      type: submission.type, goal: submission.type === 'sendGoalCommand' || submission.type === 'resumeGoal',
       diffPaths: new Set(), requests: new Map(), planUpdatedAt: state.plan?.updatedAt,
     };
     turn.abort = () => {
@@ -642,7 +788,7 @@ export async function connect(options) {
       void stop(turn);
     };
     turnSignal?.addEventListener('abort', turn.abort, { once: true });
-    turn.admission = submit(turn, text, images).catch(error => {
+    turn.admission = submit(turn, submission, images).catch(error => {
       if (active !== turn) return;
       if (error?.code === 'outcome_unknown') shutdown(error);
       else settle(turn, error);

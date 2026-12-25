@@ -736,6 +736,8 @@ test('command output on either side of a tool retains stream order in the live a
   await s.call('command.invoke', { command_id: 'review', arguments: 'src' }, { match });
   const turn = await started;
   assert.equal(turn.text, '/review src');
+  assert.equal(turn.commandId, 'review');
+  assert.equal(turn.commandArgs, 'src');
   const tool = { type: 'tool', id: 'search', name: 'search' };
   turn.emit({ type: 'text', text: 'Looking up references.' });
   turn.emit({ ...tool, status: 'running' });
@@ -1396,4 +1398,24 @@ test('an approval cannot become a background form even if an agent sends a backg
   assert.equal(await decision,null);
   const {view} = await s.settled();
   assert.equal(view.pending_interactions_summary.count,0);
+});
+
+test('only an explicit command can submit a typed ZCode invocation', async t => {
+  const r = rig(t,'zcode','0.18.4');
+  r.native.initial.commands = [{id:'goal',label:'Set a goal'}];
+  const s = await r.create();
+  const {turn} = await s.begin('/goal explain this command');
+  assert.equal(turn.commandId,undefined);
+  assert.equal(turn.commandArgs,undefined);
+  turn.finish();
+  const {view} = await s.settled();
+  const started = r.native.started.promise;
+  const args = '分析界面布局  ';
+  await s.call('command.invoke',{command_id:'goal',arguments:args},{match:{head:view.head}});
+  const goal = await started;
+  assert.equal(goal.commandId,'goal');
+  assert.equal(goal.commandArgs,args);
+  assert.equal(goal.text,'/goal 分析界面布局');
+  goal.finish();
+  await s.settled();
 });
