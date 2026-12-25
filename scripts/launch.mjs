@@ -53,6 +53,7 @@ function checkPaths(c, grants) {
   const state = pin(c.state_dir);
   const token = pin(c.token_file,false);
   const binary = pin(c.installation.entry_path,false);
+  if (!sessionAgents.includes(c.agent_id)) pin(process.execPath,false);
   if (process.platform==='win32') {
     const local=pin(join(process.env.LOCALAPPDATA,'Rovewire'));
     if(!contains(local,state)||state===local||!contains(local,token))fail('invalid_request');
@@ -247,18 +248,20 @@ try {
       // Only the private owner pipe sees candidate paths. Never publish titles or handles.
       try{
         const roots=new Map();
+        const identities=new Map();
         const grants=config.workspaces.map(g=>g.path);
         for(const {path:raw,count} of await runtime.inventory()){
           const path=localPath(raw, process.platform==='win32', grants);
           if(!path)continue;
-          const id=workspaceIdentity(path, grants);
+          if(!identities.has(path))identities.set(path,workspaceIdentity(path,grants));
+          const id=identities.get(path);
           if(!id)continue;
           if(!roots.has(id)){
             try{
               const root=native(path);
               checkPaths(config,[{path:root,read:[],write:[],create:[]}]);
               roots.set(id,{path:root,count:0});
-            }catch{continue}
+            }catch{identities.set(path,undefined);continue}
           }
           roots.get(id).count+=count;
         }

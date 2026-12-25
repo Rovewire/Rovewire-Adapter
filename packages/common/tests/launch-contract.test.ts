@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { validLaunchContract, validHostUpdateGrantsRequest, validHostUpdateGrantsReply,
   type LaunchContractV1 } from '@rovewire-labs/common/launch-contract';
 import * as common from '@rovewire-labs/common';
+import { readFileSync } from 'node:fs';
 
 const host = { host_ref: 'local:codex', generation: 1 };
 const launch: LaunchContractV1 = {
@@ -77,6 +78,8 @@ test('a WSL share cannot hold state or bypass normal path checks',()=>{
 });
 
 test('all packaged session agents are eligible, a lookalike package is not', () => {
+  const schema = JSON.parse(readFileSync('../../schemas/adapter.schema.json','utf8'));
+  assert.deepEqual(common.sessionAgents, schema.$defs.sessionId.enum);
   for (const agent_id of common.sessionAgents) {
     assert.ok(validLaunchContract({...launch, agent_id}));
     assert.ok(!validLaunchContract({...launch, agent_id:agent_id + '-other'}));

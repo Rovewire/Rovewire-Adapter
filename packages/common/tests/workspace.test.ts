@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { localPath, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
+import { localHistoryTarget, localPath, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
 
 test('network histories require an existing exact project before any filesystem lookup', () => {
   const root = '\\\\nas\\work\\my project';
@@ -26,4 +26,27 @@ test('selected paths reject remote redirects and reserved device components', ()
     assert.equal(selectedPath(share+'\\'+part,true),undefined);
     assert.equal(selectedPath('D:\\work\\'+part,true),undefined);
   }
+});
+
+test('installations keep their selected WSL path and project history understands mount aliases', () => {
+  const entry = '\\\\wsl.localhost\\Ubuntu\\mnt\\c\\tools\\cli.exe';
+  assert.equal(selectedPath(entry,true),entry);
+  assert.equal(selectedPath('/mnt/c/tools/cli.exe',true),undefined);
+  assert.equal(localPath(entry,true),'c:\\tools\\cli.exe');
+  assert.equal(localPath('/mnt/c/project',true),'c:\\project');
+});
+
+test('native history cannot probe descendants of a junction redirecting to a share', () => {
+  for (const target of ['\\\\server\\share\\dir','\\\\?\\UNC\\server\\share\\dir']) {
+    const seen:string[] = [];
+    const path = localHistoryTarget('D:\\old\\link\\project', current => {
+      seen.push(current);
+      if (current.endsWith('\\link')) return target;
+    });
+    assert.equal(path,undefined);
+    assert.deepEqual(seen,['D:\\old','D:\\old\\link']);
+  }
+  assert.equal(localHistoryTarget('D:\\old\\link\\project', current =>
+    current.endsWith('\\link') ? '..\\new' : undefined),'D:\\new\\project');
+  assert.equal(localHistoryTarget('C:\\cycle\\project', ()=>'C:\\cycle'),undefined);
 });
