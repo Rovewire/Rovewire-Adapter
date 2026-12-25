@@ -104,5 +104,10 @@ The production launcher's environment policy remains unchanged.
 The test requires a stable native conversation ID across a connector
 restart, both prior messages in the second model request, correct streamed
 text, two durable user and assistant pairs and exactly two provider requests
-despite replaying both submissions. It does not qualify Google sign-in,
+despite replaying both submissions. It also checks ACP replay by the ID
+reported by the CLI. Starting with [agy 1.6.4](https://antigravity.google/docs/changelog/),
+ACP listings omit headless sessions until interactive resume. The existing
+Rovewire journal keeps its entries across restarts.
+
+The test does not qualify Google sign-in,
 account eligibility, production endpoint selection or model quality.
