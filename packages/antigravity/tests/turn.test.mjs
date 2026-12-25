@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runTurn } from '../index.mjs';
@@ -102,6 +104,105 @@ test('accepts the exact prompt budget and a final result without a newline', asy
   options.prompt = 'x'.repeat(64 * 1024);
   assert.equal((await runTurn(options)).text, 'complete');
   assert.deepEqual(text, ['complete']);
+});
+
+// Drive root exit and the inherited pipes independently, without a real helper.
+function inheritedPipes(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null, signalCode: null, kill: assert.fail,
+  });
+  t.mock.method(childProcess, 'spawn', () => child);
+  const controller = new AbortController();
+  const text = [];
+  const pending = runTurn({ ...settings, signal: controller.signal, onText: delta => text.push(delta) });
+  const init = { event: 'init', conversation_id: id, init: { permission_mode: 'request-review' } };
+  child.stdout.write(JSON.stringify(init) + '\n');
+  function exit(code = 0, signal = null) {
+    child.exitCode = code;
+    child.signalCode = signal;
+    child.emit('exit', code, signal);
+  }
+  return { child, controller, exit, pending, text };
+}
+
+function success(response) {
+  return JSON.stringify({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', response } });
+}
+
+test('normal close delivers the trailing result without advancing the drain clock', async t => {
+  const { child, exit, pending } = inheritedPipes(t);
+  exit();
+  const ended = Promise.all([once(child.stdout, 'end'), once(child.stderr, 'end')]);
+  child.stdout.end(success('ok') + '\n');
+  child.stderr.end();
+  await ended;
+  child.emit('close', 0, null);
+  assert.equal((await pending).text, 'ok');
+});
+
+test('root exit drains split output and a complete final result even if both pipes stay open', async t => {
+  const { child, exit, pending, text } = inheritedPipes(t);
+  const step = { conversation_id: id, step_type: 'agent_response', text_delta: 'go 🌕' };
+  const tail = Buffer.from(JSON.stringify({ event: 'step_update', step_update: step }) + '\n' + success('go 🌕!'));
+  const split = tail.indexOf('🌕') + 1;
+  child.stdout.write(tail.subarray(0, split));
+  exit();
+  t.mock.timers.tick(250);
+  child.stdout.write(tail.subarray(split));
+  assert.deepEqual(text, ['go 🌕']);
+  t.mock.timers.tick(250);
+  assert.deepEqual(await pending, { conversationId: id, text: 'go 🌕!' });
+  assert.deepEqual(text, ['go 🌕', '!']);
+  assert.ok(child.stdin.destroyed && child.stdout.destroyed && child.stderr.destroyed);
+});
+
+test('inherited stderr cannot turn a timely clean exit into a timeout or late cancellation', async t => {
+  const { child, controller, exit, pending } = inheritedPipes(t);
+  const ended = once(child.stdout, 'end');
+  child.stdout.end(success('ok'));
+  await ended;
+  t.mock.timers.tick(4999);
+  exit();
+  controller.abort();
+  t.mock.timers.tick(500);
+  assert.equal((await pending).text, 'ok');
+  assert.equal(child.stderr.destroyed, true);
+});
+
+for (const [code, signal] of [[1, null], [null, 'SIGTERM']]) {
+  test('a success frame cannot override root exit ' + (signal ?? code) + ' with inherited pipes', async t => {
+    const { child, exit, pending, text } = inheritedPipes(t);
+    child.stdout.write(success('unconfirmed') + '\n');
+    exit(code, signal);
+    t.mock.timers.tick(500);
+    await assert.rejects(pending, { code: 'outcome_unknown' });
+    assert.deepEqual(text, []);
+  });
+}
+
+for (const [reason, tail] of [
+  ['missing result', ''],
+  ['truncated JSON', success('ok') + '\n{"event":'],
+  ['truncated UTF-8', Buffer.from(success('ok') + '\n🌕').subarray(0, -1)],
+]) {
+  test('a clean root exit cannot hide ' + reason + ' at the drain limit', async t => {
+    const { child, exit, pending, text } = inheritedPipes(t);
+    exit();
+    child.stdout.write(tail);
+    t.mock.timers.tick(500);
+    await assert.rejects(pending, { code: 'outcome_unknown' });
+    assert.deepEqual(text, []);
+  });
+}
+
+test('cancellation during drain releases inherited pipes without waiting for close', async t => {
+  const { child, controller, exit, pending } = inheritedPipes(t);
+  exit();
+  controller.abort();
+  await assert.rejects(pending, { code: 'cancelled' });
+  assert.ok(child.stdout.destroyed && child.stderr.destroyed);
 });
 
 test('invalid requests and pre-cancellation never start a writer', async t => {

@@ -6,6 +6,7 @@ const maxEvent = 1024 * KiB;
 const maxOutput = 8 * maxEvent;
 const maxDiagnostics = 64 * KiB;
 const exitGraceMs = 5_000;
+const drainGraceMs = 500;
 const needsLogin = /authentication required|not (?:logged|signed) in|unauthenticated|please (?:log|sign) in/i;
 const ineligibleAccount = /^Eligibility check failed: Your current account is not eligible for Antigravity(?:[,.]|$)/i;
 const counters = ['input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens', 'total_tokens'];
@@ -136,21 +137,32 @@ export async function runTurn(options = {}) {
   let lineBytes = 0;
   let diagnostic = '';
   let diagnosticBytes = 0;
-  let error, exitDeadline;
+  let error, exitDeadline, drainDeadline, rootCode;
+  const { promise: drained, resolve: done } = Promise.withResolvers();
   const terminate = code => {
     if (error) return;
     error = failure(code);
-    stop(child);
+    if (rootCode === undefined) stop(child);
+    else done();
   };
   const abort = () => terminate('cancelled');
   const timeout = setTimeout(() => terminate('outcome_unknown'), 16 * 60_000);
   const stream = reader(options, () => {
     // A late abort cannot undo a terminal result. Still require a clean exit.
     signal?.removeEventListener('abort', abort);
-    exitDeadline = setTimeout(() => terminate('outcome_unknown'), exitGraceMs);
+    if (rootCode === undefined) exitDeadline = setTimeout(() => terminate('outcome_unknown'), exitGraceMs);
   });
   signal?.addEventListener('abort', abort, { once: true });
-  const closed = new Promise(resolve => child.once('close', resolve));
+  child.once('exit', (code, exitSignal) => {
+    rootCode = exitSignal ? null : code;
+    clearTimeout(timeout);
+    clearTimeout(exitDeadline);
+    // A helper can inherit either pipe. Allow queued output to drain, then
+    // release our handles without signalling the helper or waiting for EOF.
+    if (error) done();
+    else drainDeadline = setTimeout(done, drainGraceMs);
+  });
+  child.once('close', done);
   child.on('error', () => terminate('execution_failed'));
   // agy may close stdin early and still send a structured rejection on stdout.
   child.stdin.on('error', () => {});
@@ -185,7 +197,7 @@ export async function runTurn(options = {}) {
       terminate('outcome_unknown');
     }
   });
-  child.stdout.once('end', () => {
+  function finishOutput() {
     if (error) return;
     try {
       line += decoder.decode();
@@ -193,15 +205,22 @@ export async function runTurn(options = {}) {
     } catch {
       terminate('outcome_unknown');
     }
-  });
+  }
+  child.stdout.once('end', finishOutput);
   child.stdin.end(JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n');
-  const code = await closed;
+  await drained;
   clearTimeout(timeout);
   clearTimeout(exitDeadline);
+  clearTimeout(drainDeadline);
+  child.stdout.off('end', finishOutput);
+  if (!child.stdout.readableEnded) finishOutput();
+  child.stdin.destroy();
+  child.stdout.destroy();
+  child.stderr.destroy();
   signal?.removeEventListener('abort', abort);
   if (error) throw error;
   try {
-    return stream.finish(code);
+    return stream.finish(rootCode);
   } catch (cause) {
     if (['authentication', 'provider_ineligible', 'cancelled', 'execution_failed'].includes(cause?.code)) {
       throw failure(cause.code);
