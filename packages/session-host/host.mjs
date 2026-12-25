@@ -144,15 +144,26 @@ export class Host {
     });
   }
 
+  get #creatingNative() {
+    // A just-created native ID can already be visible in session/list while
+    // its requested model is still being confirmed. Only its creator may
+    // commit the first local identity and writer for that conversation.
+    for (const op of this.#writes.values()) {
+      if (op === 'session.create' || op === 'session.fork_latest') return true;
+    }
+    return false;
+  }
+
   // Discovery lists native handles without opening a session or sending a
   // prompt. Only an exact, authorized workspace can import a native record.
   async inventory() {
     if (this.#scanning) return this.#scanning;
     const scan = async () => {
-      if (this.#closing || this.#active.size) fault('session_busy');
+      if (this.#closing || this.#active.size || this.#creatingNative) fault('session_busy');
       const features = await this.#pool.inventory(() => this.#inventory.scan(this.install.state, options =>
         this.connect({...this.#options(options.cwd), ...options}), this.install.workspaces));
       if (this.#closing) fault('gateway_unavailable');
+      if (this.#creatingNative) fault('session_busy');
       this.#observe(features);
       return this.#inventory.reconcile(this.#journal, this.install.workspaces);
     };
@@ -171,6 +182,7 @@ export class Host {
       if (this.busy) fault('session_busy');
       await this.#pool.prune(() => false);
     }
+    if (this.#creatingNative) fault('session_busy');
     this.#inventory.reconcile(this.#journal, workspaces);
     this.install.workspaces = workspaces;
   }
@@ -211,18 +223,20 @@ export class Host {
     const run = this.#active.get(s.id);
     const slot = this.#pool.get(s.id);
     const own = writable && run?.peer === peer;
+    const plan = run?.plan === undefined ? s.plan : run.plan;
     const waiting = run?.interactions;
     const supported = !!slot || (!this.#pool.owns(s.id) && (!s.native || !!this.#flags.load || !!this.#flags.resume));
     const ready = writable && !s.uncertain && supported && !this.#locks.has(s.id);
     return status(this.capabilities, head(s), this.#occupancy(s), ready, {
-      ...choices(this.install.agent, s, !!slot),
+      ...choices(this.install.agent, s, !!slot?.session),
       ...(s.origin && {forked_from:s.origin}),
       ...(waiting && {pending_interactions_summary:waiting.summary}),
-      ...((run?.plan ?? s.plan) && {plan:run?.plan ?? s.plan}),
+      ...(plan && {plan}),
     }, {
       ...(own && {active_attempt_id:run.window.attempt, turn_id:run.window.turn,
         can_cancel:!run.abort.signal.aborted, can_respond:!!waiting.summary.count,
-        can_steer:!!slot?.driver.capabilities.steer && !waiting.summary.blocking && !run.abort.signal.aborted}),
+        can_steer:!!slot?.session && !!slot.driver.capabilities.steer && !this.#locks.has(s.id) &&
+          !waiting.summary.blocking && !run.abort.signal.aborted}),
       can_release:!!(writable && slot?.recoverable && !slot.busy && !run),
     });
   }
@@ -255,7 +269,7 @@ export class Host {
     }
     if (this.#writes.has(key) || (sessionId && this.#locks.has(sessionId))) fault('session_busy');
     if (this.#writes.size >= 16) fault('backpressure');
-    this.#writes.set(key, fact);
+    this.#writes.set(key, x.op);
     if (sessionId) this.#locks.add(sessionId);
     const remember = data => this.#journal.remember({...fact, ...data}, 'receipt', peer, x.request_id);
     try {
@@ -366,7 +380,11 @@ export class Host {
     if (source && (!source.native || source.uncertain)) fault('unsupported_semantics');
     if (source?.active) fault('session_busy');
     let slot;
-    if (!bind || s.imported) {
+    // Feature observations are version scoped. A new binary has no
+    // capability cache on the first direct continuation after an upgrade.
+    const probe = mode === 'continue' && s.native && !this.#pool.owns(s.id) &&
+      !Object.keys(this.#flags).length;
+    if (!bind || s.imported || probe) {
       slot = await this.#attach(s, {fork:source?.native, readOnly:mode === 'read',
         initial:body.model_id ? body : undefined});
       if (mode === 'read') await this.#pool.discard(slot);
@@ -611,7 +629,10 @@ export class Host {
     const writable = ws.write.includes(peer) && b.mode === 'continue' && x.route?.mode === 'continue';
     if (write) {
       if (!writable) fault('grant_denied');
-      return this.#decide(peer, x, s.id, () => {
+      // A native steer may wait for the current turn. Cancellation targets
+      // its exact peer, turn and attempt and must not wait behind that write.
+      const lock = op === 'attempt.cancel' ? undefined : s.id;
+      return this.#decide(peer, x, lock, () => {
         check();
         return this.#mutate(peer, x, s);
       });
@@ -640,7 +661,7 @@ export class Host {
     }
     if (op === 'changes.summary' || op === 'changes.diff') return readChanges(this.#journal, s, x);
     if (['model.list','permission.list','mode.list','input.candidates'].includes(op))
-      return directory(this.install.agent, s, !!this.#pool.get(s.id), op, body);
+      return directory(this.install.agent, s, !!this.#pool.get(s.id)?.session, op, body);
     fault('unsupported_capability');
   }
 

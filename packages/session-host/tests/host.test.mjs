@@ -1166,3 +1166,144 @@ test('eviction keeps the old session managed until its native process exits', {t
   assert.equal(detached.controls.can_submit, true);
   assert.equal(detached.controls.can_release, false);
 });
+
+test('a native create still selecting its initial model cannot be imported as a second writer', async t => {
+  const r = rig(t);
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  r.native.confirm = async (kind, id, current) => {
+    entered.resolve();
+    await resume.promise;
+    return { ...current, [kind]:id };
+  };
+  const creating = r.create({provider_id:'remote', model_id:'lab/large'});
+  await entered.promise;
+  try {
+    assert.equal(r.native.sessions.size, 1);
+    await assert.rejects(r.host.inventory(), error => error.message === 'session_busy');
+  } finally { resume.resolve(); }
+  const s = await creating;
+  await r.host.inventory();
+  const {sessions} = await r.send('catalog.list');
+  assert.deepEqual(sessions.map(entry => entry.native_handle), [s.session.native_handle]);
+});
+
+test('an earlier listing cannot import a native ID before the creator has committed', async t => {
+  const r = rig(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const selecting = Promise.withResolvers(), chosen = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, async list(input) {
+      entered.resolve();
+      await release.promise;
+      return driver.list(input);
+    }};
+  };
+  r.native.confirm = async (kind, id, current) => {
+    selecting.resolve();
+    await chosen.promise;
+    return { ...current, [kind]:id };
+  };
+  const scan = r.host.inventory();
+  await entered.promise;
+  const creating = r.create({provider_id:'remote', model_id:'lab/large'});
+  await selecting.promise;
+  release.resolve();
+  try {
+    await assert.rejects(scan, error => error.message === 'session_busy');
+    await assert.rejects(r.host.update(r.install.workspaces), error => error.message === 'session_busy');
+  } finally { chosen.resolve(); }
+  await creating;
+  await r.host.update(r.install.workspaces);
+  assert.equal((await r.send('catalog.list')).sessions.length, 1);
+});
+
+test('cancel can reach the native turn while a steering acknowledgement is pending', async t => {
+  const r = rig(t);
+  const connect = r.host.connect;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, async steer(text) {
+      await driver.steer(text);
+      entered.resolve();
+      await release.promise;
+    }};
+  };
+  const s = await r.create();
+  const {turn, receipt} = await s.begin('start');
+  const active = await s.state(), match = matchTurn(receipt);
+  const steering = s.call('message.submit',
+    {mode:'steer', client_message_id:randomUUID(), content:[textPart('change direction')]},
+    {match:{...match, head:active.head}});
+  await entered.promise;
+  try {
+    const pending = await s.state();
+    assert.equal(pending.controls.can_cancel, true);
+    const {receipt:cancel} = await s.call('attempt.cancel',{attempt_id:receipt.attempt_id},{match});
+    assert.equal(cancel.state, 'accepted');
+    assert.equal(turn.signal.aborted, true);
+    assert.equal(pending.controls.can_steer, false);
+  } finally { release.resolve(); }
+  assert.equal((await steering).receipt.state, 'accepted');
+  await s.settled('interrupted');
+  assert.deepEqual(r.native.steers,['change direction']);
+});
+
+test('an explicit empty plan clears the previous turn and stays cleared after restart', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  const first = await s.begin('plan it');
+  const items = [{text:'One task', state:'in_progress'}];
+  first.turn.emit({type:'plan', items});
+  first.turn.finish();
+  const {view} = await s.settled();
+  assert.deepEqual(view.plan.items, items);
+  const next = await s.begin('clear it', {match:{head:view.head}});
+  next.turn.emit({type:'plan', items:[]});
+  assert.equal((await s.state()).plan, undefined);
+  next.turn.finish();
+  assert.equal((await s.settled()).view.plan, undefined);
+  await r.restart();
+  const reopened = await r.bind(s.session, 'read', reader);
+  assert.equal((await reopened.state()).plan, undefined);
+});
+
+test('a cold connection still opening cannot present cached choices as live', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  await s.call('session.release');
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, async open(input) {
+      entered.resolve();
+      await resume.promise;
+      return driver.open(input);
+    }};
+  };
+  const opening = s.call('session.resume');
+  await entered.promise;
+  let during;
+  try { during = await s.state(); }
+  finally { resume.resolve(); }
+  await opening;
+  assert.equal(during.model.source, 'cached');
+  assert.equal(during.permissions.live, false);
+  assert.equal(during.mode.source, 'cached');
+  assert.equal((await s.state()).permissions.live, true);
+});
+
+test('a new executable version can reopen an existing conversation before discovery', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  await r.restart(() => { r.install.version = '1.1.0'; });
+  const reopened = await r.bind(s.session);
+  const view = await reopened.state();
+  assert.equal(view.controls.can_submit, true);
+  assert.equal(view.capabilities.operations['session.resume'].enabled, true);
+  assert.equal(r.native.opens.length, 2);
+  assert.equal(r.native.prompts.length, 0);
+});

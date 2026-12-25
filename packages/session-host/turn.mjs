@@ -107,7 +107,9 @@ export class Turn {
       const items = update.items.slice(0, 128).filter(item => typeof item?.text === 'string' &&
         item.text.trim() && ['pending','in_progress','completed'].includes(item.state))
         .map(item => ({ text:item.text.slice(0,1024), state:item.state }));
-      this.#plan = items.length ? { plan_id:w.turn, revision:alias(items), items } : undefined;
+      // Only an explicit empty list removes a plan inherited from an earlier turn.
+      if (update.items.length && !items.length) return;
+      this.#plan = items.length ? { plan_id:w.turn, revision:alias(items), items } : null;
       this.changed();
     } else if (type === 'usage' && unsigned(update.used)) {
       const id = alias(w.turn, 'usage');
@@ -141,7 +143,8 @@ export class Turn {
       });
     }
     if (this.#usage) journal.event(session, 'usage.updated', this.#usage.usage_id, this.#usage);
-    if (this.#plan) session.plan = this.#plan;
+    if (this.#plan === null) delete session.plan;
+    else if (this.#plan !== undefined) session.plan = this.#plan;
     const changes = this.#changes.snapshot();
     if (changes) {
       journal.remember(changes, 'changes', session.id, turn);
