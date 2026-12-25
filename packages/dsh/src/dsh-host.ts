@@ -1,4 +1,4 @@
-import {sameWorkspace,workspaceIdentity} from '@rovewire-labs/common/workspace';
+import {selectedPath,workspaceIdentity} from '@rovewire-labs/common/workspace';
 import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
 import {idle} from '@rovewire-labs/common/live-window';
 import { directory } from './dsh-directory.js';
@@ -248,6 +248,35 @@ function opened(config:Config,x:LocalExchange,id:string,title:string,mode:string
     ...(x.body.anchor?{anchor:x.body.anchor,parent_session_id:x.target.session_id}:{})};
 }
 
+// Only current grants can authorize a network lookup. Registry paths and
+// observed session directories both come from the native host.
+export function grantedWorkspaces(grants: NonNullable<Config['grants']>, list: () => Workspace[]) {
+  const roots = grants.map(g => g.path);
+  const identify = (path: string) => workspaceIdentity(path, roots);
+  const visible = new Map<string, string>();
+  if (!grants.length) return { visible, identify };
+  const exact = new Map<string, string>();
+  for (const g of grants) {
+    if (!selectedPath(g.path) || (g.valid ? !g.valid() : realpathSync.native(g.path) !== g.path)) {
+      throw new Rejection('grant_denied');
+    }
+    exact.set(g.path, g.workspace_id);
+  }
+  const native = list();
+  const byIdentity = new Map<string, string>();
+  if (native.some(w => !exact.has(w.path))) {
+    for (const g of grants) {
+      const key = identify(g.path);
+      if (key) byIdentity.set(key, g.workspace_id);
+    }
+  }
+  for (const w of native) {
+    const id = exact.get(w.path) ?? byIdentity.get(identify(w.path) ?? '');
+    if (id) visible.set(w.id, id);
+  }
+  return { visible, identify };
+}
+
 async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<object> {
   const {config}=controls;
   if(config.grants&&request.op!=='host_exchange'&&request.op!=='hello')throw new RequestError('grant_denied','R3 required');
@@ -262,29 +291,9 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
         if(x.op==='host.describe')return {hosts:[caps],failures:[]};
         if(config.hostRef&&'host_ref' in x.target&&x.target.host_ref!==config.hostRef)throw new Rejection('grant_denied');
         const access=config.grants?.filter(g=>g.read.includes(peer));
-        const visible=new Map<string,string>();
-        if(access?.length){
-          // Polling a bound session should not resolve every other directory.
-          const grants=x.op.startsWith('catalog.')?access:access.filter(g=>g.workspace_id===x.target.workspace_id);
-          const exact=new Map<string,string>();
-          const byIdentity=new Map<string,string>();
-          for(const g of grants){
-            if(g.valid?!g.valid():realpathSync.native(g.path)!==g.path)throw new Rejection('grant_denied');
-            exact.set(g.path,g.workspace_id);
-          }
-          const native=host.workspaceRegistry.list();
-          const unmatched=native.filter(w=>!exact.has(w.path));
-          if(unmatched.length){
-            for(const g of grants){
-              const key=workspaceIdentity(g.path);
-              if(key)byIdentity.set(key,g.workspace_id);
-            }
-          }
-          for(const w of native){
-            const id=exact.get(w.path)??byIdentity.get(workspaceIdentity(w.path)??'');
-            if(id)visible.set(w.id,id);
-          }
-        }
+        // Polling a bound session should not resolve every other directory.
+        const grants=access?.filter(g=>x.op.startsWith('catalog.')||g.workspace_id===x.target.workspace_id)??[];
+        const {visible,identify}=grantedWorkspaces(grants,()=>host.workspaceRegistry.list());
         const mapped=(id:string)=>access?visible.get(id):id;
         const grant=access?.find(g=>g.workspace_id===x.target.workspace_id);
         if(access&&!x.op.startsWith('catalog.')){
@@ -293,7 +302,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
         }
         if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
         if(x.op.startsWith('catalog.')||x.op==='session.bind'){
-          const c=await catalog(host,signal,mapped);
+          const c=await catalog(host,signal,mapped,identify);
           if(x.op==='session.bind'){
             const v=c.sessions.find(v=>v.workspace_id===x.target.workspace_id&&alias(v.workspace_id,v.id)===x.body.native_handle);
             if(!v)throw new Rejection('grant_denied');
@@ -313,7 +322,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           let workspaceId=access?Array.from(visible).find(([,w])=>w===x.target.workspace_id)?.[0]:x.target.workspace_id;
           if(!workspaceId&&grant){
             const registered=await host.workspaceRegistry.create(grant.path);
-            if(!sameWorkspace(registered.path,grant.path)||grant.valid&&!grant.valid()||
+            const key=identify(registered.path);
+            if(!key||key!==identify(grant.path)||grant.valid&&!grant.valid()||
               !config.grants?.includes(grant))throw new Rejection('grant_denied');
             workspaceId=registered.id;
           }
@@ -335,8 +345,11 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
         try {
           if (observation.header.origin === 'subagent') throw new Rejection('grant_denied');
           const registered = host.workspaceRegistry.list();
-          const workspace = registered.findLast(w => w.sessionIds.includes(sessionId)) ??
-            registered.findLast(w => observation.header.cwd && sameWorkspace(w.path,observation.header.cwd));
+          let workspace = registered.findLast(w => w.sessionIds.includes(sessionId));
+          if (!workspace && observation.header.cwd) {
+            const key = identify(observation.header.cwd);
+            if (key) workspace = registered.findLast(w => identify(w.path) === key);
+          }
           if (mapped(workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
           if (controls.stop.signal.aborted) throw new Rejection('grant_denied');
           const head=String(observation.events.length);
@@ -524,7 +537,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
   }
 }
 
-async function catalog(host: Host, signal: AbortSignal, mapped:(id:string)=>string|undefined=id=>id) {
+async function catalog(host: Host, signal: AbortSignal, mapped:(id:string)=>string|undefined=id=>id,
+  identify:(path:string)=>string|undefined=workspaceIdentity) {
   const workspaces = host.workspaceRegistry.list().flatMap(w=>{
     const id=mapped(w.id);
     return id?[{id,path:w.path,sessionIds:w.sessionIds,title:w.title}]:[];
@@ -537,10 +551,10 @@ async function catalog(host: Host, signal: AbortSignal, mapped:(id:string)=>stri
   const lookup=(path:string)=>{
     if(byPath.has(path))return byPath.get(path);
     if(!identities.size)for(const w of workspaces){
-      const id=workspaceIdentity(w.path);
+      const id=identify(w.path);
       if(id)identities.set(id,w.id);
     }
-    return identities.get(workspaceIdentity(path)??'');
+    return identities.get(identify(path)??'');
   };
   for (const workspace of workspaces) {
     byPath.set(workspace.path, workspace.id);

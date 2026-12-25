@@ -1,4 +1,4 @@
-import {sameWorkspace,workspaceIdentity} from '@rovewire-labs/common/workspace';
+import {selectedPath,workspaceIdentity} from '@rovewire-labs/common/workspace';
 import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
 import {idle} from '@rovewire-labs/common/live-window';
 function effective(s?:PiSessionState){
@@ -40,8 +40,8 @@ import {
   type ReplaySink
 } from './recovery.js';
 import {
-  canonicalWorkspace,
   findSessionPath,
+  inWorkspace,
   listSessions,
   loadSessionManager,
   readSessionFile,
@@ -276,13 +276,14 @@ export class PiHostService {
         throw new HostError('invalid_request', 'workspace ids must be present and unique');
       }
       ids.add(workspace.id);
-      if (!workspace.path || !isAbsolute(workspace.path)) {
+      const root = selectedPath(workspace.path);
+      if (!root) {
         throw new HostError('invalid_request', `workspace ${workspace.id} path must be absolute`);
       }
       const normalized =
         process.platform === 'win32'
-          ? resolve(workspace.path).toLowerCase()
-          : resolve(workspace.path);
+          ? resolve(root).toLowerCase()
+          : resolve(root);
       if (paths.has(normalized)) {
         throw new HostError('invalid_request', 'workspace paths must be unique');
       }
@@ -305,11 +306,12 @@ export class PiHostService {
     const workspaces = [];
     const sessions = [];
     const managed=this.instanceId.startsWith('managed-');
-    const inventory=managed&&this.config.workspaces.some(w=>this.canRead(peer,w))?
+    const readable=this.config.workspaces.filter(w=>this.canRead(peer,w));
+    const roots=readable.map(w=>w.path);
+    const inventory=managed&&readable.length?
       await (await loadSessionManager(this.config.piPackageEntry)).listAll():[];
-    const keys=new Map(inventory.map(info=>[info.cwd,workspaceIdentity(info.cwd)]));
-    for (const workspace of this.config.workspaces) {
-      if (!this.canRead(peer, workspace)) continue;
+    const keys=new Map(inventory.map(info=>[info.cwd,workspaceIdentity(info.cwd,roots)]));
+    for (const workspace of readable) {
       workspaces.push({
         workspace_id: workspace.id,
         title: workspace.title,
@@ -317,7 +319,7 @@ export class PiHostService {
         can_continue: this.canContinue(peer, workspace),
         can_create: this.canCreate(peer, workspace)
       });
-      const key=workspaceIdentity(workspace.path);
+      const key=workspaceIdentity(workspace.path,roots);
       const list = managed ? inventory.filter(info=>key&&keys.get(info.cwd)===key)
         : await listSessions(workspace.path,this.config.sessionDir,this.config.piPackageEntry);
       for (const info of list) {
@@ -438,7 +440,7 @@ export class PiHostService {
     if (file.header.id !== request.native_session_id) {
       throw new HostError('conflict', 'session file identity does not match the requested ID');
     }
-    if (!sameWorkspace(file.header.cwd, workspace.path)) {
+    if (!inWorkspace(file.header.cwd, workspace.path)) {
       throw new HostError('grant_denied', 'session belongs to a different workspace');
     }
     const sessionId = this.localSessionId(workspace.id, request.native_session_id);
@@ -724,7 +726,7 @@ export class PiHostService {
     if (file.header.id !== binding.native_session_id) {
       throw new HostError('conflict', 'session file identity no longer matches the binding');
     }
-    if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
+    if (!this.matchesBinding(file.header.cwd, binding)) {
       throw new HostError('grant_denied', 'session file moved outside its workspace');
     }
     const runtime = this.runtimes.get(sessionId);
@@ -1120,7 +1122,7 @@ export class PiHostService {
       for (let scan = 0; cached?.stamp !== current.key; scan++) {
         if (scan === 4) throw new Rejection('backpressure');
         const file = await readSessionFile(binding.session_file);
-        if (file.header.id !== binding.native_session_id || !sameWorkspace(file.header.cwd, binding.workspace_path)) {
+        if (file.header.id !== binding.native_session_id || !this.matchesBinding(file.header.cwd, binding)) {
           throw new Rejection('grant_denied');
         }
         const end = await stamp();
@@ -1738,7 +1740,7 @@ export class PiHostService {
     ) {
       return { receipt: 'unavailable', note: 'native session identity does not match the binding' };
     }
-    if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
+    if (!this.matchesBinding(file.header.cwd, binding)) {
       return { receipt: 'unavailable', note: 'native session moved outside its workspace' };
     }
     const inspection = inspectReceipt(
@@ -1811,7 +1813,7 @@ export class PiHostService {
     if (!eligible()) return false;
     const file = await readSessionFile(binding.session_file);
     if (!leafId || file.entries.at(-1)?.id !== leafId ||
-        !sameWorkspace(file.header.cwd, binding.workspace_path) ||
+        !this.matchesBinding(file.header.cwd, binding) ||
         file.header.id !== state.session_id || !eligible() || this.uncertain.has(runtime) ||
         this.dialogs.get(runtime)?.pending ||
         this.queues.get(runtime)?.view(0).queue_status !== 'current') return false;
@@ -1923,7 +1925,7 @@ export class PiHostService {
       if (file.header.id !== binding.native_session_id) {
         throw new HostError('conflict', 'session file identity no longer matches the binding');
       }
-      if (!sameWorkspace(file.header.cwd, binding.workspace_path)) {
+      if (!this.matchesBinding(file.header.cwd, binding)) {
         throw new HostError('grant_denied', 'session file moved outside its workspace');
       }
       const opened = await this.openRuntime({
@@ -2072,8 +2074,14 @@ export class PiHostService {
     }
   }
 
+  private matchesBinding(cwd: string, binding: Binding): boolean {
+    // A persisted binding is not a grant, including during recovery.
+    const workspace = this.config.workspaces.find(item => item.id === binding.workspace_id);
+    return !!workspace && samePath(binding.workspace_path, workspace.path) && inWorkspace(cwd, workspace.path);
+  }
+
   private workspaceIdForPath(path: string): string {
-    const workspace = this.config.workspaces.find((item) => sameWorkspace(item.path, path));
+    const workspace = this.config.workspaces.find((item) => inWorkspace(path, item.path));
     if (!workspace) throw new HostError('grant_denied', 'workspace is not registered');
     return workspace.id;
   }

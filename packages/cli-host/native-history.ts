@@ -1,7 +1,7 @@
-import {localPath,sameWorkspace} from '@rovewire-labs/common/workspace';
+import {localPath,sameShare,workspaceIdentity} from '@rovewire-labs/common/workspace';
 import {spawn} from 'node:child_process';
 import {existsSync,readdirSync,realpathSync,statSync,readFileSync} from 'node:fs';
-import {isAbsolute,join} from 'node:path';
+import {join} from 'node:path';
 import type {Installation} from './installation.js';
 import {Rejection,type Row} from '@rovewire-labs/common/session-exchange';
 
@@ -11,7 +11,18 @@ const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const limit=16*1024*1024;
 const unavailable=()=>new Rejection('history_unavailable');
 
-function transcript(path:string,id:string,allowed?:Set<string>){
+export function inWorkspace(candidate:string,root:string){
+  const key=workspaceIdentity(candidate,[root]);
+  return key!==undefined&&key===workspaceIdentity(root,[root]);
+}
+
+function historyRoot(path:string,roots:readonly string[],restricted:boolean){
+  const cwd=localPath(realpathSync.native(path),process.platform==='win32',roots);
+  if(!cwd||!sameShare(path,cwd)||restricted&&!roots.some(root=>inWorkspace(cwd,root)))throw unavailable();
+  return cwd;
+}
+
+function transcript(path:string,id:string,roots:readonly string[],restricted:boolean){
   const messages:Transcript=[];
   let cwd='';
   if(statSync(path).size>limit)throw unavailable();
@@ -19,13 +30,11 @@ function transcript(path:string,id:string,allowed?:Set<string>){
     if(!line.trim())continue;
     const item=JSON.parse(line);
     if(item.isSidechain||item.isMeta||!['user','assistant'].includes(item.type))continue;
-    if(item.sessionId!==id||!isAbsolute(item.cwd))throw unavailable();
-    const path=localPath(item.cwd);
+    if(item.sessionId!==id)throw unavailable();
+    const path=localPath(item.cwd,process.platform==='win32',roots);
     if(!path)throw unavailable();
-    if(!cwd){
-      cwd=realpathSync.native(path);
-      if(allowed&&![...allowed].some(a=>sameWorkspace(a,cwd)))throw unavailable();
-    }else if(cwd!==path&&!sameWorkspace(cwd,path))throw unavailable();
+    if(!cwd)cwd=historyRoot(path,roots,restricted);
+    else if(cwd!==path&&!inWorkspace(path,cwd))throw unavailable();
     const body=item.message?.content;
     const text=typeof body==='string'?body:Array.isArray(body)?body.filter(b=>b?.type==='text').map(b=>b.text).join(''):'';
     if(text)messages.push({role:item.type,text});
@@ -33,7 +42,10 @@ function transcript(path:string,id:string,allowed?:Set<string>){
   return {cwd,messages};
 }
 
-export function claudeHistory(home:string,allowed?:Set<string>,config?:string){
+// The owner inventory may suggest local projects outside the current grants.
+// Network records always need a known root, even for that inventory.
+export function claudeHistory(home:string,allowed?:Set<string>,config?:string,known:readonly string[]=[]){
+  const roots=allowed?[...allowed]:known;
   const base=join(config??join(home,'.claude'),'projects');
   const found:NativeThread[]=[];
   if(!existsSync(base))return found;
@@ -45,9 +57,9 @@ export function claudeHistory(home:string,allowed?:Set<string>,config?:string){
       if(!entry.isFile()||!entry.name.endsWith('.jsonl')||!uuid.test(id))continue;
       const path=join(folder,entry.name);
       try{
-        const {cwd,messages}=transcript(path,id,allowed);
+        const {cwd,messages}=transcript(path,id,roots,allowed!==undefined);
         if(cwd&&messages.length)found.push({id,cwd,title:messages[0]!.text.slice(0,128),
-          read:async()=>transcript(path,id,new Set([cwd])).messages});
+          read:async()=>transcript(path,id,[cwd],true).messages});
       }catch{ /* Ignore malformed, moved or out-of-scope sessions independently. */ }
     }
   }
@@ -56,7 +68,8 @@ export function claudeHistory(home:string,allowed?:Set<string>,config?:string){
 
 // Only list/load in an installation that explicitly enabled native discovery.
 // No prompts, credentials negotiation, tool calls or approval decisions.
-export async function antigravityHistory(install:Pick<Installation,'exe'|'home'|'env'>,allowed?:Set<string>){
+export async function antigravityHistory(install:Pick<Installation,'exe'|'home'|'env'>,allowed?:Set<string>,known:readonly string[]=[]){
+  const roots=allowed?[...allowed]:known;
   async function query(target?:{id:string;cwd:string}){
     const child=spawn(install.exe,['acp'],{env:install.env,cwd:install.home,windowsHide:true,stdio:['pipe','pipe','ignore']});
     const sessions:NativeThread[]=[],messages:Transcript=[];
@@ -97,11 +110,11 @@ export async function antigravityHistory(install:Pick<Installation,'exe'|'home'|
                 return resolve({sessions,messages});
               }else{
                 for(const s of r.result.sessions){
-                  if(!uuid.test(s.sessionId)||!s.cwd||!isAbsolute(s.cwd))continue;
+                  if(!uuid.test(s.sessionId))continue;
+                  const path=localPath(s.cwd,process.platform==='win32',roots);
+                  if(!path)continue;
                   let cwd;
-                  if(!localPath(s.cwd))continue;
-                  try{cwd=realpathSync.native(localPath(s.cwd)!)}catch{continue}
-                  if(allowed&&![...allowed].some(a=>sameWorkspace(a,cwd)))continue;
+                  try{cwd=historyRoot(path,roots,allowed!==undefined)}catch{continue}
                   const id=s.sessionId;
                   sessions.push({id,cwd,title:String(s.title||'Conversation').slice(0,128),
                     read:async()=>(await query({id,cwd})).messages});

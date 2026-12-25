@@ -1,7 +1,8 @@
 import {execFileSync} from 'node:child_process';
 import {existsSync,realpathSync,statSync,readFileSync,openSync,closeSync,readSync} from 'node:fs';
-import {basename,delimiter,dirname,isAbsolute,join,resolve,relative,sep} from 'node:path';
+import {basename,delimiter,dirname,isAbsolute,join,resolve,relative,sep,win32} from 'node:path';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
+import {sameShare,selectedPath} from '@rovewire-labs/common/workspace';
 
 const win=process.platform==='win32';
 const binary=win?'codex.exe':'codex';
@@ -47,14 +48,20 @@ function signed(exe:string){
   execFileSync(ps,['-NoProfile','-NonInteractive','-Command',query],
     {env:{...process.env,RW_BINARY:exe},windowsHide:true,stdio:'ignore',timeout:20000});
 }
-function candidate(path:string,base?:string){
-  const native=(p:string)=>isAbsolute(p)&&(win?/^[a-z]:[\\/]/i.test(p):!/^\/mnt\/[a-z]\//i.test(p));
-  if(!native(path))throw invalid();
-  const exe=realpathSync.native(path);
+// A PATH, registry or package discovery result is never a network selection.
+function automatic(path:string){
+  return win?/^[a-z]:[\\/]/i.test(path):isAbsolute(path)&&!/^\/(?:\/|mnt\/[a-z]\/)/i.test(path);
+}
+function candidate(path:string,base?:string,explicit=false){
+  const native=(p:string)=>win&&explicit?selectedPath(p,true):automatic(p)?p:undefined;
+  const entry=native(path);
+  if(!entry)throw invalid();
+  const exe=native(realpathSync.native(entry));
+  if(!exe||!sameShare(entry,exe,win))throw invalid();
   const info=statSync(exe,{bigint:true});
-  const name=win?basename(exe).toLowerCase():basename(exe);
+  const name=win?win32.basename(exe).toLowerCase():basename(exe);
   const portable=win&&name==='codex-'+(process.arch==='x64'?'x86_64':'aarch64')+'-pc-windows-msvc.exe';
-  if(!native(exe)||name!==binary&&!portable||!info.isFile()||(!win&&(info.mode&2n)))throw invalid();
+  if(name!==binary&&!portable||!info.isFile()||(!win&&(info.mode&2n)))throw invalid();
   if(base){
     const rel=relative(realpathSync.native(base),exe);
     if(isAbsolute(rel)||rel.startsWith('..'+sep))throw invalid();
@@ -87,9 +94,9 @@ export function installations(dirs=(process.env.PATH??'').split(delimiter)){
   try{for(const base of desktop())add(join(base,binary),base)}catch{appxError=true}
   if(win)standalone(add);
   const roots=new Set<string>();
-  if(win&&process.env.APPDATA)roots.add(join(process.env.APPDATA,'npm/node_modules/@openai/codex'));
+  if(win&&process.env.APPDATA&&automatic(process.env.APPDATA))roots.add(join(process.env.APPDATA,'npm/node_modules/@openai/codex'));
   for(const dir of dirs){
-    if(!isAbsolute(dir)||win&&!/^[a-z]:[\\/]/i.test(dir))continue;
+    if(!automatic(dir))continue;
     const target=join(dir,binary);
     add(target);
     roots.add(join(dir,'node_modules/@openai/codex'));
@@ -118,7 +125,16 @@ export function installations(dirs=(process.env.PATH??'').split(delimiter)){
 }
 export function discover(override?:string){
   if(override!==undefined){
-    try{return candidate(override).exe}catch{throw invalid()}
+    try{
+      const item=candidate(override,undefined,true);
+      if(win&&item.exe.startsWith('\\\\')){
+        // UNC files cannot inherit AppX or npm discovery provenance.
+        signed(item.exe);
+        const current=candidate(override,undefined,true);
+        if(current.exe!==item.exe||current.identity!==item.identity)throw invalid();
+      }
+      return item.exe;
+    }catch{throw invalid()}
   }
   const {candidates,appxError}=installations();
   if(candidates.length!==1)throw new Rejection(candidates.length?'installation_required':appxError?'appx_unavailable':'invalid_host_binary');

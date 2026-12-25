@@ -1,5 +1,4 @@
-import {sameWorkspace} from '@rovewire-labs/common/workspace';
-import {claudeHistory,antigravityHistory,type NativeThread} from './native-history.js';
+import {claudeHistory,antigravityHistory,inWorkspace,type NativeThread} from './native-history.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { Installation } from './installation.js';
@@ -82,7 +81,7 @@ export class Host {
       const known=new Map(Array.from(this.journal.sessions(ws.root))
         .filter(s=>s.workspace===workspace).map(s=>[s.native,s]));
       for(const item of items){
-        if(!sameWorkspace(item.cwd,ws.root))continue;
+        if(!inWorkspace(item.cwd,ws.root))continue;
         const previous=known.get(item.id);
         if(previous){
           // The installation's journal survives changes to the host generation.
@@ -102,7 +101,7 @@ export class Host {
     const session=this.journal.session(id,root);
     if(!session.native||session.sequence)return;
     const item=this.discovered.get(id);
-    if(!item||!sameWorkspace(item.cwd,root)||item.id!==session.native)throw new Rejection('history_unavailable');
+    if(!item||!inWorkspace(item.cwd,root)||item.id!==session.native)throw new Rejection('history_unavailable');
     const messages=await item.read();
     this.journal.atomic(()=>{
       const fresh=this.journal.session(id,root);

@@ -141,7 +141,7 @@ export class Host{
     if(this.inconsistent)throw new Rejection('catalog_inconsistent');
     const identities=new Map<string,string|undefined>();
     const keyFor=(path:string)=>{
-      if(!identities.has(path))identities.set(path,workspaceIdentity(path));
+      if(!identities.has(path))identities.set(path,workspaceIdentity(path,cwd));
       return identities.get(path);
     };
     const byId=new Map<string,Native>(threads.map(t=>[String(t.id),t]));
@@ -350,7 +350,7 @@ export class Host{
     if(op.startsWith('changes.'))return (feed?.changes??new Changes()).read(x);
     const fresh=w&&!this.journal.get('persisted',id)&&!w.info.thread?.turns?.length&&!w.attempt;
     const t=fresh?w.info.thread:(await reader.call('thread/read',{threadId:id,includeTurns:false})).thread;
-    if(t.id!==id||!samePath(space.root,t.cwd)||binding.provider!==t.modelProvider)throw new Rejection('stale_binding');
+    if(t.id!==id||!samePath(t.cwd,space.root)||binding.provider!==t.modelProvider)throw new Rejection('stale_binding');
     const items=fresh?[]:await history(reader,id);
     if(items.length)this.journal.put({saved:true},'persisted',id);
     if(x.route?.import)return importPage(x,items);

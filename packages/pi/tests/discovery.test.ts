@@ -1,6 +1,80 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import files, { realpath } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
 import test from 'node:test';
-import { sanitizeTitle } from '../src/pi/discovery.js';
+import { discoverPi, inWorkspace, packageIdentity, sanitizeTitle } from '../src/pi/discovery.js';
+
+test('Pi checks an explicitly selected share package without scanning network discovery roots', async t => {
+  const root = '\\\\nas\\tools\\pi';
+  const entry = root + '\\dist\\index.js';
+  const cli = root + '\\dist\\bundle\\cli.js';
+  const manager = root + '\\dist\\core\\session-manager.js';
+  const visits: string[] = [];
+  const pkg = { name: '@earendil-works/pi-coding-agent', version: '1.8.0', bin: { pi: 'dist/bundle/cli.js' } };
+  let redirect = false;
+  t.mock.property(process, 'platform', 'win32');
+  t.mock.property(process, 'env', { APPDATA: root });
+  for (const key of ['dirname', 'basename', 'join', 'resolve'] as const) {
+    t.mock.method(path, key, path.win32[key]);
+  }
+  t.mock.method(files, 'realpath', async (file: string) => {
+    visits.push(file);
+    return redirect && file === manager ? '\\\\other\\tools\\manager.js' : file;
+  });
+  t.mock.method(files, 'readdir', async (file: string) => { visits.push(file); return []; });
+  t.mock.method(files, 'readFile', async (file: string) => {
+    assert.equal(file, root + '\\package.json');
+    return JSON.stringify(pkg);
+  });
+  t.mock.method(files, 'stat', async (file: string) => {
+    visits.push(file);
+    return { isFile: () => true, ino: 1n, dev: 1n, size: 42n, mtimeNs: 1n };
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(realpath, files.realpath);
+    assert.deepEqual(await discoverPi([root, '\\\\wsl$\\Ubuntu\\local'], root), []);
+    for (const bad of ['\\\\nas\\tools', '\\\\.\\pipe\\index.js', root + '\\..\\dist\\index.js']) {
+      await assert.rejects(packageIdentity(bad), { code: 'invalid_host_binary' });
+    }
+    assert.deepEqual(visits, []);
+    const selected = await packageIdentity('\\\\?\\UNC\\nas\\tools\\pi\\dist\\index.js', cli);
+    assert.equal(selected.source, entry);
+    assert.equal(selected.version, '1.8.0');
+    assert.ok(visits.includes(manager));
+    await assert.rejects(packageIdentity(entry, '\\\\other\\tools\\cli.js'), { code: 'invalid_host_binary' });
+    redirect = true;
+    await assert.rejects(packageIdentity(entry), { code: 'invalid_host_binary' });
+    assert.ok(!visits.some(file => file.startsWith('\\\\other\\')));
+    redirect = false;
+    pkg.version = '0.0.0';
+    await assert.rejects(packageIdentity(entry), { code: 'invalid_host_binary' });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test('Pi session headers require an exact SMB grant before resolving the directory', t => {
+  const root = '\\\\nas\\project\\one';
+  const visits: string[] = [];
+  t.mock.property(process, 'platform', 'win32');
+  t.mock.method(fs.realpathSync, 'native', (file: string) => { visits.push(file); return file; });
+  t.mock.method(fs, 'statSync', () => ({ isDirectory: () => true, dev: 1n, ino: 42n }));
+  syncBuiltinESMExports();
+  try {
+    assert.equal(inWorkspace(root + '\\sub', root), false);
+    assert.equal(inWorkspace('\\\\other\\project\\one', root), false);
+    assert.deepEqual(visits, []);
+    assert.ok(inWorkspace('\\\\?\\UNC\\NAS\\project\\ONE', root));
+    assert.ok(inWorkspace('/mnt/c/repo', 'C:\\repo'));
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
 
 test('sanitizes absolute paths from catalog titles', () => {
   const cases = [
