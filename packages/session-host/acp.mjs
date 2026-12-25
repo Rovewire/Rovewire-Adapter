@@ -82,9 +82,13 @@ export function sessionEnvironment(agent, cwd, env, monitor = watch) {
   if (agent !== 'kimi-code' || !cwd.startsWith('\\\\') ||
       Object.keys(env).some(k => k.toUpperCase() === 'KIMI_CODE_WATCH')) return env;
   try {
-    const handle = monitor(cwd, {persistent:false, recursive:true});
-    handle.on('error', () => {});
-    handle.close();
+    // Existing skill trees use recursive watches. Missing trees require
+    // a non-recursive watch on their parent before Kimi reports ready.
+    for (const recursive of [true, false]) {
+      const handle = monitor(cwd, {persistent:false, recursive});
+      handle.on('error', () => {});
+      handle.close();
+    }
   } catch (error) {
     if (['EISDIR','ENOSYS','ENOTSUP','EINVAL'].includes(error.code)) return {...env, KIMI_CODE_WATCH:'0'};
   }

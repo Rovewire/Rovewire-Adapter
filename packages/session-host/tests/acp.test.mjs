@@ -22,14 +22,16 @@ test('Kimi disables watching only for a selected share that cannot be monitored'
   assert.equal(sessionEnvironment('cline',unc,env,count),env);
   assert.equal(probes,0);
   assert.equal(sessionEnvironment('kimi-code',unc,env,unavailable('EACCES')),env);
-  let closed = false;
-  const watch = (path, options) => {
-    assert.equal(path,unc);
-    assert.deepEqual(options,{persistent:false,recursive:true});
-    return {on() {}, close() { closed = true; }};
-  };
+  const closed = [];
+  const watch = (path, options) => ({
+    on() {},
+    close() { closed.push({path, ...options}); },
+  });
   assert.equal(sessionEnvironment('kimi-code',unc,env,watch),env);
-  assert.equal(closed,true);
+  assert.deepEqual(closed, [true,false].map(recursive => ({path:unc,persistent:false,recursive})));
+  const partial = (path, options) => options.recursive ? watch(path,options) : unavailable('ENOTSUP')();
+  assert.deepEqual(sessionEnvironment('kimi-code',unc,env,partial),{...env,KIMI_CODE_WATCH:'0'});
+  assert.equal(closed.length,3);
 });
 
 async function client(t, scenario = 'normal', options = {}) {
