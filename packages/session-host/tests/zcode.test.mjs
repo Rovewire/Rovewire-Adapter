@@ -83,6 +83,7 @@ test('explicit read binding cannot issue commands or answer old interactions', l
   assert.equal(opened.history.length, 2);
   await assert.rejects(instance.prompt({ text: 'Never send' }), { code: 'unsupported_capability' });
   await assert.rejects(instance.select('permission', 'build'), { code: 'unsupported_capability' });
+  await assert.rejects(instance.rename('Project notes'), { code: 'unsupported_capability' });
 });
 
 test('a history-first read verifies workspace membership before subscribing', limit, async t => {
@@ -104,6 +105,34 @@ test('fork uses the stable assistant target and binds only the returned child', 
   assert.equal(opened.history.at(-1).text, 'Hello');
   assert.equal((await instance.prompt({ text: 'Continue' })).stopReason, 'end_turn');
 });
+
+test('rename confirms an early custom title and ignores stale, generated and duplicate updates', limit, async t => {
+  const { instance, events } = await driver(t, 'rename');
+  assert.equal(instance.capabilities.rename, true);
+  await instance.list();
+  await instance.open({ id: 'sess_old' });
+  assert.equal(await instance.rename('Project notes'), 'Project notes');
+  assert.deepEqual(events, [{ type: 'title', title: 'Project notes' }]);
+  assert.equal((await instance.list()).items[0].title, 'Project notes');
+  await instance.prompt({ text: 'Continue' });
+  assert.deepEqual(events.filter(e => e.type === 'title').map(e => e.title), ['Project notes', 'External edit']);
+});
+
+test('rename reobserves the stored title when the ACK precedes publication', limit, async t => {
+  const { instance, events } = await driver(t, 'rename-resync');
+  await instance.open();
+  assert.equal(await instance.rename('Project notes'), 'Project notes');
+  assert.deepEqual(events, [{ type: 'title', title: 'Project notes' }]);
+});
+
+for (const scenario of ['rename-unconfirmed', 'rename-generated', 'rename-bad-ack', 'rename-behind']) {
+  test(scenario + ' cannot commit a local title', limit, async t => {
+    const { instance, events } = await driver(t, scenario);
+    await instance.open();
+    await assert.rejects(instance.rename('Project notes'), { code: 'outcome_unknown' });
+    assert.deepEqual(events, []);
+  });
+}
 
 test('select uses confirmed CAS projections and keeps planning independent of the access preset', limit, async t => {
   const { instance, events } = await driver(t, 'controls');

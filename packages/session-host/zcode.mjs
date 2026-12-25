@@ -69,6 +69,7 @@ export async function connect(options) {
   const rpc = new ZCodeRpc(options, wire => topics.get(wire?.topic)?.receive(wire));
   let closed = false, opening = false, sessionId, state, current, active, catalog = emptyCatalog();
   let conversationFeed, listing, modelChoices = [], passive = false, readLocked = false;
+  let titleInfo, renaming = false, selecting = false;
   const sessions = new Map();
 
   function shutdown(error) {
@@ -98,7 +99,7 @@ export async function connect(options) {
   }
   const pluginDiscoveryUi = native.pluginDiscoveryUi === true;
   const capabilities = {
-    list: true, load: true, resume: true, fork: true, steer: true, images: true,
+    list: true, load: true, resume: true, fork: true, rename: true, steer: true, images: true,
     readOnlyReplay: native.historyFirst === true && native.residentRowsRange === true,
     permission: true, mode: true, reasoning: true, model: true, commands: true, changes: true,
   };
@@ -228,7 +229,22 @@ export async function connect(options) {
     updateConfig();
   }
 
+  function updateTitle() {
+    const { meta } = state;
+    if (!validId(meta?.title) || !['generated', 'custom'].includes(meta.titleSource)) return;
+    // A delayed automatic title must not replace a user-supplied one.
+    if (titleInfo?.titleSource === 'custom' && meta.titleSource !== 'custom') return;
+    const changed = titleInfo?.title !== meta.title;
+    titleInfo = meta;
+    if (!changed || opening || passive) return;
+    const listed = sessions.get(sessionId);
+    if (listed) sessions.set(sessionId, { ...listed, title: meta.title });
+    onEvent({ type: 'title', title: meta.title });
+  }
+
   function update({ snapshot, deltas }) {
+    const previous = state?.meta;
+    const revision = state?.revision;
     if (snapshot) {
       if (snapshot.sessionId !== sessionId) throw failure('invalid_response');
       state = conversation(snapshot);
@@ -243,6 +259,7 @@ export async function connect(options) {
         }
       }
     }
+    if (!renaming && state.meta !== previous && (opening || state.revision >= revision)) updateTitle();
     if (snapshot || deltas.some(d => d.patch?.config)) updateConfig();
     if (!active?.submitted) return;
     const turn = active;
@@ -267,6 +284,7 @@ export async function connect(options) {
 
   async function attach(id) {
     sessionId = id;
+    titleInfo = undefined;
     conversationFeed = await subscribe('conversation/' + id, update, passive ? { historyFirst: true } : {});
     if (!passive && state.runtimeInitialization?.status === 'failed') throw nativeFailure(state.runtimeInitialization);
   }
@@ -381,8 +399,41 @@ export async function connect(options) {
     onEvent({ type: 'config', config: current });
   }
 
+  async function rename(title) {
+    await requireSession();
+    if (active || renaming || selecting || ['running', 'prewarming'].includes(state.control.phase)) {
+      throw failure('session_busy');
+    }
+    if (!validId(title) || !title.trim()) throw failure('invalid_request');
+    const { meta, revision, logEpoch } = state;
+    renaming = true;
+    try {
+      const ack = await command('renameSession', { title });
+      if (ack.status === 'noop' || ack.revisionAtDecision < 0) throw failure('outcome_unknown');
+      // The title frame can precede the ACK. Even an identical title needs
+      // a fresh native observation, never the snapshot from before the write.
+      const confirmed = () => !closed && state.logEpoch === logEpoch &&
+        state.revision >= Math.max(revision, ack.revisionAtDecision) && state.meta !== meta &&
+        state.meta?.titleSource === 'custom' && state.meta.title === title;
+      if (!confirmed()) {
+        try { await conversationFeed.refresh(); }
+        catch { throw failure('outcome_unknown'); }
+      }
+      if (!confirmed()) throw failure('outcome_unknown');
+      updateTitle();
+      return state.meta.title;
+    } finally { renaming = false; }
+  }
+
   async function select(kind, id) {
     await requireSession();
+    if (renaming || selecting) throw failure('session_busy');
+    selecting = true;
+    try { return await selectConfig(kind, id); }
+    finally { selecting = false; }
+  }
+
+  async function selectConfig(kind, id) {
     const { type, payload } = configCommand(current, kind, id);
     if (kind === 'model') {
       const options = catalog.configOptions.find(v => v.id === 'model')?.options;
@@ -546,7 +597,7 @@ export async function connect(options) {
   async function prompt({ text, images = [], signal: turnSignal }) {
     await requireSession();
     if (turnSignal?.aborted) throw failure('cancelled');
-    if (active || ['running', 'prewarming'].includes(state.control.phase)) throw failure('session_busy');
+    if (active || renaming || ['running', 'prewarming'].includes(state.control.phase)) throw failure('session_busy');
     if (typeof text !== 'string' || !Array.isArray(images) || (!text.trim() && !images.length)) {
       throw failure('invalid_request');
     }
@@ -593,6 +644,6 @@ export async function connect(options) {
   // Keep the protocol identity distinct from the launcher's binary version.
   return {
     version: typeof native.version === 'string' && /^\d+\.\d+\.\d+$/.test(native.version) ? native.version : 'v4',
-    capabilities, list, open, select, prompt, steer, close, exited: rpc.exited,
+    capabilities, list, open, rename, select, prompt, steer, close, exited: rpc.exited,
   };
 }

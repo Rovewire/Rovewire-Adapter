@@ -95,7 +95,14 @@ export function applyDeltas(state, deltas) {
         break;
       }
       case 'state.updated':
-        for (const key of ['revision', 'runtimeInitialization', 'config', 'control', 'inputRouting',
+        // Title notifications can be separate from their revision patch.
+        // An explicitly older revision must not undo a confirmed rename.
+        if (delta.patch.revision === undefined ||
+            (Number.isSafeInteger(delta.patch.revision) && delta.patch.revision >= state.revision)) {
+          if (Object.hasOwn(delta.patch, 'meta')) state.meta = delta.patch.meta;
+          if (delta.patch.revision !== undefined) state.revision = delta.patch.revision;
+        }
+        for (const key of ['runtimeInitialization', 'config', 'control', 'inputRouting',
           'usage', 'pendingInteractions', 'plan', 'availability', 'queue']) {
           if (Object.hasOwn(delta.patch, key)) state[key] = delta.patch[key];
         }

@@ -86,6 +86,14 @@ function done(phase = 'completedSuccess') {
 }
 
 function start(sourceCommandId) {
+  if (scenario === 'rename') {
+    wire(channel, { kind: 'deltas', deltas: [{ op: 'state.updated', patch: {
+      revision: 1, meta: { title: 'Stale title', titleSource: 'custom' },
+    } }] });
+    deltas(patch({ meta: { title: 'Late suggestion', titleSource: 'generated' } }));
+    deltas(patch({ meta: { title: 'External edit', titleSource: 'custom' } }));
+    deltas(patch({ meta: state.meta }));
+  }
   header = { kind: 'turnHeader', turnId: 'turn', rowId: 9, entityId: 'turn', sourceCommandId, state: 'running' };
   const work = { kind: 'primaryTurn', sourceCommandId, foregroundExecutionId: 'foreground' };
   deltas(append(header), append({ kind: 'reasoning', turnId: 'turn', rowId: 10, text: 'Thinking' }),
@@ -154,6 +162,16 @@ function command(id, envelope) {
   if (type === 'forkAssistant') {
     assert.deepEqual(payload.target, { rowId: 3, entityId: 'assistant-message' });
     return ack({ type, sessionId: 'sess_child' });
+  }
+  if (type === 'renameSession') {
+    assert.deepEqual(payload, { title: 'Project notes' });
+    if (scenario === 'rename-unconfirmed') return ack();
+    const meta = { title: payload.title, titleSource: scenario === 'rename-generated' ? 'generated' : 'custom' };
+    if (scenario === 'rename-resync') Object.assign(state, patch({ meta }).patch);
+    else deltas(patch({ meta }));
+    if (scenario === 'rename-bad-ack') return ack(undefined, { commandId: 'unrelated' });
+    if (scenario === 'rename-behind') return ack(undefined, { revisionAtDecision: state.revision + 1 });
+    return ack();
   }
   if (type === 'switchModelConfig' || type === 'switchCollaborationMode') {
     if (scenario === 'unconfirmed') return ack();
@@ -280,6 +298,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       sessionId = topic.slice(13);
       channel = feed;
       state = { sessionId, revision: 1, config: baseConfig, control: { phase: 'draft' },
+        meta: { title: 'Older session', titleSource: 'generated' },
         inputRouting: { mode: 'startNow' }, pendingInteractions: [], queue: { items: [] },
         rows: sessionId === 'sess_new' ? { window: [], totalCount: 0 } : { window: history.slice(-1), totalCount: 3 } };
       if (historyOnly) {

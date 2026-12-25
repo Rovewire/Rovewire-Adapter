@@ -53,6 +53,7 @@ new shares. If a folder moves, select it again to establish its identity.
   Expired or changed questions invalidate their previous revision.
 - Session rename is available when the ACP agent advertises
   [session titles](https://agentclientprotocol.com/announcements/session-titles-stabilized).
+  ZCode uses its native v4 title update and reads back the stored title.
   The stored response determines the resulting title.
 - History discovery uses native session listings. An authorized project must
   match before a session can be imported. A read-only import uses a separate
