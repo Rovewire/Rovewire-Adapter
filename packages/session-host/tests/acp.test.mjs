@@ -1,10 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { connect, sessionEnvironment } from '../acp.mjs';
+import { connect, sessionEnvironment, startupDirectory } from '../acp.mjs';
 
 const fixture = fileURLToPath(new URL('acp-fixture.mjs', import.meta.url));
 const timed = { timeout:15000 };
+
+test('only native Hermes on WSL shares needs a local bootstrap directory', () => {
+  const env = Object.freeze({USERPROFILE:'C:\\Users\\dev'});
+  for (const cwd of ['\\\\wsl.localhost\\Ubuntu\\repo', '\\\\WSL$\\Ubuntu\\repo']) {
+    assert.equal(startupDirectory('hermes', cwd, env), env.USERPROFILE);
+    assert.equal(startupDirectory('kimi-code', cwd, env), cwd);
+    assert.equal(startupDirectory('hermes', cwd, {USERPROFILE:'\\\\server\\share\\user'}), cwd);
+  }
+  for (const cwd of ['/home/dev/repo','C:\\repo','\\\\server\\share\\repo'])
+    assert.equal(startupDirectory('hermes', cwd, env), cwd);
+});
 
 test('Kimi disables watching only for a selected share that cannot be monitored', () => {
   const unc = '\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo';

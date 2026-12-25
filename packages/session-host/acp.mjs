@@ -132,6 +132,16 @@ export function sessionEnvironment(agent, cwd, env, monitor = watch) {
   return env;
 }
 
+// The native Windows Hermes process checks /proc/version at startup.
+// With a WSL share as process cwd this resolves inside the distro, and
+// Hermes rewrites the ACP project to a Linux path its Windows gateway
+// cannot open. Bootstrap on the verified local profile. Keep the real
+// project on every ACP new/load/fork/list request.
+export function startupDirectory(agent, cwd, env) {
+  return agent === 'hermes' && /^\\\\wsl(?:\.localhost|\$)\\/i.test(cwd) &&
+    /^[a-z]:[\\/]/i.test(env.USERPROFILE) ? env.USERPROFILE : cwd;
+}
+
 export async function connect({ agent, command, args, env, cwd, signal, onEvent = () => {}, request }) {
   const config = new SessionConfig(agent);
   let sessionId, opening, reading, turn, closing, selecting;
@@ -225,8 +235,8 @@ export async function connect({ agent, command, args, env, cwd, signal, onEvent 
 
   let initialized, capabilities;
   try {
-    rpc = new StdioRpc({ command, args, env:sessionEnvironment(agent,cwd,env), cwd, signal,
-      onNotification, onRequest });
+    rpc = new StdioRpc({ command, args, env:sessionEnvironment(agent,cwd,env),
+      cwd:startupDirectory(agent,cwd,env), signal, onNotification, onRequest });
     initialized = await call('initialize', {
       protocolVersion:1, clientInfo:{ name:'rovewire', version:'1.0.0' },
       clientCapabilities:{ elicitation:{ form:{} }, session:{ configOptions:{ boolean:{} } }, plan:{} },
