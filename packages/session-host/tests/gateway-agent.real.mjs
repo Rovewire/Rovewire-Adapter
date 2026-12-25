@@ -176,7 +176,8 @@ test('packaged adapter and installed CLI — ' + agent, {timeout:extended ? 3300
         await session('session.resume',{},match);
       }
       const switches = await controls(session);
-      if (agent === 'copilot' && version === '1.0.129') {
+      if ((agent === 'copilot' && version === '1.0.129') ||
+          (agent === 'opencode' && version === '1.19.6') || (agent === 'kilo' && version === '7.11.3')) {
         assert.ok(switches.includes('model') && switches.includes('reasoning'));
       }
       const result = await turn(session, provider);

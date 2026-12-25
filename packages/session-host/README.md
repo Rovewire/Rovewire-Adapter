@@ -134,6 +134,10 @@ archive. Without it the test packs the checkout's runtime files in memory.
 node --test --test-concurrency=1 tests/gateway-agent.real.mjs
 ```
 
+The loopback profiles for OpenCode and Kilo include reasoning variants.
+Their effort selectors depend on the current model. The test checks the
+choices after a model change and reads back the selected effort.
+
 Set `ROVEWIRE_AGENT_EXTENDED=1` for additional cancellation, recovery,
 image and fork checks on supported agents. Cursor and Qoder use the
 unauthenticated boundary test. For the Kimi-specific read and write test,

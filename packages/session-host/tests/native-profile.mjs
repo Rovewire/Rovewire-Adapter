@@ -82,12 +82,15 @@ export async function createProfile({agent, entry, root, provider, compactTest =
     ].join('\n'));
     args.push('acp');
   } else if (agent === 'opencode' || agent === 'kilo') {
-    const vision = {attachment:true, modalities:{input:['text','image'],output:['text']}};
+    // Both agents expose effort controls through ACP only when the active
+    // provider declares reasoning. Use distinct choices on the local models.
+    const capabilities = {attachment:true, modalities:{input:['text','image'],output:['text']},
+      reasoning:true, variants:{low:{reasoningEffort:'low'},high:{reasoningEffort:'high'}}};
     const config = {
       model:'test/' + model, enabled_providers:['test'],
       provider:{test:{npm:'@ai-sdk/openai-compatible', name:'Test',
         options:{baseURL:provider.openAIBaseURL, apiKey:'{env:' + agent.toUpperCase() + '_API_KEY}'},
-        models:{[model]:{name:'Primary',...vision}, [other]:{name:'Other',...vision}}}},
+        models:{[model]:{name:'Primary',...capabilities}, [other]:{name:'Other',...capabilities}}}},
       permission:{read:'ask',bash:'deny'},
     };
     const prefix = agent.toUpperCase() + '_';
