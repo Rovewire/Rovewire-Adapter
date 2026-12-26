@@ -3,6 +3,7 @@ import childProcess from 'node:child_process';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { connect } from '../acp.mjs';
 import { StdioRpc } from '../rpc.mjs';
 import { ZCodeRpc } from '../zcode-rpc.mjs';
 
@@ -11,8 +12,7 @@ const limit = { timeout:10000 };
 
 // Order exit, stdout and write failures independently. A real OS pipe cannot
 // reliably force all of these orderings, even with a child that exits at once.
-function channel(t, Rpc) {
-  const lifetime = new AbortController();
+function pipes() {
   const stdout = new PassThrough();
   const stdin = Object.assign(new EventEmitter(), {
     writableLength:0, writes:0, writable:true,
@@ -28,6 +28,17 @@ function channel(t, Rpc) {
   const child = Object.assign(new EventEmitter(), {
     pid:123, exitCode:null, signalCode:null, stdout, stdin, kill:assert.fail,
   });
+  function exit() {
+    if (child.exitCode !== null) return;
+    child.exitCode = 0;
+    child.emit('exit', 0, null);
+  }
+  return { child, stdin, stdout, exit };
+}
+
+function channel(t, Rpc) {
+  const lifetime = new AbortController();
+  const { child, stdin, stdout, exit } = pipes();
   const events = [];
   const options = {
     command:process.execPath, args:[], env:{}, cwd:process.cwd(), signal:lifetime.signal,
@@ -37,11 +48,6 @@ function channel(t, Rpc) {
   let rpc;
   try { rpc = new Rpc(options, data => events.push(data)); }
   finally { spawn.mock.restore(); }
-  function exit() {
-    if (child.exitCode !== null) return;
-    child.exitCode = 0;
-    child.emit('exit', 0, null);
-  }
   t.after(() => { exit(); return rpc.close(); });
   const frame = message => JSON.stringify(Rpc === StdioRpc ? { jsonrpc:'2.0', ...message } : message) + '\n';
   return { rpc, lifetime, child, stdin, stdout, events, exit, frame };
@@ -178,6 +184,31 @@ test('ZCode can apply a last command ACK and terminal frame before exit recovery
   stdout.emit('end');
   await Promise.all([admission, recovery]);
   assert.deepEqual(events, ['terminal', 'accepted', 'exit']);
+});
+
+test('ACP prompt cancellation after exit preserves the final success reply', limit, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {child, stdin, stdout, exit} = pipes();
+  t.mock.method(childProcess, 'spawn', () => child);
+  const reply = (id, result) => JSON.stringify({jsonrpc:'2.0', id, result}) + '\n';
+  const connecting = connect({agent:'opencode', command:process.execPath, args:[], env:{}, cwd:process.cwd()});
+  stdout.write(reply(1, {protocolVersion:1}));
+  const driver = await connecting;
+  t.after(() => { exit(); return driver.close(); });
+  const opening = driver.open();
+  stdout.write(reply(2, {sessionId:'s'}));
+  await opening;
+
+  const cancel = new AbortController();
+  const pending = driver.prompt({text:'work', signal:cancel.signal});
+  stdout.write(reply(3, {stopReason:'end_turn'}).slice(0, -1));
+  exit();
+  cancel.abort();
+  // Let the rejected cancel write reach its handler before the delimiter.
+  setImmediate(() => stdout.end('\n'));
+  assert.deepEqual(await pending, {stopReason:'end_turn'});
+  await driver.exited;
+  assert.equal(stdin.writes, 3);
 });
 
 test('ACP admits two maximum-size images in one prompt with a bounded queue', limit, async t => {

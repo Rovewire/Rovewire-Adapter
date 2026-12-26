@@ -182,9 +182,22 @@ for await (const line of createInterface({ input:process.stdin })) {
       }
       if (scenario.startsWith('compact-')) {
         reply(id, {sessions:[]});
-        if (scenario === 'compact-success')
-          chunk('Compaction completed.\n- Messages compacted: 23\n- Tokens before: 2,170\n- Tokens after: 731');
-        if (scenario === 'compact-error') chunk('Compaction failed: private native diagnostic');
+        const report = 'Compaction completed.\n- Messages compacted: 23\n- Tokens before: 2,170\n- Tokens after: 731';
+        if (scenario === 'compact-success') chunk(report);
+        if (scenario === 'compact-split') {
+          const split = report.indexOf(',') + 1;
+          chunk(report.slice(0, 4));
+          chunk(report.slice(4, split));
+          chunk(report.slice(split));
+        }
+        if (scenario === 'compact-error') {
+          // Quoted text and fragments separated by model output are not confirmations.
+          chunk('Example: ' + report);
+          chunk(report.slice(0, 4));
+          update('agent_message_chunk', {messageId:'model', content:{type:'text', text:report}});
+          chunk(report.slice(4));
+          chunk('Compaction failed: private native diagnostic');
+        }
         if (scenario === 'compact-closed') process.stdin.destroy();
         break;
       }

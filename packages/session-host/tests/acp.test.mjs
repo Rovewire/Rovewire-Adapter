@@ -451,7 +451,9 @@ test('session titles require the negotiated ACP capability and a stored value', 
   assert.equal(older.rename,undefined);
 });
 
-for (const [scenario,expected] of [['success','end_turn'],['error','failed'],['cancel','cancelled']]) {
+for (const [scenario,expected] of [
+  ['success','end_turn'],['split','end_turn'],['error','failed'],['cancel','cancelled'],
+]) {
   test('Kimi waits for the native compaction result after ACP end_turn: ' + scenario, timed, async t => {
     const ready = Promise.withResolvers();
     const events = [];

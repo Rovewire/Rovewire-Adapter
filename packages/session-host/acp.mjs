@@ -124,21 +124,37 @@ class Replay {
 // establish success. Never forward the diagnostic from a failed provider.
 function kimiCompaction() {
   const terminal = Promise.withResolvers();
+  const header = 'Compaction completed.\n- Messages compacted: ';
+  let report = '';
   let accepted = false;
+
+  // A local report can span several ACP chunks, even inside its heading.
+  // Only start at a chunk boundary and keep the complete format anchored.
+  function completed(text) {
+    if (header.startsWith(text) || text.startsWith(header)) report = '';
+    else if (!report) return false;
+    report = report.length + text.length <= 256 ? report + text : '';
+    return report.startsWith(header) &&
+      /^\d+(?:,\d{3})*\n- Tokens before: \d+(?:,\d{3})*\n- Tokens after: \d+(?:,\d{3})*$/.test(report.slice(header.length));
+  }
+
   return {
     receive(update) {
       if (update.sessionUpdate !== 'agent_message_chunk' || update.messageId != null ||
-          update.content?.type !== 'text' || typeof update.content.text !== 'string') return update;
+          update.content?.type !== 'text' || typeof update.content.text !== 'string') {
+        report = '';
+        return update;
+      }
       const text = update.content.text;
-      if (/^Context compaction (started|scheduled) — /.test(text)) accepted = true;
-      else if (/^Compaction completed\.\n- Messages compacted: [\d,]+\n- Tokens before: [\d,]+\n- Tokens after: [\d,]+$/.test(text))
-        terminal.resolve('end_turn');
-      else if (text === 'Compaction cancelled.') terminal.resolve('cancelled');
+      if (/^Context compaction (started|scheduled) — /.test(text)) {
+        accepted = true;
+        report = '';
+      } else if (text === 'Compaction cancelled.') terminal.resolve('cancelled');
       else if (/^(?:\/compact|Compaction) failed:/.test(text)) {
         accepted = true;
         terminal.resolve('failed');
         return {...update, content:textBlock('Compaction failed.')};
-      }
+      } else if (accepted && text && completed(text)) terminal.resolve('end_turn');
       return update;
     },
     disconnected() { terminal.resolve(); },
@@ -543,7 +559,10 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     };
     const abort = () => {
       active.controller.abort();
-      void rpc.notify('session/cancel', { sessionId }).catch(abandon);
+      void rpc.notify('session/cancel', { sessionId }).catch(() => {
+        // After exit stdin is closed, but stdout can still confirm this turn.
+        if (!rpc.draining) abandon();
+      });
       // Keep the prompt RPC live until the agent confirms its stop reason.
       // A non-responsive agent cannot safely take a subsequent prompt.
       timer = setTimeout(abandon, 5000);

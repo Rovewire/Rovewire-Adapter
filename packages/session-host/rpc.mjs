@@ -90,6 +90,7 @@ export function superviseStdio(child, { signal, onData, onStop, spawnFailure = '
   return {
     exited, stop,
     get closed() { return closed; },
+    get draining() { return gone && !closed; },
     get writable() { return !closed && !gone && !!child.pid && child.stdin.writable; },
   };
 }
@@ -259,6 +260,8 @@ export class StdioRpc {
       onDispatch?.();
     });
   }
+
+  get draining() { return this.#io.draining; }
 
   notify(method, params) { return this.#send({ method, params }); }
 
