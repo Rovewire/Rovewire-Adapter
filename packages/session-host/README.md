@@ -32,8 +32,8 @@ Registration may run an isolated version or SQLite check, with up to
 20 seconds per check. A timed-out probe reports `timeout`. A missing or
 mismatched installation, malformed output or a failed check reports
 `invalid_host_binary`. Check the selected CLI before reinstalling it.
-For a cold ACP session, initialization shares the original session deadline
-and leaves five seconds for shutdown and a reply. A login challenge is
+For a cold ACP session, initialization, opening and replay share the original
+session deadline and leave five seconds for shutdown and a reply. A login challenge is
 reported separately as `authentication_required`.
 
 A native process starts when a session needs it or the user requests history

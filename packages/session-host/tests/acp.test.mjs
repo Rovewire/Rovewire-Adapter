@@ -89,6 +89,38 @@ test('initialize shares the cold session budget and reports expiry before native
   assert.deepEqual(calls[1], {method:'initialize', timeoutMs:30_000});
 });
 
+test('a cold create uses the remaining budget and never repeats an uncertain write', timed, async t => {
+  const driver = await client(t);
+  const calls = [];
+  t.mock.method(StdioRpc.prototype, 'call', async (method, params, opts) => {
+    calls.push({method, ms:opts.timeoutMs});
+    opts.onDispatch?.();
+    throw Object.assign(new Error('private diagnostic'), {code:'timeout'});
+  });
+  let sent = 0;
+  const onDispatch = () => sent++;
+  await assert.rejects(driver.open({deadlineMs:performance.now() + 1000, onDispatch}), {code:'timeout'});
+  assert.equal(calls.length, 0);
+  await assert.rejects(driver.open({deadlineMs:performance.now() + 90_000, onDispatch}), {code:'outcome_unknown'});
+  assert.equal(sent, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'session/new');
+  assert.ok(calls[0].ms > 60_000 && calls[0].ms <= 85_000);
+});
+
+test('an expired read leaves room to reply and cannot fall through to a new session', timed, async t => {
+  const driver = await client(t);
+  const calls = [];
+  t.mock.method(StdioRpc.prototype, 'call', async (method, params, opts) => {
+    calls.push({method, ms:opts.timeoutMs});
+    throw Object.assign(new Error('private diagnostic'), {code:'timeout'});
+  });
+  await assert.rejects(driver.open({id:'source', readOnly:true, deadlineMs:performance.now()+18_000}), {code:'timeout'});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'session/load');
+  assert.ok(calls[0].ms > 0 && calls[0].ms <= 13_000);
+});
+
 test('negotiates v1, lists opaque cursors and preserves commands sent before session/new returns', timed, async t => {
   const driver = await client(t);
   assert.equal(driver.version, '2.11.0');

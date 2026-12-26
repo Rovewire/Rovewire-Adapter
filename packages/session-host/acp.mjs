@@ -26,10 +26,21 @@ function kimiNotice(update) {
   if (notice && text === 'Tool approval review unavailable') return text;
 }
 
+// Qoder can spend over 30 s initializing. Hermes can then take over 60 s
+// opening a session. Use the remaining time at each step and reserve room
+// for child shutdown and the final receipt. A zero RPC timeout is unbounded.
+function startupBudget(deadlineMs, fallback) {
+  if (!Number.isFinite(deadlineMs)) return fallback;
+  const ms = Math.floor(deadlineMs - performance.now() - 5_000);
+  if (ms <= 0) throw failure('timeout');
+  return ms;
+}
+
 function translate(error, method, kind) {
   const code = error?.code;
   if (['cancelled','invalid_host_binary','payload_too_large','backpressure'].includes(code)) return failure(code);
-  if (method === 'initialize' && code === 'timeout') return failure('timeout');
+  if (code === 'timeout' && ['initialize','session/list','session/load','session/resume'].includes(method))
+    return failure('timeout');
   const rpcCode = error?.rpcCode;
   if (rpcCode === -32601) return failure('unsupported_capability');
   if (rpcCode === -32800) return failure('cancelled');
@@ -296,11 +307,7 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     catch (err) { throw translate(err, method, kind); }
   }
 
-  // A cold session can spend over 30 s in initialize alone (Qoder).
-  // Charge queueing and startup to the same deadline, reserving time for
-  // shutdown and a definitive reply. Inventory has its own shorter limit.
-  const timeoutMs = deadlineMs === undefined ? 30_000 : Math.floor(deadlineMs - performance.now() - 5_000);
-  if (timeoutMs <= 0) throw failure('timeout');
+  const timeoutMs = startupBudget(deadlineMs, 30_000);
   let initialized, capabilities;
   try {
     rpc = new StdioRpc({ command, args, env:sessionEnvironment(agent,cwd,env),
@@ -346,13 +353,13 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
   // A read-only import permanently owns its connection. A live Hermes
   // session may also replay its own newly compressed text before it takes
   // another turn. Neither path forwards replay frames as new output.
-  async function loadHistory(id, {compressedCount, signal} = {}) {
+  async function loadHistory(id, {compressedCount, signal, deadlineMs} = {}) {
     if (!capabilities.readOnlyReplay) throw failure('history_unavailable');
     const replay = new Replay(agent);
     reading = { id, replay };
     try {
       const result = await call('session/load', { sessionId:id, cwd, mcpServers:[] }, {
-        timeoutMs:60000, signal,
+        timeoutMs:startupBudget(deadlineMs, 60_000), signal,
         onResult:state => {
           if (state?.sessionId != null && state.sessionId !== id) return;
           config.apply(state);
@@ -376,14 +383,14 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     }
   }
 
-  async function open({ id, readOnly = false, replay = readOnly, fork = false, signal, onDispatch } = {}) {
+  async function open({ id, readOnly = false, replay = readOnly, fork = false, signal, onDispatch, deadlineMs } = {}) {
     if (signal?.aborted) throw failure('cancelled');
     if (opening || sessionId || reading) throw failure('session_busy');
     if (closing) throw failure('unavailable');
     if ((fork || id !== undefined) && !stringId(id)) throw failure('invalid_request');
     if (readOnly) {
       if (!stringId(id) || !replay || fork) throw failure('invalid_request');
-      return loadHistory(id, {signal});
+      return loadHistory(id, {signal, deadlineMs});
     }
     const method = fork ? 'fork' : !id ? 'new' : replay || !capabilities.resume ? 'load' : 'resume';
     if (method !== 'new' && !capabilities[method]) throw failure('unsupported_capability');
@@ -405,7 +412,7 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
         };
         const creating = name === 'new' || name === 'fork';
         await call('session/' + name, { cwd, mcpServers:[], sessionId:target },
-          { timeoutMs:60000, onResult, ...(creating && {onDispatch}) });
+          { timeoutMs:startupBudget(deadlineMs, 60_000), onResult, ...(creating && {onDispatch}) });
         if (!opening.loaded) throw failure('outcome_unknown');
         if (opening.replay?.overflow) throw failure('payload_too_large');
         return opening.id;
