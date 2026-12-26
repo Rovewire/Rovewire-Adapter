@@ -15,12 +15,15 @@ export class Feed{
   constructor(readonly writer:Writer,readonly windows:Windows,private readonly shared=false){
     this.cards=new Interactions(writer.rpc,n=>{writer.pending=n;writer.refresh();this.changed()});
   }
-  private changed(){for(const notify of this.wake)notify()}
-  wait(timeout:number){
-    if(this.wake.size>=16)return Promise.resolve();
+  private generation=0;
+  get revision(){return this.generation}
+  private changed(){this.generation++;for(const notify of this.wake)notify()}
+  wait(timeout:number,signal?:AbortSignal){
+    if(this.wake.size>=16||signal?.aborted)return Promise.resolve();
     return new Promise<void>(resolve=>{
-      const end=()=>{clearTimeout(timer);this.wake.delete(end);resolve()};
+      const end=()=>{clearTimeout(timer);signal?.removeEventListener('abort',end);this.wake.delete(end);resolve()};
       const timer=setTimeout(end,Math.min(timeout,25000));this.wake.add(end);
+      signal?.addEventListener('abort',end,{once:true});
     });
   }
   close(){this.cards.close();this.windows.delete(this.writer.key);this.tools.clear();this.changed()}
@@ -36,11 +39,15 @@ export class Feed{
     if(method==='thread/settings/updated'&&id===undefined&&p.threadSettings&&typeof p.threadSettings==='object'){
       const s=p.threadSettings as Native;
       w.info={...w.info,
-        ...(s.activePermissionProfile?{activePermissionProfile:s.activePermissionProfile}:{}),
+        ...(Object.hasOwn(s,'activePermissionProfile')?{activePermissionProfile:s.activePermissionProfile}:{}),
+        ...(typeof s.model==='string'?{model:s.model}:{}),
+        ...(typeof s.modelProvider==='string'?{modelProvider:s.modelProvider}:{}),
+        ...(Object.hasOwn(s,'effort')?{reasoningEffort:s.effort}:{}),
         ...(s.sandboxPolicy?{sandbox:s.sandboxPolicy}:{}),
         ...(s.approvalPolicy?{approvalPolicy:s.approvalPolicy}:{}),
         ...(s.approvalsReviewer?{approvalsReviewer:s.approvalsReviewer}:{}),
       };
+      this.changed();
       return;
     }
     if(id!==undefined){

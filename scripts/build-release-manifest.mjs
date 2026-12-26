@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { sha256 } from './archive.mjs';
-import { ADAPTER_VERSION_RE, RELEASE_VERSION_RE, filename, ids } from './validate-contracts.mjs';
+import { inspect, sha256 } from './archive.mjs';
+import { compiledIds, ids, sessionHostIds } from './adapter-ids.mjs';
+import { contractDigest, maxAdapterBytes, runtimeEntries } from './adapter-archive.mjs';
+import {
+  ADAPTER_VERSION_RE, RELEASE_VERSION_RE, filename, root,
+  validateAdapter, validateDiscovery, validateReleaseCatalog,
+} from './validate-contracts.mjs';
+import { verifySignedPayload } from './verify-index.mjs';
 
 export const REPOSITORY = 'Rovewire/Rovewire-Adapter';
 const KINDS = new Set([
@@ -12,6 +18,86 @@ const KINDS = new Set([
 const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
 const releaseUrl = (tag, name) =>
   'https://github.com/' + REPOSITORY + '/releases/download/' + tag + '/' + name;
+
+function inventory(version, agents) {
+  return new Map([
+    ...agents.map(id => [filename(id, version), { kind: 'adapter', agentId: id }]),
+    ['rovewire-integration-v' + version + '.zip', { kind: 'integration' }],
+    ['catalog.json', { kind: 'catalog' }],
+    ['index.json', { kind: 'update-index' }],
+    ['CHANGELOG.md', { kind: 'changelog' }],
+    ['SHA256SUMS.txt', { kind: 'checksums' }],
+  ]);
+}
+
+function assetStat(dir, name) {
+  assert.match(name, /^[A-Za-z0-9][A-Za-z0-9_.-]*$/, 'Expected a flat asset name');
+  const stat = lstatSync(join(dir, name), { throwIfNoEntry: false });
+  assert.ok(stat?.isFile(), 'Missing asset or non-regular file: ' + name);
+  return stat;
+}
+
+// Compare the common runtime in the integration ZIP with the signed adapter
+// bytes. Never evaluate downloaded modules or assume the current R3 digest.
+function commonDigests(files, prefix, expanded) {
+  const pkg = JSON.parse(files.get(prefix + 'package.json'));
+  assert.equal(pkg.name, '@rovewire-labs/common');
+  assert.equal(pkg.type, 'module');
+  const modules = ['index', 'gateway-transport', 'gateway-wire', 'json', 'manifest',
+    'session-exchange', 'live-window', 'contract-data', 'workspace', 'launch-contract'];
+  if (expanded) modules.push('journal', 'server');
+  const keys = modules.map(name => name === 'index' ? '.' : './' + name);
+  assert.deepEqual(Object.keys(pkg.exports).sort(), keys.sort(), 'Unexpected common exports');
+  const result = { version: pkg.version };
+  for (const name of modules) {
+    const entry = pkg.exports[name === 'index' ? '.' : './' + name];
+    const path = 'dist/' + name + '.js';
+    if (prefix === 'common/') {
+      assert.deepEqual(entry, { types: './dist/' + name + '.d.ts', default: './' + path });
+      assert.ok(files.get(prefix + entry.types.slice(2))?.length, 'Missing common declarations: ' + name);
+    } else {
+      assert.equal(entry, './' + path);
+    }
+    const data = files.get(prefix + path);
+    assert.ok(data?.length, 'Missing common runtime module: ' + name);
+    result[name] = sha256(data);
+  }
+  return result;
+}
+
+function adapterDigests(bytes, id, version, expanded) {
+  const required = ['adapter.json', 'package.json', 'launch.mjs', 'licenses/Apache-2.0.txt'];
+  required.push(...runtimeEntries(id));
+  const files = inspect(bytes, required);
+  const adapter = JSON.parse(files.get('adapter.json'));
+  validateAdapter(id, adapter);
+  assert.equal(adapter.version, version);
+  assert.equal(JSON.parse(files.get('package.json')).version, version);
+  return commonDigests(files, 'node_modules/@rovewire-labs/common/', expanded);
+}
+
+function verifyIntegration(files, manifest, agents, catalogBytes, runtimeDigests) {
+  assert.ok(files.get('catalog.json').equals(catalogBytes), 'Integration catalog differs from release catalog');
+  const meta = JSON.parse(files.get('integration.json'));
+  assert.equal(meta.commit, manifest.commit, 'Integration commit mismatch');
+  assert.match(meta.commit, /^[a-f0-9]{40}$/);
+  assert.equal(meta.version, JSON.parse(files.get('common/package.json')).version);
+  assert.equal(meta.host_session_revision, 3);
+  assert.equal(meta.discovery_schema, 1);
+  assert.equal(meta.catalog_schema, 1);
+  assert.equal(meta.launch_contract, 1);
+  assert.match(meta.r3_contract_sha256, /^[a-f0-9]{64}$/);
+  const rules = [...files.keys()].filter(path => path.startsWith('discovery/'));
+  assert.deepEqual(rules.sort(), agents.map(id => 'discovery/' + id + '.json').sort(),
+    'Integration discovery files differ from the release inventory');
+  const common = commonDigests(files, 'common/', agents.some(id => sessionHostIds.includes(id)));
+  for (const id of agents) {
+    validateDiscovery(id, JSON.parse(files.get('discovery/' + id + '.json')));
+    assert.deepEqual(runtimeDigests.get(id), common, 'Integration runtime mismatch for ' + id);
+  }
+  assert.equal(contractDigest(files.get('common/dist/contract-data.js')), meta.r3_contract_sha256,
+    'Integration R3 contract digest mismatch');
+}
 
 export function packageEntry({
   filePath,
@@ -27,8 +113,8 @@ export function packageEntry({
 }) {
   assert.ok(KINDS.has(kind), 'Unsupported package kind: ' + kind);
   assert.equal(typeof name, 'string', 'Package name is required');
-  assert.ok(name && !name.includes('/') && !name.includes('\\'), 'Package name must be a flat file name');
-  assert.equal(agentId === null || typeof agentId === 'string', true, 'agent_id must be string or null');
+  assert.match(name, /^[A-Za-z0-9][A-Za-z0-9_.-]*$/, 'Package name must be a flat file name');
+  assert.ok(kind === 'adapter' ? ids.includes(agentId) : agentId === null, 'Invalid package agent_id');
   assert.ok(typeof os === 'string' && os && typeof arch === 'string' && arch, 'os and arch are required');
   assert.ok(typeof version === 'string' && version, 'version is required');
   assert.ok(typeof releaseTag === 'string' && releaseTag, 'releaseTag is required');
@@ -48,7 +134,10 @@ export function packageEntry({
     release_tag: releaseTag,
     url,
   };
-  if (extra !== undefined) Object.assign(entry, extra);
+  if (extra !== undefined) {
+    for (const key of Object.keys(extra)) assert.ok(!(key in entry), 'Reserved package field: ' + key);
+    Object.assign(entry, extra);
+  }
   return entry;
 }
 
@@ -81,25 +170,58 @@ export function buildReleaseManifest({
   };
 }
 
-export function verifyDownloadedPackages(manifest, dir) {
+export function verifyDownloadedPackages(manifest, dir, publicKeyPem) {
   assert.equal(manifest.schema_version, 1, 'Unsupported manifest schema_version');
+  assert.equal(manifest.repository, REPOSITORY);
+  assert.match(manifest.release_version, RELEASE_VERSION_RE);
+  assert.equal(manifest.adapter_version, manifest.release_version);
   assert.ok(Array.isArray(manifest.packages), 'manifest.packages must be an array');
+  // Historical releases must match the complete original set. A partial
+  // expansion must never be mistaken for a valid legacy release.
+  const expanded = manifest.packages.some(pkg => sessionHostIds.includes(pkg.agent_id));
+  const agents = expanded ? ids : compiledIds;
+  const expected = inventory(manifest.release_version, agents);
+  assert.equal(manifest.packages.length, expected.size, 'Incomplete release inventory');
+  const seen = new Set();
+  const runtimeDigests = new Map();
+  let integration, catalogBytes, envelope;
   for (const pkg of manifest.packages) {
+    const item = expected.get(pkg.name);
+    assert.ok(item && !seen.has(pkg.name), 'Unknown or duplicate asset: ' + pkg.name);
+    seen.add(pkg.name);
+    assert.equal(pkg.kind, item.kind);
+    assert.equal(pkg.agent_id, item.agentId ?? null);
+    assert.equal(pkg.os, 'windows');
+    assert.equal(pkg.arch, 'x64');
     assert.equal(pkg.release_tag, 'v' + manifest.release_version);
     assert.equal(pkg.version, manifest.release_version);
     assert.equal(pkg.url, releaseUrl(pkg.release_tag, pkg.name));
     const filePath = join(dir, pkg.name);
-    assert.ok(existsSync(filePath), 'Missing asset ' + pkg.name + ' for tag ' + pkg.release_tag);
+    const stat = assetStat(dir, pkg.name);
+    assert.equal(stat.size, pkg.size_bytes, 'size_bytes mismatch for ' + pkg.name);
+    assert.ok(stat.size > 0 && (pkg.kind !== 'adapter' || stat.size <= maxAdapterBytes), 'Invalid asset size');
     const bytes = readFileSync(filePath);
     assert.equal(bytes.length, pkg.size_bytes, 'size_bytes mismatch for ' + pkg.release_tag + '/' + pkg.name);
     assert.equal(sha256(bytes), pkg.sha256, 'sha256 mismatch for ' + pkg.release_tag + '/' + pkg.name);
+    if (pkg.kind === 'adapter') {
+      runtimeDigests.set(pkg.agent_id, adapterDigests(bytes, pkg.agent_id, pkg.version, expanded));
+    } else if (pkg.kind === 'integration') {
+      integration = inspect(bytes, ['integration.json', 'catalog.json', 'common/package.json', 'licenses/Apache-2.0.txt']);
+    } else if (pkg.kind === 'catalog') catalogBytes = bytes;
+    else if (pkg.kind === 'update-index') envelope = JSON.parse(bytes);
   }
-  const read = name => JSON.parse(readFileSync(join(dir, name), 'utf8'));
-  const index = JSON.parse(read('index.json').payload);
-  const catalog = read('catalog.json');
-  assert.deepEqual(Object.keys(index.adapters).sort(), [...ids].sort());
+  for (const name of readdirSync(dir)) {
+    assert.ok(name === 'release-manifest.json' || seen.has(name), 'Unlisted release asset: ' + name);
+  }
+  const index = verifySignedPayload(envelope,
+    publicKeyPem ?? readFileSync(join(root, 'keys/adapter-index-public.pem'), 'utf8'));
+  const catalog = JSON.parse(catalogBytes);
+  validateReleaseCatalog(catalog);
+  assert.deepEqual(Object.keys(index.adapters).sort(), [...agents].sort(), 'Index adapter set mismatch');
+  assert.deepEqual(Object.keys(catalog.adapters).sort(), [...agents].sort(), 'Catalog adapter set mismatch');
   assert.equal(catalog.catalog_version, manifest.release_version);
-  for (const id of ids) {
+  verifyIntegration(integration, manifest, agents, catalogBytes, runtimeDigests);
+  for (const id of agents) {
     const pkg = manifest.packages.find(item => item.agent_id === id);
     assert.equal(pkg.name, filename(id, manifest.release_version));
     const signed = index.adapters[id];
@@ -118,6 +240,7 @@ export function verifyDownloadedPackages(manifest, dir) {
 // SHA256SUMS.txt itself and release-manifest.json (which embeds its hash).
 export function verifySha256Sums(dir) {
   const sumsPath = join(dir, 'SHA256SUMS.txt');
+  assetStat(dir, 'SHA256SUMS.txt');
   const lines = readFileSync(sumsPath, 'utf8').split(/\r?\n/).filter(Boolean);
   const listed = new Set();
   for (const line of lines) {
@@ -125,8 +248,9 @@ export function verifySha256Sums(dir) {
     assert.ok(m, 'Malformed SHA256SUMS line: ' + line);
     assert.ok(!listed.has(m[2]), 'Duplicate SHA256SUMS entry: ' + m[2]);
     listed.add(m[2]);
+    assert.ok(!['release-manifest.json', 'SHA256SUMS.txt'].includes(m[2]), 'Circular checksum entry');
+    assetStat(dir, m[2]);
     const filePath = join(dir, m[2]);
-    assert.ok(existsSync(filePath), 'SHA256SUMS target missing: ' + m[2]);
     assert.equal(sha256(readFileSync(filePath)), m[1], 'SHA256SUMS digest mismatch for ' + m[2]);
   }
   for (const name of readdirSync(dir)) {
@@ -173,14 +297,8 @@ export function stageReleaseAssets({
     filePath: join(assetsDir, name), kind, agentId, version: releaseVersion,
     releaseTag: aggregateTag, url: releaseUrl(aggregateTag, name),
   });
-  const packages = [
-    ...ids.map(id => entry(filename(id, releaseVersion), 'adapter', id)),
-    entry(integrationName, 'integration'),
-    entry('catalog.json', 'catalog'),
-    entry('index.json', 'update-index'),
-    entry('CHANGELOG.md', 'changelog'),
-    entry('SHA256SUMS.txt', 'checksums'),
-  ];
+  const packages = Array.from(inventory(releaseVersion, ids),
+    ([name, { kind, agentId }]) => entry(name, kind, agentId));
 
   const manifest = buildReleaseManifest({
     repository, releaseVersion, adapterVersion, commit, packages,
@@ -204,8 +322,10 @@ if (import.meta.main) {
       'commit': { type: 'string' },
       'repository': { type: 'string', default: REPOSITORY },
       'manifest': { type: 'string' },
+      'public-key': { type: 'string' },
     },
   });
+  const publicKeyPem = values['public-key'] ? readFileSync(values['public-key'], 'utf8') : undefined;
   if (command === 'build') {
     const staged = stageReleaseAssets({
       assetsDir: values['assets-dir'],
@@ -218,12 +338,12 @@ if (import.meta.main) {
       commit: values['commit'],
       repository: values.repository,
     });
-    verifyDownloadedPackages(staged.manifest, values['assets-dir']);
+    verifyDownloadedPackages(staged.manifest, values['assets-dir'], publicKeyPem);
     verifySha256Sums(values['assets-dir']);
     console.log('Staged and locally verified ' + staged.manifest.packages.length + ' manifest package entries');
   } else if (command === 'verify') {
     const manifest = JSON.parse(readFileSync(values.manifest, 'utf8'));
-    const result = verifyDownloadedPackages(manifest, values['assets-dir']);
+    const result = verifyDownloadedPackages(manifest, values['assets-dir'], publicKeyPem);
     verifySha256Sums(values['assets-dir']);
     console.log('Verified ' + result.verified + ' manifest package entries');
   } else {

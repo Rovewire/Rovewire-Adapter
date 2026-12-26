@@ -1,4 +1,4 @@
-import {sameWorkspace} from '@rovewire-labs/common/workspace';
+import {workspaceIdentity} from '@rovewire-labs/common/workspace';
 import {alias,Rejection,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
 export interface ReadApi{call(method:string,p:Native):Promise<Native>}
@@ -16,8 +16,9 @@ export async function all(reader:ReadApi,method:string,params:Native){
   }while(cursor);
   return data;
 }
-export function samePath(a:string,b:string){
-  return sameWorkspace(a,b);
+export function samePath(candidate:string,root:string){
+  const key=workspaceIdentity(candidate,[root]);
+  return key!==undefined&&key===workspaceIdentity(root,[root]);
 }
 export function slice(x:LocalExchange,data:Native[],key:string){
   const start=Number(x.body.page??0),limit=Math.min(64,Number(x.body.limit??50));

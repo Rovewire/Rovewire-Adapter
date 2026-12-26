@@ -8,6 +8,21 @@ export interface Channel {
   exited:Promise<void>;
   drain(force?:boolean):void;
 }
+function deadline(exited:Promise<void>,ms:number){
+  return new Promise<boolean>(resolve=>{
+    const timer=setTimeout(()=>resolve(false),ms);
+    void exited.then(()=>{clearTimeout(timer);resolve(true)});
+  });
+}
+
+// Reader, probe and writer processes all own their stdio connection. A
+// force attempt is only permitted while the channel is safe to retire.
+export async function drainChannel(rpc:Channel,canForce:()=>boolean=()=>true){
+  rpc.drain();
+  if(await deadline(rpc.exited,3000))return true;
+  if(canForce())rpc.drain(true);
+  return deadline(rpc.exited,2000);
+}
 function isHistoryRead(method:string){
   return ['thread/read','thread/turns/list','thread/items/list'].includes(method);
 }
@@ -43,10 +58,35 @@ export class Rpc implements Channel{
   private chunks:Buffer[]=[];
   readonly exited:Promise<void>;
   private fault=false;
+  private gone=false;
+  private forceTimer:NodeJS.Timeout|undefined;
+  private closing:Promise<void>|undefined;
   constructor(private readonly i:Installation,private readonly handle:Handler){
     const child=this.child=launch(i);
-    this.exited=new Promise(resolve=>child.once('close',()=>{this.fail();resolve()}));
-    child.once('error',()=>this.fail());
+    this.exited=new Promise(resolve=>{
+      let drain:NodeJS.Timeout|undefined;
+      const finish=()=>{
+        child.off('close',finish);
+        clearTimeout(drain);
+        clearTimeout(this.forceTimer);
+        this.gone=true;
+        this.fail();
+        child.stdout.destroy();
+        child.stdin.destroy();
+        resolve();
+      };
+      // A descendant can retain the stdout handle long after app-server
+      // exits. Preserve replies already in the pipe without tying the slot
+      // to an unrelated process. EOF alone never proves process exit.
+      child.once('exit',()=>{
+        this.gone=true;
+        clearTimeout(this.forceTimer);
+        if(child.stdout.readableEnded||child.stdout.destroyed)finish();
+        else drain=setTimeout(finish,500).unref();
+      });
+      child.once('close',finish);
+    });
+    child.on('error',()=>this.fail());
     child.stdin.on('error',()=>this.fail());
     child.stdout.on('error',()=>this.fail());
     child.stdout.on('data',(chunk:Buffer)=>{
@@ -75,7 +115,7 @@ export class Rpc implements Channel{
     this.child.stdin.end();
   }
   private send(msg:Native){
-    if(this.fault||!this.child.stdin.writable)throw new Rejection('outcome_unknown');
+    if(this.gone||this.fault||!this.child.stdin.writable)throw new Rejection('outcome_unknown');
     const line=JSON.stringify(msg)+'\n';
     if(Buffer.byteLength(line)+this.child.stdin.writableLength>8388608)throw new Rejection('backpressure');
     this.child.stdin.write(line);
@@ -105,8 +145,24 @@ export class Rpc implements Channel{
     });
   }
   reply(id:number|string,result:Native,failed=false){this.send(failed?{id,error:result}:{id,result})}
+  private signalChild(signal:'SIGTERM'|'SIGKILL'){
+    if(this.gone||this.child.exitCode!==null||this.child.signalCode!==null)return;
+    // A failed signal still leaves the writer reserved until exit.
+    try{this.child.kill(signal)}catch{}
+  }
+  close(){
+    return this.closing??=drainChannel(this).then(exited=>{
+      if(!exited)throw new Rejection('release_pending');
+    });
+  }
   drain(force=false){
-    if(force&&!this.i.sharedEndpoint&&this.child.exitCode===null&&!this.child.signalCode)this.child.kill('SIGTERM');
-    else this.child.stdin.end();
+    if(this.gone)return;
+    if(!force||this.i.sharedEndpoint){this.child.stdin.end();return}
+    if(this.forceTimer||this.child.exitCode!==null||this.child.signalCode!==null)return;
+    // Only the owned stdio child may be signalled. Leave the second half
+    // of Writer.release's two-second force window for its close event.
+    this.forceTimer=setTimeout(()=>this.signalChild('SIGKILL'),1000);
+    this.forceTimer.unref();
+    this.signalChild('SIGTERM');
   }
 }

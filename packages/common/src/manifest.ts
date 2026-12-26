@@ -56,6 +56,8 @@ export function manifest(options:Installation){
     const direction=op==='interaction.respond'?'respond':['live.pull','sync.pull','state.wait'].includes(op)?'subscribe':
       ['R','K'].includes(rule.kind)?'read':'write';
     const enabled=options.enabled.includes(op);
+    // Do not change the wire vocabulary or epoch of legacy installations.
+    if (rule.optional && !enabled) continue;
     operations[op]={version:1,enabled,directions:enabled?[direction]:[],modes:[],kinds:[],scopes:[],requires:[],
       preconditions:rule.match.filter((k:string)=>k!=='profile_epoch'),receipts:enabled?rule.receipts:[],placements:[],
       ...(['state.read','state.wait'].includes(op)?{kinds:['session.state','session.controls','session.model','session.queue',

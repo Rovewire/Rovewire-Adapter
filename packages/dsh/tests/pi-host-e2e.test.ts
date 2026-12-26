@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, realpathSync, writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
@@ -62,7 +62,7 @@ function adapterSource(): string | undefined {
 const source = adapterSource();
 const skip = !RUN && !STRICT && 'set ROVEWIRE_RUN_PI_HOST_E2E=1 (Linux/WSL) to run the real Pi host stack';
 
-function stageArtifacts(from: string, t: { diagnostic(message: string): void; after(fn: () => void): void }) {
+function stageArtifacts(from: string, agent: string, t: { diagnostic(message: string): void; after(fn: () => void): void }) {
   // Include the executed adapter build, requester build, and Gateway binaries
   // in the identity. Strict runs always copy fresh, even for identical inputs.
   const digest = createHash('sha256');
@@ -77,9 +77,12 @@ function stageArtifacts(from: string, t: { diagnostic(message: string): void; af
     }
   }
   const common = join(from, 'node_modules', '@rovewire-labs', 'common');
+  // Point to the installed runtime itself. A test-only directory symlink
+  // changes the selected package root and fails Pi's installation check.
+  const runtime = realpathSync(agent);
   for (const artifact of [join(common, 'dist'), join(common, 'package.json'), bridge, fixture,
     join(repositoryRoot(), '.test-dist', 'dsh', 'src'), join(from, 'dist'),
-    join(from, 'package.json'), join(from, 'package-lock.json'), join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')]) {
+    join(from, 'package.json'), join(from, 'package-lock.json'), join(runtime, '..', 'package.json'), runtime]) {
     hash(artifact);
   }
   const artifactDigest = digest.digest('hex');
@@ -96,15 +99,13 @@ function stageArtifacts(from: string, t: { diagnostic(message: string): void; af
   mkdirSync(shared, { recursive: true });
   cpSync(join(common, 'dist'), join(shared, 'dist'), { recursive: true });
   cpSync(join(common, 'package.json'), join(shared, 'package.json'));
-  mkdirSync(join(directory, 'pirun'));
-  symlinkSync(join(from, 'node_modules'), join(directory, 'pirun', 'node_modules'), 'dir');
   return {
     directory,
     bridge: join(directory, 'rovewire-gateway-bridge'),
     fixture: join(directory, 'rovewire-gateway-fixture'),
     adapterCli: join(directory, 'adapter', 'dist', 'cli.js'),
-    piCli: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
-    piPackage: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
+    piCli: join(runtime, 'bundle', 'cli.js'),
+    piPackage: join(runtime, 'index.js'),
   };
 }
 
@@ -206,20 +207,54 @@ async function freePortAsync(): Promise<number> {
   });
 }
 
-async function waitTcp(address: string, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const ok = await new Promise<boolean>((resolve) => {
-      const socket = connect({ host: address.split(':')[0]!, port: Number(address.split(':')[1]) });
-      const done = (value: boolean): void => { socket.destroy(); resolve(value); };
-      socket.once('connect', () => done(true));
-      socket.once('error', () => done(false));
-      setTimeout(() => done(false), 500);
-    });
-    if (ok) return true;
-  }
-  return false;
+// A failed adapter must end the test immediately. Back off while the
+// process is starting and keep at most one socket and one retry outstanding.
+function waitTcp(address: string, child: ChildProcess, timeoutMs: number): Promise<void> {
+  const [host, port] = address.split(':');
+  return new Promise((resolve, reject) => {
+    let socket: ReturnType<typeof connect> | undefined;
+    let retry: NodeJS.Timeout | undefined;
+    let finished = false;
+    let delay = 8;
+    const deadline = setTimeout(() => done(new Error('adapter startup timed out')), timeoutMs);
+    const ended = () => done(new Error('adapter exited before listening'));
+    function done(error?: Error) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(deadline);
+      clearTimeout(retry);
+      child.off('exit', ended);
+      child.off('error', done);
+      socket?.destroy();
+      if (error) reject(error);
+      else resolve();
+    }
+    function probe() {
+      socket = connect({host:host!, port:Number(port)});
+      socket.once('connect', () => done());
+      socket.once('error', () => {
+        if (finished) return;
+        socket?.destroy();
+        retry = setTimeout(probe, delay);
+        delay = Math.min(delay * 2, 250);
+      });
+    }
+    child.once('error', done);
+    child.once('exit', ended);
+    if (child.exitCode !== null || child.signalCode !== null) ended();
+    else probe();
+  });
 }
+
+test('a failed Pi process ends the startup probe before the native startup deadline', {timeout:10000}, async () => {
+  const child = spawn(process.execPath, ['-e', 'process.exit(1)'], {stdio:'ignore'});
+  try {
+    await assert.rejects(waitTcp('127.0.0.1:0', child, 120000), /exited before listening/);
+    assert.equal(child.exitCode, 1);
+  } finally {
+    await stopChild(child);
+  }
+});
 
 /** One length-prefixed JSON request to the adapter's local loopback server. */
 async function adapterRequest(
@@ -382,7 +417,13 @@ async function createStackOptions(
       '--tools', 'bash',
       ...(grants === 'enabled' ? ['--extensions-json', JSON.stringify([join(agentDir, 'extensions', 'remote-check.ts')])] : []),
     ], { cwd: ctx.cache.directory, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
-    if (!(await waitTcp(adapterAddress, 120000))) throw new Error('adapter did not become reachable');
+    try {
+      await waitTcp(adapterAddress, adapter, 120000);
+    } catch (error) {
+      await stopChild(adapter);
+      rmSync(state, {recursive:true, force:true});
+      throw error;
+    }
   }
 
   const piHostFile = join(state, 'pi-host.json');
@@ -460,14 +501,17 @@ test('R3 paired requester to Pi through real Gateway', {
   assert.ok(source);
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const agent = process.env.ROVEWIRE_R3_PI_DIST ?? join(source, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
-  const cache = STRICT ? stageArtifacts(source, t) : { directory: source, bridge: bridge + suffix, fixture: fixture + suffix,
+  const cache = STRICT ? stageArtifacts(source, agent, t) : { directory: source, bridge: bridge + suffix, fixture: fixture + suffix,
     adapterCli: join(source, 'dist/cli.js'), piCli: join(agent, 'bundle/cli.js'), piPackage: join(agent, 'index.js') };
   const mock = await startMock();
   t.after(() => mock.close());
   const marker = 'r3-' + randomUUID();
   const stack = await createStackOptions({ cache, mockBaseUrl: mock.baseUrl, marker }, 'enabled', true);
   t.after(async () => {
-    try { await stack.transport.close(); } finally { await stopChild(stack.adapter); }
+    try { await stack.transport.close(); } finally {
+      await stopChild(stack.adapter);
+      rmSync(stack.state, {recursive:true, force:true});
+    }
   });
   const {call,open,read,submit}=await client(stack.transport);
   const catalog=await read('catalog.list');
@@ -711,7 +755,10 @@ test('R3 paired requester to DSH controller through real Gateway', {
     identity, requestTimeoutMs: 30000, connectTimeoutMs: 30000,
   });
   t.after(async () => {
-    try { await transport.close(); } finally { for (const f of dispose) f(); }
+    try { await transport.close(); } finally {
+      for (const f of dispose) f();
+      rmSync(state, {recursive:true, force:true});
+    }
   });
   const {call,open,read,submit}=await client(transport);
   const catalog=await read('catalog.list');

@@ -63,6 +63,11 @@ export class TurnWindow {
     let truncated=phase!=='start'&&!old;
     for(const field of ['arguments','output']){
       const value=fields[field];
+      if(field==='arguments' && fields.arguments_state==='restricted'){
+        delete tool.arguments;
+        tool.arguments_state='restricted';
+        continue;
+      }
       if(typeof value!=='string')continue;
       tool[field]=tail(value,budgets.tool);
       truncated ||= tool[field]!==value;

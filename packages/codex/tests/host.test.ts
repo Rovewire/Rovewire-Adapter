@@ -1,15 +1,18 @@
-import {test} from 'node:test';
+import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {connect} from 'node:net';
+import {once} from 'node:events';
+import {serve} from '../src/server.js';
 import {alias,Rejection} from '@rovewire-labs/common/session-exchange';
 import {validReply} from '@rovewire-labs/common/manifest';
 import {Host} from '../src/host.js';
 import {Writer,type Pool} from '../src/writer-pool.js';
 import type {Reader} from '../src/reader.js';
-import type {Channel,Native} from '../src/rpc.js';
+import {rpcFailure,type Channel,type Native} from '../src/rpc.js';
 import type {Installation} from '../src/process.js';
 import {disposeLockProbes} from '../src/lock-observer.js';
 import {holdLock,type LockHolder} from './lock-holder.js';
@@ -126,7 +129,7 @@ class FakeService{
   }
 }
 
-function setup(world:FakeService,extra:{homeFiles?:string[]}={}){
+function setup(world:FakeService,extra:{homeFiles?:string[];shared?:boolean}={}){
   const dir=mkdtempSync(join(tmpdir(),'codex-host-'));
   const home=join(dir,'home'),state=join(dir,'state'),workspace=join(dir,'work');
   mkdirSync(home);mkdirSync(state);mkdirSync(workspace);
@@ -136,7 +139,8 @@ function setup(world:FakeService,extra:{homeFiles?:string[]}={}){
   // The fake workspace is a fresh temp directory; the service reads this root.
   (world as unknown as {workspace:string}).workspace=workspace;
   for(const thread of world.threads.values())(thread as Native).cwd=workspace;
-  const install:Installation={exe:'fake-codex',home,version:'0.179.0',verify:()=>{}};
+  const install:Installation={exe:'fake-codex',home,version:'0.179.0',verify:()=>{},
+    ...(extra.shared?{sharedEndpoint:join(dir,'endpoint')}:{})};
   const host=new Host(install,{host:'codex:test',state,workspaces:{ws:{root:workspace,read:[peer],write:[peer],create:[peer]}}});
   host.domain.reader=world.reader as unknown as Reader;
   host.domain.pool=world.pool as unknown as Pool;
@@ -151,6 +155,173 @@ async function call(env:{host:Host},state:{target:Native;route?:Native|undefined
   if(!data.error&&!state.route?.import)assert.ok(validReply(data),op+' invalid reply');
   return data;
 }
+
+async function ownedSession(t:TestContext,shared=false){
+  const env=setup(new FakeService(''),{shared});
+  const {world,host}=env;
+  t.after(async()=>{
+    for(const channel of world.channels)channel.finish();
+    await Promise.all(world.channels.map(channel=>channel.exited));
+    disposeLockProbes();closeJournal(host);rmSync(env.dir,{recursive:true,force:true});
+  });
+  const made=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+  const id=made.result.session_id as string;
+  const state={target:{session_id:'s',binding_id:'b'},route:{session:made.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'}};
+  const request=(op:string,body:Native={},match:Native={})=>({
+    method:'host_exchange',revision:3,request_id:randomUUID(),op,...state,body,
+    if_match:{profile_epoch:host.capabilities.profile_epoch,...match}
+  });
+  const send=async(input:Native,signal?:AbortSignal)=>{
+    const data:Native=await host.exchange(peer,input,signal);
+    assert.ok(validReply(data),input.op+' invalid reply');
+    return data;
+  };
+  return {env,world,host,id,state,request,send};
+}
+
+async function settledRelease(releasing:Promise<Native>){
+  const result=await Promise.race([releasing,new Promise<undefined>(resolve=>setImmediate(()=>resolve(undefined)))]);
+  assert.ok(result,'release must settle within the simulated deadline');
+  return result;
+}
+
+test('session.release reports a bounded pending drain and retains the writer until close',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  const {env,world,host,id,state,request,send}=await ownedSession(t);
+  const writer=world.pool.members.get(id)!;
+  const channel=world.channels[0]!;
+  const settings={peer,params:{model:'next'}};
+  host.journal.put(settings,'settings',id);
+  const command=request('session.release');
+  const releasing=send(command);
+  assert.equal(writer.draining,true);
+  assert.equal((await call(env,state,'state.read')).result.controls.can_release,false);
+  const concurrent=await send(request('session.release'));
+  assert.equal(concurrent.error?.code,'release_pending');
+  assert.equal(world.drained.length,1);
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  assert.equal(world.drained.length,2);
+  t.mock.timers.tick(2000);
+  const result=await settledRelease(releasing);
+  assert.equal(result.error?.code,'release_pending');
+  assert.equal(result.error.effect,'unknown');
+  assert.equal(result.result,undefined);
+  assert.deepEqual(host.journal.get('settings',id),settings);
+  assert.equal(world.pool.members.get(id),writer);
+  channel.finish();
+  await channel.exited;
+  assert.equal(world.pool.members.has(id),false);
+  assert.deepEqual(await send(command),result,'late close cannot turn the journal entry into a success');
+});
+
+test('session.release requires a quiet writer and observed relay close, then reports shared activity',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  const {world,host,id,request,send}=await ownedSession(t,true);
+  const writer=world.pool.members.get(id)!;
+  writer.active=true;
+  assert.equal((await send(request('session.release'))).error?.code,'session_busy');
+  assert.equal(world.drained.length,0);
+  writer.active=false;
+  world.threads.get(id)!.status={type:'active'};
+  host.journal.put({peer,params:{model:'next'}},'settings',id);
+  const command=request('session.release');
+  const releasing=send(command);
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  assert.equal(world.pool.members.get(id),writer);
+  assert.equal(host.journal.get('result',peer,command.request_id)?.result,undefined);
+  world.channels[0]!.finish();
+  const released=await releasing;
+  assert.equal(released.result.receipt.evidence.kind,'process_exit');
+  assert.equal(released.result.occupancy,'managed_active');
+  assert.deepEqual(host.journal.get('settings',id),{});
+  assert.equal(world.pool.members.has(id),false);
+  assert.deepEqual(await send(command),released);
+});
+
+test('session.release bounds a stalled occupancy read after confirmed relay exit',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {world,request,send}=await ownedSession(t,true);
+  let finish!:(result:Native)=>void;
+  const blocked=new Promise<Native>(resolve=>{finish=resolve});
+  let observed=false;
+  world.readerCall=async method=>{
+    assert.equal(method,'thread/read');
+    observed=true;
+    return blocked;
+  };
+  const command=request('session.release');
+  const releasing=send(command);
+  world.channels[0]!.finish();
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.ok(observed);
+  t.mock.timers.tick(10000);
+  const released=await settledRelease(releasing);
+  assert.equal(released.result.receipt.evidence.kind,'process_exit');
+  assert.equal(released.result.occupancy,'external_unknown');
+  finish({thread:{status:{type:'idle'}}});
+  assert.deepEqual(await send(command),released);
+});
+
+test('fork_latest preserves an unknown outcome when observing the new history fails',async t=>{
+  const {world,id,host,request,send}=await ownedSession(t);
+  world.turns.set(id,[turn('completed-turn','completed','question')]);
+  const read=world.readerCall.bind(world);
+  world.readerCall=async(method,params)=>{
+    if(method==='thread/turns/list'&&params.threadId!==id)throw new Rejection('timeout');
+    return read(method,params);
+  };
+  const fork=request('session.fork_latest');
+  const result=await send(fork);
+  assert.equal(result.error?.code,'outcome_unknown');
+  assert.equal(result.error.effect,'unknown');
+  assert.equal(result.result,undefined);
+  assert.equal(world.threads.has('fork-thread-1'),true);
+  assert.equal(host.journal.get('fork-origin','fork-thread-1')?.native_id,id);
+  world.readerCall=read;
+  // Journal replay crosses a JSON boundary. The live operations map has
+  // a null prototype, while a deserialized map has the Object prototype.
+  assert.deepEqual(await send(fork),JSON.parse(JSON.stringify(result)));
+  assert.equal(world.forkCalls.length,1);
+});
+
+test('fork_latest stops an expired source scan but completes observation after native creation',async t=>{
+  const {world,id,request,send}=await ownedSession(t);
+  world.turns.set(id,[turn('completed-turn','completed','question')]);
+  const read=world.readerCall.bind(world);
+  const before=new AbortController();
+  let pages=0;
+  world.readerCall=async(method,params)=>{
+    if(method==='thread/turns/list'&&++pages===1){
+      before.abort();
+      return {data:[],nextCursor:'more'};
+    }
+    return read(method,params);
+  };
+  const expired=await send(request('session.fork_latest'),before.signal);
+  assert.equal(expired.error?.code,'timeout');
+  assert.equal(expired.error.effect,'none');
+  assert.equal(pages,1);
+  assert.equal(world.forkCalls.length,0);
+  world.readerCall=read;
+  const after=new AbortController();
+  const native=world.channelCall.bind(world);
+  world.channelCall=async(method,params)=>{
+    const reply=await native(method,params);
+    if(method==='thread/fork')after.abort();
+    return reply;
+  };
+  const fork=request('session.fork_latest');
+  const result=await send(fork,after.signal);
+  assert.ok(after.signal.aborted);
+  assert.equal(result.result.session_id,'fork-thread-1');
+  assert.equal(result.result.receipt.state,'completed');
+  // Journal replay crosses a JSON boundary. The live operations map has
+  // a null prototype, while a deserialized map has the Object prototype.
+  assert.deepEqual(await send(fork),JSON.parse(JSON.stringify(result)));
+  assert.equal(world.forkCalls.length,1);
+});
 
 test('fork_latest forks through the last completed turn, records lineage and keeps the source intact',async t=>{
   const world=new FakeService('');
@@ -306,6 +477,46 @@ test('native forkedFromId is resolved without a journal entry and falls back to 
   assert.deepEqual(read.result.forked_from,{title:'Root title',native_id:'root-thread'});
 });
 
+for(const scenario of ['invalid params','timeout','invalid params after turn/started']){
+  test('turn/start failure: '+scenario,async t=>{
+    const {env,world,host,id,state,request,send}=await ownedSession(t);
+    const writer=world.pool.members.get(id)!;
+    const {head}=(await call(env,state,'state.read')).result;
+    const submit=(text:string)=>request('message.submit',{mode:'start',client_message_id:randomUUID(),
+      content:[{id:'p',type:'text',text}]},{head});
+    const original=world.channelCall.bind(world);
+    let starts=0;
+    world.channelCall=async(method,params)=>{
+      if(method==='turn/start'&&++starts===1){
+        if(scenario==='invalid params after turn/started')
+          host.domain.feeds.get(writer)!.push('turn/started',{threadId:id,turn:{id:'observed'}});
+        const error=scenario==='timeout'?{timedOut:true}:{code:-32602};
+        throw new Rejection(rpcFailure(method,params,error));
+      }
+      return original(method,params);
+    };
+    const first=submit('first');
+    const failed=await send(first);
+    assert.equal(failed.error?.code,scenario==='timeout'?'outcome_unknown':'invalid_request');
+    assert.equal(failed.result,undefined);
+    assert.deepEqual(await send(first),failed);
+    assert.equal(starts,1);
+    if(scenario==='invalid params'){
+      assert.equal(writer.idle,true);
+      assert.equal(writer.attempt,'');
+      const next=submit('corrected');
+      const accepted=await send(next);
+      assert.equal(accepted.result.receipt.state,'accepted');
+      assert.equal(accepted.result.receipt.attempt_id,next.request_id);
+      assert.equal(starts,2);
+    }else{
+      assert.equal(writer.unknown,true);
+      assert.equal((await send(submit('another'))).error?.code,'session_busy');
+      assert.equal(starts,1);
+    }
+  });
+}
+
 test('message.submit waits for an auto-releasing writer to exit, then resumes a fresh writer',async t=>{
   const world=new FakeService('');
   const env=setup(world);
@@ -377,4 +588,275 @@ test('a drain that never exits is bounded and keeps the original release_pending
   assert.equal(world.channels.length,1,'the stuck writer is never replaced by a competing process');
   assert.equal(world.pool.members.get(id),first);
   assert.equal(first.closed,false);
+});
+
+for(const chooseEffort of [true,false]){
+  test('pending Codex model choices replace prior effort, with new effort='+chooseEffort,async t=>{
+    const world=new FakeService('');
+    const env=setup(world);
+    t.after(()=>{
+      for(const w of world.pool.members.values())w.closed=true;
+      disposeLockProbes();closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true});
+    });
+    const read=world.readerCall.bind(world);
+    world.readerCall=async(method,params)=>{
+      if(method==='modelProvider/list')return {data:[{id:'loop'}]};
+      if(method==='model/list')return {data:[
+        {id:'gpt-5-codex',supportedReasoningEfforts:[{reasoningEffort:'high'}]},
+        {id:'next',supportedReasoningEfforts:[{reasoningEffort:'low'}]},
+      ]};
+      if(method==='permissionProfile/list')return {data:[{id:':read-only',allowed:true}]};
+      return read(method,params);
+    };
+    const created=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+    const target={session_id:'s',binding_id:'b'};
+    const route={session:created.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'};
+    const state={target,route};
+    const before=(await call(env,state,'state.read')).result;
+    const match={entity_revision:before.model.revision};
+    const model={scope:'session',provider_id:'loop',model_id:'next'};
+    const prior={...model,model_id:'gpt-5-codex',reasoning_effort:'high'};
+    assert.equal((await call(env,state,'reasoning.select',prior,match)).result.receipt.state,'accepted');
+    assert.equal((await call(env,state,'model.select',model,match)).result.receipt.state,'accepted');
+    assert.equal((await call(env,state,'reasoning.select',prior,match)).error.code,'unsupported_semantics');
+    if(chooseEffort){
+      const low=await call(env,state,'reasoning.select',{...model,reasoning_effort:'low'},match);
+      assert.equal(low.result.receipt.state,'accepted');
+    }
+    const preset=await call(env,state,'permission.select',{scope:'session',selection:{preset_id:':read-only'}},
+      {entity_revision:before.permissions.revision});
+    assert.equal(preset.result.receipt.state,'accepted');
+    const viewer='b'.repeat(64);
+    env.host.config.workspaces.ws!.read.push(viewer);
+    const opened:Native=await env.host.exchange(viewer,{method:'host_exchange',revision:3,request_id:randomUUID(),
+      op:'session.bind',target:{host_ref:'codex:test',workspace_id:'ws'},
+      body:{native_handle:created.result.session.native_handle,mode:'read'},if_match:{profile_epoch:env.host.capabilities.profile_epoch}});
+    assert.ok(opened.result);
+    const check:Native=await env.host.exchange(viewer,{method:'host_exchange',revision:3,request_id:randomUUID(),
+      op:'state.read',target,body:{},route:{...route,mode:'read',session:opened.result.binding_id}});
+    assert.equal(check.result.controls.can_submit,false);
+    assert.deepEqual((await call(env,state,'state.read')).result.model,before.model);
+    const sent=await call(env,state,'message.submit',{mode:'start',client_message_id:randomUUID(),
+      content:[{id:'p',type:'text',text:'one turn'}]},{head:before.head});
+    assert.ok(sent.result.receipt.turn_id);
+    const calls=world.channelCalls.filter(([method])=>method==='turn/start');
+    assert.equal(calls.length,1);
+    const params=calls[0]![1];
+    assert.equal(params.model,'next');
+    assert.equal(params.effort,chooseEffort?'low':undefined);
+    assert.equal(params.permissions,':read-only');
+  });
+}
+
+test('state.wait observes changes, idle and input before subscribing, then refreshes after wakeup',async t=>{
+  const world=new FakeService('');
+  const env=setup(world);
+  t.after(()=>{for(const w of world.pool.members.values()){w.closed=true;w.refresh();env.host.domain.feeds.get(w)?.close()}
+    disposeLockProbes();closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true})});
+  const made=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+  const id=made.result.session_id;
+  const state={target:{session_id:'s',binding_id:'b'},route:{session:made.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'}};
+  const read=async()=> (await call(env,state,'state.read')).result;
+  const wait=async(after:string)=> (await call(env,state,'state.wait',{after,timeout_ms:25000})).result;
+  const feed=env.host.domain.feeds.get(world.pool.members.get(id)!)!;
+  feed.wait=async()=>assert.fail('a ready state must not subscribe');
+  const idle=await read();
+  assert.equal((await wait(idle.revision)).reason,'idle');
+  feed.push('turn/started',{threadId:id,turn:{id:'turn-1'}});
+  const busy=await wait(idle.revision);
+  assert.equal(busy.reason,'changed');
+  assert.equal(busy.state,'busy');
+  const original=world.channelCall.bind(world);
+  world.channelCall=async(method,params)=>{
+    const reply=await original(method,params);
+    if(method==='thread/queue/list')feed.push('item/fileChange/requestApproval',{threadId:id,turnId:'turn-1'},1);
+    return reply;
+  };
+  const blocked=await wait(busy.revision);
+  world.channelCall=original;
+  assert.equal(blocked.reason,'input_required');
+  assert.equal(blocked.controls.can_respond,true);
+  assert.equal((await wait(blocked.revision)).reason,'input_required');
+  feed.push('serverRequest/resolved',{threadId:id,requestId:1});
+  const ready=await read();
+  let subscribed=0;
+  feed.wait=async ms=>{
+    assert.ok(ms>0&&ms<=25000);
+    subscribed++;
+    feed.push('turn/completed',{threadId:id,turn:{id:'turn-1'}});
+  };
+  const done=await wait(ready.revision);
+  assert.equal(subscribed,1);
+  assert.equal(done.reason,'changed');
+  assert.equal(done.state,'idle');
+  assert.equal(done.controls.can_cancel,false);
+});
+
+for(const action of ['edit','remove']){
+  test('queue.update '+action+' stops on expiry before dispatch and preserves a dispatched result',async t=>{
+    const {world,id,request,send}=await ownedSession(t);
+    const original=[{id:'queued',input:[{type:'text',text:'original'}]}];
+    const updated=action==='remove'?[]:[{id:'queued',input:[{type:'text',text:'edited'}]}];
+    const command=()=>request('queue.update',{action,item_id:'queued',
+      ...(action==='edit'?{content:[{id:'text',type:'text',text:'edited'}]}:{})},{queue_revision:alias(id,original)});
+    const mutation=action==='edit'?'thread/queue/update':'thread/queue/delete';
+    const list='thread/queue/list';
+    const calls:string[]=[];
+    const before=new AbortController();
+    world.channelCall=async(method,params)=>{
+      calls.push(method);
+      assert.equal(params.threadId,id);
+      assert.equal(method,list);
+      // Expire on a continuation page or just as the final recheck finishes.
+      if(calls.length===2){
+        before.abort();
+        if(action==='edit')return {data:[],nextCursor:'more'};
+      }
+      return {data:original};
+    };
+    const first=command();
+    const expired=await send(first,before.signal);
+    assert.equal(expired.error?.code,'timeout');
+    assert.equal(expired.error.effect,'none');
+    assert.deepEqual(await send(first),expired);
+    assert.deepEqual(calls,[list,list]);
+
+    calls.length=0;
+    const after=new AbortController();
+    world.channelCall=async(method,params)=>{
+      calls.push(method);
+      if(method===list)return {data:after.signal.aborted?updated:original};
+      assert.equal(method,mutation);
+      assert.equal(params.queuedSubmissionId,'queued');
+      assert.equal(params.input?.[0]?.text,action==='edit'?'edited':undefined);
+      after.abort();
+      return {deleted:true};
+    };
+    const second=command();
+    const result=await send(second,after.signal);
+    assert.equal(result.result.receipt.state,'completed');
+    assert.equal(result.result.queue_revision,alias(id,updated));
+    assert.deepEqual(await send(second),result);
+    assert.deepEqual(calls,[list,list,mutation,list]);
+  });
+}
+
+test('session.bind leaves no new binding when the last history page arrives after expiry',async t=>{
+  const {world,host,send}=await ownedSession(t,true);
+  const id='existing-thread';
+  world.add(id);
+  const native_handle=alias('codex:test','ws',id);
+  const binding=alias(peer,native_handle,'continue');
+  const command={method:'host_exchange',revision:3,request_id:randomUUID(),op:'session.bind',
+    target:{host_ref:'codex:test',workspace_id:'ws'},body:{native_handle,mode:'continue'},
+    if_match:{profile_epoch:host.capabilities.profile_epoch}};
+  const controller=new AbortController();
+  const read=world.readerCall.bind(world);
+  world.readerCall=async(method,params)=>{
+    const result=await read(method,params);
+    if(method==='thread/turns/list'&&params.threadId===id)controller.abort();
+    return result;
+  };
+  const expired=await send(command,controller.signal);
+  assert.equal(expired.error?.code,'timeout');
+  assert.equal(expired.error.effect,'none');
+  assert.equal(host.journal.get('binding',peer,binding),undefined);
+  world.readerCall=read;
+  const retried=await send({...command,request_id:randomUUID()});
+  assert.equal(retried.result.binding_id,binding);
+  assert.equal(host.journal.get('binding',peer,binding)?.id,id);
+});
+
+test('session.create cannot register a project after project discovery expires',async t=>{
+  const {world,host,send}=await ownedSession(t);
+  host.config.register_projects=true;
+  const controller=new AbortController();
+  const calls:string[]=[];
+  world.channelCall=async method=>{
+    calls.push(method);
+    controller.abort();
+    return {data:[]};
+  };
+  const command={method:'host_exchange',revision:3,request_id:randomUUID(),op:'session.create',
+    target:{host_ref:'codex:test',workspace_id:'ws'},body:{profile:{}},if_match:{profile_epoch:host.capabilities.profile_epoch}};
+  const result=await send(command,controller.signal);
+  assert.equal(result.error?.code,'timeout');
+  assert.equal(result.error.effect,'none');
+  assert.deepEqual(await send(command),result);
+  assert.deepEqual(calls,['project/list']);
+});
+
+for(const op of ['message.submit','queue.update'])
+test(op+' gets the session deadline but cannot dispatch after expiry',{timeout:10000},async t=>{
+  const world=new FakeService('');
+  const env=setup(world);
+  const token='b'.repeat(64);
+  const made=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.create',{profile:{}},{});
+  const id=made.result.session_id;
+  const target={session_id:'s',binding_id:'b'};
+  const route={session:made.result.binding_id,workspace_id:'ws',mode:'continue',view_id:'v'};
+  const state=await call(env,{target,route},'state.read');
+  world.pool.members.get(id)!.attempt='previous';
+  const request=op==='queue.update'?{method:'host_exchange',revision:3,request_id:randomUUID(),op,target,route,
+    if_match:{profile_epoch:env.host.capabilities.profile_epoch,queue_revision:alias(id,[])},
+    body:{action:'remove',item_id:'queued'}}:{method:'host_exchange',revision:3,request_id:randomUUID(),op,target,route,
+    if_match:{profile_epoch:env.host.capabilities.profile_epoch,head:state.result.head},
+    body:{mode:'start',client_message_id:randomUUID(),content:[{id:'p',type:'text',text:'expired draft'}]}};
+  const original=world.channelCall.bind(world);
+  let entered!:()=>void,proceed!:()=>void,done!:(value:Native)=>void;
+  const checking=new Promise<void>(r=>{entered=r});
+  const gate=new Promise<void>(r=>{proceed=r});
+  const settled=new Promise<Native>(r=>{done=r});
+  world.channelCall=async(method,params)=>{
+    if(method==='thread/queue/list'){entered();await gate}
+    return original(method,params);
+  };
+  let signal:AbortSignal|undefined;
+  const server=serve({
+    async exchange(p,x,s){signal=s;const result=await env.host.exchange(p,x,s);done(result);return result},
+    async close(){},
+  },token,0);
+  t.after(async()=>{
+    proceed();await server.shutdown();
+    for(const w of world.pool.members.values()){w.closed=true;w.refresh();env.host.domain.feeds.get(w)?.close()}
+    disposeLockProbes();closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true});
+  });
+  await once(server,'listening');
+  const address=server.address();
+  assert.ok(address&&typeof address!=='string');
+  t.mock.timers.enable({apis:['setTimeout']});
+  const socket=connect(address.port,'127.0.0.1');
+  socket.on('error',()=>socket.destroy());
+  const message=Buffer.from(JSON.stringify({revision:3,command:{op:'host_exchange',exchange:request},peer,token}));
+  const length=Buffer.alloc(4);length.writeUInt32BE(message.length);
+  socket.end(Buffer.concat([length,message]));
+  await checking;
+  assert.ok(signal);
+  t.mock.timers.tick(35000);
+  assert.equal(signal.aborted,false);
+  t.mock.timers.tick(65000);
+  assert.ok(signal.aborted);
+  proceed();
+  const failed=await settled;
+  assert.equal(failed.error?.code,'timeout');
+  assert.equal(failed.error.effect,'none');
+  assert.equal(world.turnsStarted,0);
+  const replay:Native=await env.host.exchange(peer,request);
+  assert.deepEqual(replay,failed);
+  assert.equal(world.turnsStarted,0);
+
+  if(op==='queue.update')return;
+  // Losing the connection after turn/start was sent has a different outcome.
+  const controller=new AbortController();
+  const sent={...request,request_id:randomUUID(),body:{...request.body,client_message_id:randomUUID()}};
+  world.channelCall=async(method,params)=>{
+    const result=await original(method,params);
+    if(method==='turn/start')controller.abort();
+    return result;
+  };
+  const accepted:Native=await env.host.exchange(peer,sent,controller.signal);
+  assert.ok(controller.signal.aborted);
+  assert.equal(accepted.result.receipt.state,'accepted');
+  assert.deepEqual(await env.host.exchange(peer,sent),accepted);
+  assert.equal(world.turnsStarted,1);
 });

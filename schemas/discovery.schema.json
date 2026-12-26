@@ -5,7 +5,17 @@
     {"$ref": "#/$defs/claude-code"},
     {"$ref": "#/$defs/antigravity"},
     {"$ref": "#/$defs/dsh"},
-    {"$ref": "#/$defs/pi"}
+    {"$ref": "#/$defs/pi"},
+    {"$ref": "#/$defs/zcode"},
+    {"$ref": "#/$defs/kimi-code"},
+    {"$ref": "#/$defs/opencode"},
+    {"$ref": "#/$defs/copilot"},
+    {"$ref": "#/$defs/hermes"},
+    {"$ref": "#/$defs/minimax-code"},
+    {"$ref": "#/$defs/cline"},
+    {"$ref": "#/$defs/kilo"},
+    {"$ref": "#/$defs/qoder"},
+    {"$ref": "#/$defs/cursor"}
   ],
   "$defs": {
     "codex": {
@@ -423,6 +433,285 @@
             }
           }
         }
+      }
+    },
+    "zcode": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "zcode",
+        "adapter_id": "zcode",
+        "display_name": "ZCode",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {
+              "type": "desktop",
+              "name": "ZCode.exe",
+              "entry": "resources/glm/zcode.cjs",
+              "roots": ["${LOCALAPPDATA}/Programs/ZCode", "${LOCALAPPDATA}/ZCode", "${ProgramFiles}/ZCode"]
+            },
+            {"type": "known_path", "path": "~/.local/bin/zcode.exe"},
+            {"type": "path", "names": ["zcode.exe", "zcode-windows-x64.exe"]}
+          ],
+          "identity": {"executable": "zcode.exe"}
+        }]
+      }
+    },
+    "kimi-code": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "kimi-code",
+        "adapter_id": "kimi-code",
+        "display_name": "Kimi Code",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {"type": "known_path", "path": "~/.kimi-code/bin/kimi.exe"},
+            {"type": "known_path", "path": "${KIMI_INSTALL_DIR}/bin/kimi.exe"},
+            {"type": "known_path", "path": "~/.kimi-code/versions", "version_depth": 1, "entry": "kimi.exe"},
+            {"type": "known_path", "path": "~/.kimi-code/bin", "version_depth": 1, "entry": "kimi.exe"},
+            {"type": "npm", "package": "@moonshot-ai/kimi-code", "bin_key": "kimi", "entries": ["dist/main.mjs"]},
+            {"type": "path", "names": ["kimi.exe", "kimi-code-win32-x64.exe", "kimi.cmd", "kimi.ps1"]}
+          ],
+          "identity": {"executable": "kimi.exe", "package": "@moonshot-ai/kimi-code"}
+        }]
+      }
+    },
+    "opencode": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "opencode",
+        "adapter_id": "opencode",
+        "display_name": "OpenCode",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {"type": "known_path", "path": "~/.opencode/bin/opencode.exe"},
+            {
+              "type": "desktop",
+              "name": "OpenCode.exe",
+              "entry": "resources/opencode-cli.exe",
+              "roots": ["${LOCALAPPDATA}/Programs/OpenCode", "${ProgramFiles}/OpenCode"]
+            },
+            {
+              "type": "desktop",
+              "name": "opencode-desktop.exe",
+              "entry": "opencode-cli.exe",
+              "roots": ["${LOCALAPPDATA}/OpenCode", "${LOCALAPPDATA}/Programs/OpenCode", "${ProgramFiles}/OpenCode"]
+            },
+            {"type": "winget", "package_id": "Anomaly.OpenCode", "entry": "opencode.exe"},
+            {
+              "type": "npm",
+              "package": "@opencode/cli",
+              "bin_key": "opencode",
+              "entries": ["bin/opencode.exe", "bin/opencode.cjs"],
+              "platform_package": "@opencode/cli-windows-x64",
+              "entry": "bin/opencode.exe",
+              "baseline_package": "@opencode/cli-windows-x64-baseline"
+            },
+            {
+              "type": "npm",
+              "package": "opencode-ai",
+              "bin_key": "opencode",
+              "entries": ["bin/opencode.exe", "bin/opencode"],
+              "platform_package": "opencode-windows-x64",
+              "entry": "bin/opencode.exe",
+              "baseline_package": "opencode-windows-x64-baseline"
+            },
+            {"type": "path", "names": ["opencode.exe", "opencode-cli.exe", "opencode.cmd", "opencode.ps1"]}
+          ],
+          "identity": {"executable": "opencode.exe", "package": "@opencode/cli"}
+        }]
+      }
+    },
+    "copilot": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "copilot",
+        "adapter_id": "copilot",
+        "display_name": "GitHub Copilot",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {"type": "known_path", "path": "~/.local/bin/copilot.exe"},
+            {"type": "winget", "package_id": "GitHub.Copilot", "entry": "copilot.exe"},
+            {
+              "type": "npm",
+              "package": "@github/copilot",
+              "bin_key": "copilot",
+              "entries": ["npm-loader.js"],
+              "platform_package": "@github/copilot-win32-x64",
+              "entry": "copilot.exe"
+            },
+            {"type": "path", "names": ["copilot.exe", "copilot.cmd", "copilot.ps1"]}
+          ],
+          "identity": {"executable": "copilot.exe", "package": "@github/copilot"}
+        }]
+      }
+    },
+    "hermes": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "hermes",
+        "adapter_id": "hermes",
+        "display_name": "Hermes Agent",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {"type": "known_path", "path": "${LOCALAPPDATA}/hermes/bin/hermes.exe"},
+            {"type": "known_path", "path": "${HERMES_HOME}/bin/hermes.exe"},
+            {"type": "known_path", "path": "~/.hermes/bin/hermes.exe"},
+            {"type": "known_path", "path": "${LOCALAPPDATA}/hermes/hermes-agent/venv/Scripts/hermes.exe"},
+            {"type": "known_path", "path": "${HERMES_HOME}/hermes-agent/venv/Scripts/hermes.exe"},
+            {"type": "known_path", "path": "~/.hermes/hermes-agent/venv/Scripts/hermes.exe"},
+            {"type": "path", "names": ["hermes.exe"]}
+          ],
+          "identity": {"executable": "hermes.exe"}
+        }]
+      }
+    },
+    "minimax-code": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "minimax-code",
+        "adapter_id": "minimax-code",
+        "display_name": "MiniMax Code",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {
+              "type": "managed_package",
+              "package": "@minimax-ai/code",
+              "version_file": "~/.minimax-code/current",
+              "package_root": "~/.minimax-code/releases/${version}/node_modules/@minimax-ai/code",
+              "bin_key": "mcode",
+              "entries": ["cli.js"]
+            },
+            {"type": "npm", "package": "@minimax-ai/code", "bin_key": "mcode", "entries": ["cli.js"]},
+            {"type": "path", "names": ["mcode.cmd", "mcode.ps1"]}
+          ],
+          "identity": {"require_package": true, "package": "@minimax-ai/code", "bin_key": "mcode"}
+        }]
+      }
+    },
+    "cline": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "cline",
+        "adapter_id": "cline",
+        "display_name": "Cline",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {
+              "type": "npm",
+              "package": "cline",
+              "bin_key": "cline",
+              "entries": ["bin/cline"],
+              "platform_package": "@cline/cli-windows-x64",
+              "entry": "bin/cline.exe"
+            },
+            {"type": "path", "names": ["cline.exe", "cline.cmd", "cline.ps1"]}
+          ],
+          "identity": {"executable": "cline.exe", "package": "cline"}
+        }]
+      }
+    },
+    "kilo": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "kilo",
+        "adapter_id": "kilo",
+        "display_name": "Kilo",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {
+              "type": "npm",
+              "package": "@kilocode/cli",
+              "bin_key": "kilo",
+              "entries": ["bin/kilo"],
+              "platform_package": "@kilocode/cli-windows-x64",
+              "entry": "bin/kilo.exe",
+              "baseline_package": "@kilocode/cli-windows-x64-baseline"
+            },
+            {"type": "path", "names": ["kilo.exe", "kilo.cmd", "kilo.ps1", "kilocode.cmd", "kilocode.ps1"]}
+          ],
+          "identity": {"executable": "kilo.exe", "package": "@kilocode/cli"}
+        }]
+      }
+    },
+    "qoder": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "qoder",
+        "adapter_id": "qoder",
+        "display_name": "Qoder",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {"type": "known_path", "path": "${LOCALAPPDATA}/qodercli/qodercli.exe"},
+            {"type": "known_path", "path": "${LOCALAPPDATA}/qoderclicn/qoderclicn.exe"},
+            {"type": "known_path", "path": "~/.local/bin/qodercli.exe"},
+            {"type": "known_path", "path": "~/.local/bin/qoderclicn.exe"},
+            {
+              "type": "desktop",
+              "name": "Qoder.exe",
+              "entry": "resources/app/resources/bin/x86_64_windows/qodercli.exe",
+              "roots": ["${LOCALAPPDATA}/Programs/Qoder", "${ProgramFiles}/Qoder"]
+            },
+            {
+              "type": "desktop",
+              "name": "QoderWork.exe",
+              "entry": "resources/bin/qodercli.exe",
+              "roots": ["${LOCALAPPDATA}/Programs/QoderWork", "${ProgramFiles}/QoderWork"]
+            },
+            {"type": "npm", "package": "@qoder-ai/qodercli", "bin_key": "qodercli", "entries": ["bundle/qodercli.js"]},
+            {"type": "npm", "package": "@qodercn-ai/qoderclicn", "bin_key": "qoderclicn", "entries": ["bundle/qoderclicn.js"]},
+            {
+              "type": "path",
+              "names": ["qodercli.exe", "qoderclicn.exe", "qodercli.cmd", "qodercli.ps1", "qoderclicn.cmd", "qoderclicn.ps1", "qoder.cmd", "qoder.ps1", "qodercn.cmd", "qodercn.ps1"]
+            }
+          ],
+          "identity": {"executable": "qodercli.exe", "package": "@qoder-ai/qodercli"}
+        }]
+      }
+    },
+    "cursor": {
+      "const": {
+        "schema_version": 1,
+        "agent_id": "cursor",
+        "adapter_id": "cursor",
+        "display_name": "Cursor",
+        "platforms": [{
+          "os": "windows",
+          "arch": "x64",
+          "runtime_env": "native",
+          "sources": [
+            {"type": "known_path", "path": "${LOCALAPPDATA}/cursor-agent/versions", "version_depth": 1, "entry": "index.js"},
+            {"type": "known_path", "path": "${LOCALAPPDATA}/cursor-agent/cursor-agent.exe"},
+            {"type": "path", "names": ["cursor-agent.exe", "cursor-agent.cmd", "cursor-agent.ps1", "agent.cmd", "agent.ps1"]}
+          ],
+          "identity": {"executable": "cursor-agent.exe"}
+        }]
       }
     },
     "os": {"enum": ["windows", "linux", "macos"]},

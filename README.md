@@ -1,20 +1,40 @@
 # Rovewire Adapter
 
 First-party host connectors for [Rovewire](https://github.com/Rovewire/Rovewire).
-This repository contains **five adapters** sharing [a dependency-free runtime](packages/common/README.md) implementing the sole **Host Session revision 3 (`host_session_v1_r3`)** contract. The Gateway, Core, and host applications are not bundled into any adapter.
+The [build registry](scripts/adapter-ids.mjs) lists **15 candidate adapters** for
+Host Session revision 3 (`host_session_v1_r3`). Follow the setup guide for your
+installed agent. Check the catalog for installation qualification and the live
+manifest for available features. A registry entry alone establishes neither
+release availability nor a working provider account.
 
-| Package | Role | Entry points |
+| Setup guide | Agent ID | Native interface |
 | --- | --- | --- |
-| [Pi](packages/pi/README.md) | Exposes native Pi sessions to the local Gateway | `@rovewire-labs/pi-rovewire`, `./protocol`, `pi-rovewire serve` |
-| [DSH](packages/dsh/README.md) | DSH requester, native host, and Cordis integration | `@rovewire-labs/dsh-rovewire`, `./client`, `./dsh-host`, `./package.json`, `cordis.patch.yml` |
-| [Codex](packages/codex/README.md) | Official `codex app-server` connector (Reader + per-session Writer) | `@rovewire-labs/codex-rovewire`, `codex-rovewire` |
-| [Claude Code](packages/claude-code/README.md) | Text sessions through the native Claude Code CLI | `claude-code-rovewire`, `runTurn` |
-| [Antigravity](packages/antigravity/README.md) | Text sessions through the native Antigravity CLI | `antigravity-rovewire`, `runTurn` |
+| [Codex](packages/codex/README.md) | `codex` | Codex app-server |
+| [Claude Code](packages/claude-code/README.md) | `claude-code` | Claude Code CLI |
+| [Antigravity](packages/antigravity/README.md) | `antigravity` | Antigravity CLI |
+| [DeepSeek Harness](packages/dsh/README.md) | `dsh` | DSH controller and Cordis |
+| [Pi](packages/pi/README.md) | `pi` | Pi RPC |
+| [ZCode](packages/zcode/README.md) | `zcode` | ZCode app-server |
+| [Kimi Code](packages/kimi-code/README.md) | `kimi-code` | ACP |
+| [OpenCode](packages/opencode/README.md) | `opencode` | ACP |
+| [GitHub Copilot](packages/copilot/README.md) | `copilot` | ACP |
+| [Hermes Agent](packages/hermes/README.md) | `hermes` | ACP |
+| [MiniMax Code](packages/minimax-code/README.md) | `minimax-code` | ACP |
+| [Cline](packages/cline/README.md) | `cline` | ACP |
+| [Kilo](packages/kilo/README.md) | `kilo` | ACP |
+| [Qoder](packages/qoder/README.md) | `qoder` | ACP |
+| [Cursor Agent](packages/cursor/README.md) | `cursor` | ACP |
+
+The ten candidates from ZCode through Cursor Agent share the
+[session host](packages/session-host/). ZCode uses its own stdio
+protocol and the other nine use the Agent Client Protocol (ACP). All adapters
+use [common](packages/common/) for R3. Install the native host
+separately. Adapter ZIPs exclude the host application, Gateway and Core.
 
 ## Documentation index
 
 - [CLI connector setup](packages/cli-host/README.md) — installation, local grants and session recovery for Claude Code and Antigravity.
-
+- [Managed host control](docs/managed-host-control.md) — registration, inventory, workspace access and shutdown.
 - [Contributing guide](CONTRIBUTING.md) — repository layout, per-package build/test workflow, coding rules, and PR checklist.
 - [Release contracts](docs/release-contracts.md) — discovery, launch, grant updates and independent Windows packages.
 - [Adapter authoring guide](docs/adapter-authoring-guide.md) — technical guide for implementing new Host Session R3 adapters (capability manifests, occupancy model, Reader/Writer process lifecycle, bounded live windows, interactions, and verification gates).
@@ -24,48 +44,38 @@ This repository contains **five adapters** sharing [a dependency-free runtime](p
 
 ## Build from a fresh checkout
 
-Use Node 24 for all five packages (Pi also tests Node 22.19.0; DSH also tests Node 22.14.0).
-Run these commands from the repository root. There is no shared install or workspace hoisting: each package owns its dependencies, TypeScript toolchain, and lockfile.
+Use Node 24.17.0 or later in the Node 24 line and npm. From the repository
+root, build common before installing any package that links to it.
 
 ```sh
 node scripts/build-common.mjs
-
-npm --prefix packages/pi ci
-npm --prefix packages/pi run typecheck
-npm --prefix packages/pi run build
-npm --prefix packages/pi test
-
-npm --prefix packages/dsh ci
-npm --prefix packages/dsh run typecheck
-npm --prefix packages/dsh run license:check
-npm --prefix packages/dsh test
-npm --prefix packages/dsh run build
-
-npm --prefix packages/codex ci --ignore-scripts
-npm --prefix packages/codex run typecheck
-npm --prefix packages/codex run build
-npm --prefix packages/codex test
-
-for package in claude-code antigravity; do
-  npm --prefix "packages/$package" ci --ignore-scripts
-  npm --prefix "packages/$package" run typecheck
-  npm --prefix "packages/$package" test
-done
+npm --prefix packages/session-host ci --ignore-scripts
+npm --prefix packages/session-host test
 ```
 
-Each adapter resolves the compiled `@rovewire-labs/common` through `file:../common`. Rebuild common after editing its sources or the registry and schemas. Only Claude Code and Antigravity use `packages/prepare.mjs --cli` to include their shared CLI host.
-
-Run `node scripts/build-integration.mjs` from a clean checkout to produce and verify the [standalone integration ZIP](packages/common/README.md#integration-archive).
+These commands exercise the shared runtime and session host. See
+[package checks](CONTRIBUTING.md#local-development-and-verification) for
+the five compiled adapters and [archive builds](docs/release-contracts.md)
+for individual adapter ZIPs and the standalone integration ZIP.
 
 ## Integration and verification
 
-The Gateway authenticates every local connector and negotiates `host_session_v1_r3` (`method: "host_exchange"`, `revision: 3`). Capability routing is driven strictly by each installation's declared `Manifest` rather than host names. Device file transfer and per-session grants remain separate from message admission, and native host permissions remain authoritative.
+The Gateway authenticates each installation and enforces workspace grants
+and read-only bindings. R3 requires 52 manifest entries, including disabled
+operations. The two optional operations `mode.list` and `mode.select` expose
+native session modes where available.
+
+The agent supplies its permission presets and decides which tools run.
+Rovewire relays native questions and the user's answers without applying
+an extra tool policy or changing global defaults.
 
 See [local acceptance](docs/acceptance.md) for isolated real-host runs. This repository and all first-party packages are licensed under [Apache-2.0](LICENSE).
 
 ## Automated releases (.github/workflows/release.yml)
 
-Releases are built and verified by `release.yml` on `ubuntu-24.04` with Node 24. Ordinary pull requests keep the checked-in `0.0.1` adapter manifests and `catalog.json` unchanged so `common.yml` frozen-artifact comparisons continue to pass; version bumps happen only inside the release workflow on a dedicated branch.
+The release workflow builds and verifies archives on `ubuntu-24.04` with Node 24.
+Keep version bumps on the dedicated release branch. When runtime changes affect
+archive bytes, follow the [catalog review steps](docs/release-contracts.md#rebuild-and-verify).
 
 ### How to trigger a release
 
@@ -90,10 +100,11 @@ before building the integration archive, which embeds that commit. After publica
 open a chore PR from that branch to main and merge it after CI passes. Sync merges
 do not trigger another release build.
 
-Each release includes the five Windows x64 adapter ZIPs, the integration ZIP,
-catalog.json, signed index.json, CHANGELOG.md, SHA256SUMS.txt and release-manifest.json.
+The workflow stages one Windows x64 ZIP per registered adapter, the integration ZIP,
+`catalog.json`, signed `index.json`, `CHANGELOG.md`, `SHA256SUMS.txt` and `release-manifest.json`.
 The English changelog is generated from Conventional Commits and published as the release body.
-SHA256SUMS.txt covers the nine payloads. The manifest also records the checksum file.
+`SHA256SUMS.txt` covers the adapter ZIPs, integration ZIP, catalog, index and changelog.
+The manifest also records the checksum file.
 The workflow downloads the draft, compares every byte, verifies the signature and
 checks the catalog, index and manifest before marking the release latest.
 See [Adapter updates](ADAPTER-UPDATES.md) for the client contract.

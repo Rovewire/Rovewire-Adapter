@@ -1,5 +1,6 @@
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync,mkdirSync,readFileSync,readdirSync,realpathSync,statSync} from 'node:fs';
+import {mkdirSync,readFileSync,readdirSync,realpathSync,statSync} from 'node:fs';
+import {privateTempDirectory} from '@rovewire-labs/common/workspace';
 import {join,relative,sep,isAbsolute} from 'node:path';
 import {inventory,evaluate,provenance} from './store.js';
 import {environment} from './process.js';
@@ -38,7 +39,7 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
   const identity=()=>{const s=statSync(exe,{bigint:true});return [s.ino,s.size,s.mtimeNs,s.dev].join('/')};
   const stamp=identity();
   const verify=()=>{if(stamp!==identity())throw new Rejection('incompatible_kernel')};
-  const dir=mkdtempSync(join(scratch,'qualification-'));
+  const dir=privateTempDirectory(join(scratch,'qualification-'));
   const env=environment(dir);
   const run=(...args:string[])=>execFileSync(exe,args,{cwd:dir,env,timeout:30000,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','ignore']});
   const version=versionOf(run('--version'));
@@ -57,7 +58,7 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
     const probe=new Rpc({exe,home:location,version,verify},()=>{});
     try{
       await probe.initialize();
-    }finally{probe.drain();await probe.exited}
+    }finally{await probe.close()}
   };
   await initialize(dir);
   const source=provenance(scratch,[initial.dev,initial.ino,initial.birthtimeNs].join('/'),stamp,version);
@@ -96,7 +97,7 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
   });
   if(existing){
     const controlled=new Rpc(installation,()=>{});
-    try{await controlled.initialize()}finally{controlled.drain();await controlled.exited}
+    try{await controlled.initialize()}finally{await controlled.close()}
   }
   return installation;
 }

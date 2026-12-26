@@ -31,7 +31,7 @@ export const Config = Schema.object({
   storagePath: text(),
   backendName: text().default('json'),
   requesterId: Schema.string().pattern(/^[0-9a-f]{64}$/),
-  requestTimeoutMs: Schema.natural().min(1).max(600_000).default(15_000),
+  requestTimeoutMs: Schema.natural().min(1).max(600_000),
   capabilities: Schema.union([Schema.array(Schema.string())]),
   gatewayMode: Schema.union(['owned', 'attached']),
   gatewayCommand: text().description('Required in owned Gateway mode.'),

@@ -19,10 +19,11 @@ import {
   encodeGatewayFrame,
   encodeHello,
   encodeRequest,
+  gatewayRequestBudgetMs,
   isGatewayError,
 } from './gateway-wire.js';
 
-/** Default per-call timeout, in milliseconds. */
+/** Default for non-session calls, in milliseconds. R3 budgets depend on the operation. */
 export const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
 /** Default time allowed for spawn plus Hello, in milliseconds. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -68,6 +69,7 @@ export interface GatewayTransportOptions {
   readonly identity?: string;
   /** Capabilities to require during the Hello. */
   readonly capabilities?: readonly string[];
+  /** Override operation-specific defaults for all requests. A per-call timeout takes precedence. */
   readonly requestTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly shutdownTimeoutMs?: number;
@@ -113,7 +115,7 @@ interface GatewayEndpoint {
   readonly identity: string | undefined;
   readonly address: string | undefined;
   exchange(text: string, limit: number, options: { timeoutMs: number; signal?: AbortSignal }): Promise<string>;
-  dispose(): Promise<void>;
+  dispose(failure?: GatewayError, graceMs?: number): Promise<void>;
   readonly closed: boolean;
 }
 
@@ -143,23 +145,73 @@ function readReadiness(frame: string): Partial<Pick<GatewaySessionInfo, 'address
   }
 }
 
-/** Write one frame, close the request direction, and read exactly one reply. */
-async function readStreamFrame(
-  streams: GatewayStreams,
+/** Node turns delays above the signed 32-bit timer limit into a 1 ms timeout. */
+function attachedTimeout(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? Math.min(value, 2_147_483_647) : fallback;
+}
+
+function remainingTime(deadline: number): number {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new GatewayError('timeout', 'Gateway call timed out');
+  return remaining;
+}
+
+/** Stop waiting without cancelling a shared connect or an external detach. */
+async function waitForAttachment<T>(pending: Promise<T>, deadline: number, signal?: AbortSignal): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const interrupted = new Promise<never>((_, reject) => {
+    const abort = abortError(signal, 'Gateway connect');
+    if (abort !== undefined) throw abort;
+    timer = setTimeout(() => reject(new GatewayError('timeout', 'Gateway attachment timed out')), remainingTime(deadline));
+    onAbort = () => reject(new GatewayError('aborted', 'Gateway connect was aborted'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([pending, interrupted]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/** Release only this RPC's stream directions. Never end a late request with a write. */
+function discardStreams(streams: GatewayStreams): void {
+  for (const stream of new Set([streams.readable, streams.writable])) {
+    if (stream.closed && !stream.errored) continue;
+    try {
+      // A pending write or a custom _destroy may still report an error.
+      const ignore = (): void => {};
+      stream.once('error', ignore);
+      stream.once('close', () => stream.removeListener('error', ignore));
+      stream.destroy();
+    } catch {
+      // A failed stream must not prevent cleanup of its other direction.
+    }
+  }
+}
+
+/** One deadline covers opening the stream, writing the request and reading the reply. */
+async function exchangeAttachedFrame(
+  attach: GatewayAttach,
+  pending: Set<(error: GatewayError) => void>,
   text: string,
   limit: number,
   options: { timeoutMs: number; signal?: AbortSignal },
 ): Promise<string> {
+  const deadline = Date.now() + options.timeoutMs;
   const bytes = encodeGatewayFrame(text, REQUEST_FRAME_LIMIT);
   const reader = new FrameReader(limit);
   return await new Promise<string>((resolve, reject) => {
     let settled = false;
+    let streams: GatewayStreams | undefined;
     const cleanup = (): void => {
-      streams.readable.removeListener('data', onData);
-      streams.readable.removeListener('end', onEnd);
-      streams.readable.removeListener('error', onError);
-      streams.writable.removeListener('error', onWriteError);
-      if (timer !== undefined) clearTimeout(timer);
+      streams?.readable.removeListener('data', onData);
+      streams?.readable.removeListener('end', onEnd);
+      streams?.readable.removeListener('error', onError);
+      streams?.writable.removeListener('error', onWriteError);
+      pending.delete(fail);
+      clearTimeout(timer);
       if (options.signal !== undefined) options.signal.removeEventListener('abort', onAbort);
     };
     const succeed = (frame: string): void => {
@@ -173,14 +225,15 @@ async function readStreamFrame(
       settled = true;
       cleanup();
       reject(error);
+      if (streams !== undefined) discardStreams(streams);
     };
     function onData(chunk: Buffer | string): void {
+      if (Date.now() >= deadline) return onTimeout();
       try {
         const frame = reader.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
         if (frame !== undefined) succeed(frame);
       } catch (error) {
         fail(asGatewayError(error));
-        streams.readable.destroy();
       }
     }
     function onEnd(): void {
@@ -200,24 +253,33 @@ async function readStreamFrame(
     }
     function onAbort(): void {
       fail(new GatewayError('aborted', 'Gateway call was aborted'));
-      streams.readable.destroy();
     }
-    const timer =
-      options.timeoutMs > 0
-        ? setTimeout(() => {
-            fail(new GatewayError('timeout', 'Gateway call timed out after ' + options.timeoutMs + 'ms'));
-            streams.readable.destroy();
-          }, options.timeoutMs)
-        : undefined;
-    if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
-    streams.readable.on('data', onData);
-    streams.readable.on('end', onEnd);
-    streams.readable.on('error', onError);
-    streams.writable.on('error', onWriteError);
-    streams.writable.end(Buffer.from(bytes), (error?: Error | null) => {
-      if (error !== null && error !== undefined) {
-        fail(new GatewayError('disconnected', 'Cannot write Gateway frame: ' + error.message, { cause: error }));
+    function onTimeout(): void {
+      fail(new GatewayError('timeout', 'Gateway call timed out after ' + options.timeoutMs + 'ms'));
+    }
+    const timer = setTimeout(onTimeout, remainingTime(deadline));
+    pending.add(fail);
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    async function open(): Promise<void> {
+      const opened = await attach.open();
+      if (settled) {
+        discardStreams(opened);
+        return;
       }
+      streams = opened;
+      // A promise continuation can run before an already due timer.
+      if (Date.now() >= deadline) return onTimeout();
+      opened.readable.on('error', onError);
+      opened.writable.on('error', onWriteError);
+      opened.readable.on('end', onEnd);
+      opened.readable.on('data', onData);
+      if (settled) return;
+      opened.writable.end(Buffer.from(bytes), (error?: Error | null) => {
+        if (error != null) onWriteError(error);
+      });
+    }
+    void open().catch(error => {
+      if (!settled) fail(asGatewayError(error));
     });
   });
 }
@@ -230,11 +292,14 @@ async function readStreamFrame(
 class AttachedExchange implements GatewayEndpoint {
   readonly #attach: GatewayAttach;
   readonly #onLost: (error: GatewayError) => void;
+  readonly #shutdownMs: number;
+  readonly #pending = new Set<(error: GatewayError) => void>();
   #closed = false;
 
-  constructor(attach: GatewayAttach, onLost: (error: GatewayError) => void) {
+  constructor(attach: GatewayAttach, onLost: (error: GatewayError) => void, shutdownMs?: number) {
     this.#attach = attach;
     this.#onLost = onLost;
+    this.#shutdownMs = shutdownMs === 0 ? 0 : attachedTimeout(shutdownMs, DEFAULT_GATEWAY_SHUTDOWN_MS);
   }
 
   get owned(): boolean {
@@ -261,14 +326,8 @@ class AttachedExchange implements GatewayEndpoint {
     if (this.#closed) throw new GatewayError('disconnected', 'Gateway link is closed');
     const abort = abortError(options.signal, 'Gateway call');
     if (abort !== undefined) throw abort;
-    let streams: GatewayStreams;
     try {
-      streams = await this.#attach.open();
-    } catch (error) {
-      throw asGatewayError(error);
-    }
-    try {
-      return await readStreamFrame(streams, text, limit, options);
+      return await exchangeAttachedFrame(this.#attach, this.#pending, text, limit, options);
     } catch (error) {
       const failure = asGatewayError(error);
       if (failure.code === 'disconnected' && !this.#closed) this.#onLost(failure);
@@ -276,16 +335,16 @@ class AttachedExchange implements GatewayEndpoint {
     }
   }
 
-  async dispose(): Promise<void> {
+  async dispose(failure = new GatewayError('closed', 'Gateway transport closed'), graceMs = this.#shutdownMs): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    const dispose = this.#attach.dispose;
-    if (dispose !== undefined) {
-      try {
-        await dispose();
-      } catch {
-        // Detaching is best effort: the external Gateway owes us nothing.
-      }
+    for (const cancel of this.#pending) cancel(failure);
+    try {
+      const deadline = Date.now() + Math.min(graceMs, this.#shutdownMs);
+      const detach = this.#attach.dispose?.();
+      if (detach !== undefined) await waitForAttachment(detach, deadline);
+    } catch {
+      // Detaching is best effort: the external Gateway owes us nothing.
     }
   }
 }
@@ -677,13 +736,28 @@ export class GatewayTransport {
    * @throws {GatewayError} on spawn, readiness, negotiation, or Hello failures.
    */
   async connect(options?: GatewayCallOptions): Promise<GatewaySessionInfo> {
-    if (this.#retiring !== undefined) await this.#retiring;
+    let deadline: number | undefined;
+    if (!this.owned) {
+      const limit = attachedTimeout(this.#options.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+      deadline = Date.now() + Math.min(limit, attachedTimeout(options?.timeoutMs, limit));
+    }
+    if (this.#retiring !== undefined) {
+      if (deadline === undefined) await this.#retiring;
+      else await waitForAttachment(this.#retiring, deadline, options?.signal);
+    }
     if (this.#closed) throw new GatewayError('closed', 'Gateway transport is closed');
+    if (deadline !== undefined) {
+      const abort = abortError(options?.signal, 'Gateway connect');
+      if (abort !== undefined) throw abort;
+      remainingTime(deadline);
+    }
     const session = this.#session;
     if (session !== undefined) return session;
     const inFlight = this.#connecting;
-    if (inFlight !== undefined) return await inFlight;
-    const promise = this.#performConnect(options);
+    if (inFlight !== undefined) {
+      return deadline === undefined ? await inFlight : await waitForAttachment(inFlight, deadline, options?.signal);
+    }
+    const promise = this.#performConnect(options, deadline);
     this.#connecting = promise;
     try {
       return await promise;
@@ -735,7 +809,8 @@ export class GatewayTransport {
         !isRecord(input.body) || !isRecord(input.target) || 'method' in input || 'revision' in input) {
       throw new GatewayError('invalid_request', 'Malformed R3 request');
     }
-    const value = await this.#invoke('host_exchange', { ...input, revision: 3 }, options);
+    const timeoutMs = options?.timeoutMs ?? this.#options.requestTimeoutMs ?? gatewayRequestBudgetMs(input.op);
+    const value = await this.#invoke('host_exchange', { ...input, revision: 3 }, { ...options, timeoutMs });
     if (!isRecord(value) || value.revision !== 3 || value.request_id !== input.request_id || value.op !== input.op ||
         ('result' in value) === ('error' in value) || ('gaps' in value && !Array.isArray(value.gaps))) {
       throw new GatewayError('protocol_error', 'Mismatched R3 response');
@@ -752,12 +827,14 @@ export class GatewayTransport {
     return value as Record<string, JsonValue>;
   }
 
-  async #performConnect(options: GatewayCallOptions | undefined): Promise<GatewaySessionInfo> {
+  async #performConnect(options: GatewayCallOptions | undefined, deadline?: number): Promise<GatewaySessionInfo> {
     this.#state = 'connecting';
     const timeoutMs = this.#options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     const attach = this.#options.attach;
     const onLost = (error: GatewayError): void => this.#onLinkLost(endpoint, error);
-    const endpoint = attach === undefined ? new OwnedExchange(this.#options, onLost) : new AttachedExchange(attach, onLost);
+    const endpoint = attach === undefined
+      ? new OwnedExchange(this.#options, onLost)
+      : new AttachedExchange(attach, onLost, this.#options.shutdownTimeoutMs);
     this.#endpoint = endpoint;
     const required = this.#options.capabilities ?? GATEWAY_CAPABILITIES, optional: string[] = [];
     try {
@@ -770,7 +847,7 @@ export class GatewayTransport {
         throw new GatewayError('invalid_request', 'The Gateway requester identity does not match the configured identity');
       }
       const helloText = await endpoint.exchange(encodeHello(required, optional), HELLO_FRAME_LIMIT, {
-        timeoutMs,
+        timeoutMs: deadline === undefined ? timeoutMs : remainingTime(deadline),
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
       });
       const ack = decodeHelloAck(helloText, required, optional);
@@ -793,8 +870,10 @@ export class GatewayTransport {
         this.#state = 'disconnected';
         // The attempt never became usable: do not spend the full graceful
         // shutdown budget on a child that never announced readiness.
-        await this.#retire(endpoint, undefined, FAILED_CONNECT_SHUTDOWN_MS);
-      } else {
+        const retiring = this.#retire(endpoint, undefined, FAILED_CONNECT_SHUTDOWN_MS);
+        // An unresponsive detach must not extend the failed caller's deadline.
+        if (endpoint.owned) await retiring;
+      } else if (endpoint.owned) {
         await this.#retiring;
       }
       throw asGatewayError(error);
@@ -802,7 +881,9 @@ export class GatewayTransport {
   }
 
   async #retire(endpoint: GatewayEndpoint, failure?: GatewayError, graceMs?: number): Promise<void> {
-    const disposing = endpoint instanceof OwnedExchange ? endpoint.dispose(failure, graceMs) : endpoint.dispose();
+    // A new attachment must never join a Hello cancelled by disconnect().
+    if (!endpoint.owned) this.#connecting = undefined;
+    const disposing = endpoint.dispose(failure, graceMs);
     this.#retiring = disposing;
     try {
       await disposing;
@@ -816,10 +897,8 @@ export class GatewayTransport {
     if (this.#endpoint !== endpoint) return;
     this.#state = 'disconnected';
     this.#session = undefined;
-    if (endpoint instanceof OwnedExchange) {
-      this.#endpoint = undefined;
-      void this.#retire(endpoint, error);
-    }
+    this.#endpoint = undefined;
+    void this.#retire(endpoint, error);
   }
 
   async #invoke(
@@ -839,7 +918,11 @@ export class GatewayTransport {
     // when several callers start in the same tick.
     this.#inFlight += 1;
     try {
-      const session = options?.linkedSession ?? await this.connect(options);
+      const timeoutMs = options?.timeoutMs ?? this.#options.requestTimeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
+      const deadline = this.owned ? undefined : Date.now() + attachedTimeout(timeoutMs, DEFAULT_GATEWAY_TIMEOUT_MS);
+      const session = options?.linkedSession ?? await this.connect(
+        deadline === undefined ? options : { ...options, timeoutMs: remainingTime(deadline) },
+      );
       if (options?.linkedSession && session !== this.#session) {
         throw new GatewayError('disconnected', 'Gateway link changed during a read', { method });
       }
@@ -853,9 +936,8 @@ export class GatewayTransport {
       if (submissionScope !== undefined && submissionScope !== dshSubmissionScope(session)) {
         throw new GatewayError('invalid_request', 'The Gateway identities for this submission have changed', { method });
       }
-      const timeoutMs = options?.timeoutMs ?? this.#options.requestTimeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
       const reply = await endpoint.exchange(encodeRequest(method, fields), limit, {
-        timeoutMs,
+        timeoutMs: deadline === undefined ? timeoutMs : remainingTime(deadline),
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
       });
       return decodeReply(reply, method);

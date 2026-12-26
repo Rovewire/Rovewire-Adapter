@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { inspect, pack } from './archive.mjs';
+import { compiledIds, sessionHostIds } from './adapter-ids.mjs';
 import {
   adapterVersion,
   filename,
@@ -14,6 +15,7 @@ import {
   validateAdapter,
   validateCatalog,
   validateDiscovery,
+  validateReleaseCatalog,
 } from './validate-contracts.mjs';
 
 const discovery = id => json(join(root, 'packages', id, 'discovery.json'));
@@ -37,9 +39,69 @@ test('all release manifests, discovery sources and catalog targets agree', () =>
   for (const id of ids) {
     assert.equal(readAdapter(id).entry, 'launch.mjs');
     validateDiscovery(id, discovery(id));
-    readAdapter(id);
   }
   validateCatalog(catalog(), frozenUrlOptions());
+});
+
+test('public schemas and both release inventories agree with the ordered registry', () => {
+  const schema = name => json(join(root, 'schemas', name + '.schema.json'));
+  assert.equal(new Set(ids).size, 15);
+  assert.equal(sessionHostIds.length, 10);
+  const { id, sessionId } = schema('adapter').$defs;
+  assert.deepEqual(id.oneOf[0].enum, compiledIds);
+  assert.deepEqual(sessionId.enum, sessionHostIds);
+  assert.deepEqual(schema('discovery').oneOf.map(item => item.$ref), ids.map(id => '#/$defs/' + id));
+  const { legacyAdapters, currentAdapters } = schema('catalog').$defs;
+  for (const [group, expected] of [[legacyAdapters, compiledIds], [currentAdapters, ids]]) {
+    assert.deepEqual(group.required, expected);
+    assert.deepEqual(Object.keys(group.properties), expected);
+  }
+});
+
+test('legacy downloads remain verifiable, but current builds cannot omit any session host', () => {
+  const historical = catalog();
+  historical.catalog_version = '0.0.1.26.1224.1';
+  for (const id of sessionHostIds) delete historical.adapters[id];
+  for (const id of compiledIds) {
+    historical.adapters[id].artifacts[0].url = releaseURL(id, historical.catalog_version);
+  }
+  validateReleaseCatalog(historical);
+  assert.throws(() => validateCatalog(historical, {
+    urlFor: id => releaseURL(id, historical.catalog_version),
+  }), /Incomplete build catalog/);
+  for (const id of ids) {
+    const incomplete = catalog();
+    delete incomplete.adapters[id];
+    assert.throws(() => validateReleaseCatalog(incomplete), /catalog schema/);
+  }
+  historical.adapters.pi.artifacts[0].url = releaseURL('codex', historical.catalog_version);
+  assert.throws(() => validateReleaseCatalog(historical));
+});
+
+test('compiled adapters require the Node minimum in the original Windows manifests', () => {
+  for (const id of compiledIds) {
+    const adapter = readAdapter(id);
+    const { min_node_version, ...missing } = adapter;
+    assert.equal(min_node_version, id === 'dsh' ? '24.9.0' : '22.19.0');
+    assert.throws(() => validateAdapter(id, missing), /min_node_version/);
+    const wrong = id === 'dsh' ? '22.19.0' : '24.9.0';
+    assert.throws(() => validateAdapter(id, { ...adapter, min_node_version: wrong }), /min_node_version/);
+  }
+});
+
+test('session modules require the declared Node minimum and exact adapter identity', () => {
+  for (const id of sessionHostIds) {
+    const adapter = readAdapter(id);
+    assert.equal(adapter.min_node_version, '24.17.0');
+    const { min_node_version, ...missing } = adapter;
+    assert.throws(() => validateAdapter(id, missing));
+    for (const patch of [
+      { min_node_version: '24.9.0' }, { adapter_id: 'pi' }, { entry: 'session-host/index.mjs' },
+      { runtime: 'bash' }, { protocol_revision: 2 }, { launch_contract: 2 }, { permission: 'all' },
+    ]) assert.throws(() => validateAdapter(id, { ...adapter, ...patch }));
+  }
+  assert.throws(() => readAdapter('qoder-cn'), /Unknown adapter/);
+  assert.throws(() => filename('../zcode', SIX), /Unknown adapter/);
 });
 
 function rejectRule(id, change) {
@@ -47,6 +109,24 @@ function rejectRule(id, change) {
   change(rule.platforms[0]);
   assert.throws(() => validateDiscovery(id, rule));
 }
+
+test('session discovery rejects changed identities, extra sources, substitutions and alternate IDs', () => {
+  for (const id of sessionHostIds) {
+    rejectRule(id, p => { p.sources.push({ type: 'path', names: ['other.exe'] }); });
+    rejectRule(id, p => { p.sources.shift(); });
+    rejectRule(id, p => { p.identity.executable = 'untrusted.exe'; });
+    rejectRule(id, p => { p.sources[0].command = 'run'; });
+    rejectRule(id, p => { p.sources[0].path = '${TEMP}/../cli.exe'; });
+    assert.throws(() => validateDiscovery(id, { ...discovery(id), adapter_id: 'pi' }));
+  }
+  rejectRule('minimax-code', p => { p.identity.require_package = false; });
+  rejectRule('opencode', p => { p.sources.find(s => s.type === 'desktop').entry = '../other.exe'; });
+  rejectRule('kilo', p => { p.sources[0].platform_package = '@other/cli'; });
+  rejectRule('qoder', p => {
+    p.sources.find(s => s.package === '@qodercn-ai/qoderclicn').bin_key = 'qodercli';
+  });
+  assert.throws(() => validateDiscovery('qoder-cn', discovery('qoder')), /Unknown adapter/);
+});
 
 test('no executable directives, arbitrary substitutions, extra keys or traversal', () => {
   for (const path of ['../codex.exe', '${SECRET}/codex.exe', '${LOCALAPPDATA}/../codex.exe',

@@ -440,6 +440,55 @@ test('cancel records aborted settlement evidence', { skip: needsPi }, async (t) 
   assert.equal(factory.abortCount, 1);
 });
 
+test('cancel cannot reuse a previous abort before the next turn starts streaming', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      const turn = runtime.promptCalls.length;
+      const aborted = turn === 1;
+      runtime.append(...turnEntries(turn, message, aborted ? 'aborted' : 'stop'));
+      runtime.settle({ type: 'agent_settled', aborted });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
+  const first = await host.submit('alice', sessionId, 'req-first', 'first', undefined);
+  assert.equal(first.state, 'cancelled');
+  const runtime = factory.lastRuntime;
+  assert.ok(runtime);
+
+  const observations: unknown[] = [];
+  const tryCancel = async () => {
+    const result = await host.cancel('alice', sessionId, 'req-next', 'req-next')
+      .catch((error: unknown) => error instanceof HostError ? error.code : error);
+    observations.push([result, (await host.lookup('alice', sessionId, 'req-next'))?.state]);
+  };
+  const entries = runtime.entries.bind(runtime);
+  runtime.entries = async (since) => {
+    runtime.entries = entries;
+    await tryCancel(); // The attempt is registered, but has no settlement baseline yet.
+    return entries(since);
+  };
+  const prompt = runtime.prompt.bind(runtime);
+  runtime.prompt = async (message) => {
+    await tryCancel(); // The baseline now exists, but Pi still reports idle.
+    return prompt(message);
+  };
+
+  const next = await host.submit('alice', sessionId, 'req-next', 'second', undefined);
+  assert.deepEqual(observations, [['conflict', 'running'], ['conflict', 'running']]);
+  assert.equal(next.state, 'completed');
+  assert.equal((await host.lookup('alice', sessionId, 'req-next'))?.state, 'completed');
+  assert.deepEqual(runtime.promptCalls, ['first', 'second']);
+  assert.equal(factory.abortCount, 0);
+});
+
 test(
   'cancel without aborted evidence leaves the request outcome_unknown',
   { skip: needsPi },
@@ -1476,4 +1525,110 @@ test('only the Gateway composition advertises binding, start, resources and dura
   assert.deepEqual(direct['message.submit']!.modes,['steer','follow_up']);
   assert.equal(direct['state.wait']!.enabled,false);
   assert.equal(direct['interaction.respond']!.enabled,true);
+});
+
+for (const stage of ['handshake', 'inspect', 'binding'] as const) {
+  test('a failed ' + stage + ' keeps the lease until Pi exit is confirmed', {skip:needsPi}, async t => {
+    const env = await createTestEnvironment();
+    const factory = new FakeRuntimeFactory();
+    const blocked = hostFor(env, factory, {
+      runtimeFactory: async options => {
+        const runtime = await factory.factory(options);
+        runtime.close = async () => { throw new HostError('outcome_unknown', 'still active'); };
+        if (stage === 'handshake') {
+          options.onExitPending!(runtime);
+          throw new HostError('outcome_unknown', 'startup stalled');
+        }
+        const state = await runtime.state();
+        runtime.state = async () => {
+          if (stage === 'inspect') throw new HostError('execution_failed', 'no state');
+          const {session_file, ...unbound} = state;
+          return unbound;
+        };
+        return runtime;
+      }
+    });
+    const other = hostFor(env, factory);
+    t.after(async () => {
+      factory.runtimes[0]?.exit();
+      await blocked.close();
+      await other.close();
+      await rm(env.root, {recursive:true, force:true});
+    });
+    const request = {workspace_id:'ws-a', request_id:'start-' + stage};
+    await assert.rejects(blocked.create('alice', request), hostError('outcome_unknown'));
+    assert.equal(blocked.runtimeStatus().open_sessions, 0);
+    assert.ok(blocked.busy);
+    await assert.rejects(blocked.create('alice', request), hostError('busy'));
+    await assert.rejects(other.create('alice', request), hostError('busy'));
+    await assert.rejects(blocked.close(), /Pi exit unconfirmed/);
+    await assert.rejects(other.create('alice', request), hostError('busy'));
+    assert.equal(factory.calls.length, 1);
+    factory.runtimes[0]!.exit();
+    await blocked.close();
+    const created = await other.create('alice', request);
+    assert.equal(created.native_session_id, factory.runtimes[0]!.sessionId);
+    assert.equal(factory.calls.length, 2);
+  });
+}
+
+test('shutdown during startup waits for verified retirement before another owner can create', {skip:needsPi}, async t => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory();
+  let start!: () => void, resume!: () => void;
+  const opening = new Promise<void>(resolve => { start = resolve; });
+  const released = new Promise<void>(resolve => { resume = resolve; });
+  const first = hostFor(env, factory, {
+    runtimeFactory: async options => {
+      const runtime = await factory.factory(options);
+      start();
+      await released;
+      return runtime;
+    }
+  });
+  const second = hostFor(env, factory);
+  t.after(async () => {
+    resume();
+    await first.close();
+    await second.close();
+    await rm(env.root, {recursive:true, force:true});
+  });
+  const request = {workspace_id:'ws-a', request_id:'starting-close'};
+  const interrupted = assert.rejects(first.create('alice', request), hostError('gateway_unavailable'));
+  await opening;
+  assert.ok(first.busy);
+  const closing = first.close();
+  await assert.rejects(second.create('alice', request), hostError('busy'));
+  resume();
+  await interrupted;
+  await closing;
+  assert.equal(factory.runtimes[0]!.closeCalls, 1);
+  assert.equal(first.runtimeStatus().open_sessions, 0);
+  await second.create('alice', request);
+  assert.equal(factory.calls.length, 2);
+});
+
+test('restoring a nested workspace keeps its writer under the authorized session ID', {skip:needsPi}, async t => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId:env.sessionId, entries:writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      runtime.append(...turnEntries(runtime.promptCalls.length, message));
+      runtime.settle({type:'agent_settled', aborted:false});
+    }
+  });
+  const host = hostFor(env, factory, {workspaces:[
+    {id:'parent', title:'Parent', path:env.root, read_peers:['bob'], continue_peers:[], create_peers:[]},
+    {id:'ws-a', title:'Project', path:env.workspace, read_peers:['alice'], continue_peers:['alice'], create_peers:[]}
+  ]});
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, {recursive:true, force:true});
+  });
+  const {sessionId} = await openSession(host, env, 'alice', 'continue');
+  assert.equal((await host.submit('alice', sessionId, 'nested-1', 'first', undefined)).state, 'completed');
+  assert.equal((await host.submit('alice', sessionId, 'nested-2', 'second', undefined)).state, 'completed');
+  assert.equal(factory.calls.length, 1);
+  assert.equal(factory.calls[0]!.workspace, env.workspace);
+  assert.equal(factory.promptCount, 2);
 });

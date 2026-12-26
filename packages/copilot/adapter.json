@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "agent_id": "copilot",
+  "adapter_id": "copilot",
+  "version": "0.0.1.26.1225.1",
+  "platform": "windows",
+  "arch": "x64",
+  "runtime": "node",
+  "entry": "launch.mjs",
+  "protocol_revision": 3,
+  "launch_contract": 1,
+  "min_node_version": "24.17.0"
+}

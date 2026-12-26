@@ -34,6 +34,9 @@ export interface PiCommand {
 }
 
 export interface OpenRuntimeOptions {
+  /** Retain the session lease when a failed startup still owns a live process. */
+  onExitPending?: (runtime: PiRuntime) => void;
+  startupSignal?: AbortSignal;
   piCli: string;
   workspace: string;
   agentDir: string;
@@ -49,6 +52,20 @@ export interface OpenRuntimeOptions {
 }
 
 export type RuntimeFactory = (options: OpenRuntimeOptions) => Promise<PiRuntime>;
+
+// Cancelling startup returns control to the caller responsible for retiring
+// the child. A late reply cannot trigger a follow-up native request.
+export async function duringStartup<T>(signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
+  if (!signal) return read();
+  signal.throwIfAborted();
+  let stop!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener('abort', stop, {once:true});
+  });
+  try { return await Promise.race([read(), cancelled]); }
+  finally { signal.removeEventListener('abort', stop); }
+}
 
 export class RpcPiRuntime implements PiRuntime {
   private constructor(private readonly process: PiRpcProcess) {}
@@ -77,16 +94,27 @@ export class RpcPiRuntime implements PiRuntime {
       ...(options.extensionPaths ? { extraArgs: options.extensionPaths.flatMap((path) => ['--extension', path]) } : {}),
       ...(options.env ? { env: options.env } : {})
     };
+    const {startupSignal} = options;
+    startupSignal?.throwIfAborted();
     const process = new PiRpcProcess(processOptions);
     const runtime = new RpcPiRuntime(process);
     try {
-      await runtime.state();
-      if (managedTools(processOptions) && !(await process.getCommands()).some(c=>c.name==='rovewire-approval-ready')) {
-        throw new HostError('execution_failed', 'Pi approval guard unavailable');
+      await duringStartup(startupSignal, () => runtime.state());
+      if (managedTools(processOptions)) {
+        const commands = await duringStartup(startupSignal, () => process.getCommands());
+        if (!commands.some(c => c.name === 'rovewire-approval-ready')) {
+          throw new HostError('execution_failed', 'Pi approval guard unavailable');
+        }
       }
+      startupSignal?.throwIfAborted();
       return runtime;
     } catch (error) {
-      await process.close(1000);
+      const exit = await process.close(1000);
+      if (process.pid && exit.code === null && exit.signal === null) {
+        options.onExitPending?.(runtime);
+        throw new HostError('outcome_unknown', 'Pi startup failed and process exit is pending');
+      }
+      startupSignal?.throwIfAborted();
       throw new HostError(
         'execution_failed',
         `Pi failed to start with piCli ${options.piCli}: ${asHostError(error).message}`

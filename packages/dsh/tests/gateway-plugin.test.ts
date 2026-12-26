@@ -7,9 +7,18 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ConfigError, resolveConfig } from '../src/index.js';
+import { Config, ConfigError, resolveConfig } from '../src/index.js';
 
 const IDENTITY = 'ab'.repeat(32);
+
+test('omitting a DSH request deadline preserves the operation-specific R3 defaults', () => {
+  assert.equal(resolveConfig({}).requestTimeoutMs, undefined);
+  assert.equal(resolveConfig(Config({})).requestTimeoutMs, undefined);
+  assert.equal(resolveConfig(Config({requestTimeoutMs:15_000})).requestTimeoutMs, 15_000);
+  assert.equal(resolveConfig({requestTimeoutMs:600_000}).requestTimeoutMs, 600_000);
+  for (const requestTimeoutMs of [0, -1, 1.5, 600_001, null])
+    assert.throws(() => resolveConfig({requestTimeoutMs}), ConfigError);
+});
 
 test('setup uses R3 only', () => {
   const config = resolveConfig({});

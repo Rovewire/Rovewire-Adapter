@@ -35,6 +35,10 @@ test('the last local precondition detects edits and protects against concurrent 
   await assert.rejects(updateQueue(controller, x, signal), /stale_revision/);
   assert.equal(writes, 0);
   controller.state = async () => sample;
+  // A native state read can finish after the deadline but before its timer.
+  const expired = () => { throw new DOMException('expired', 'AbortError'); };
+  await assert.rejects(updateQueue(controller, x, signal, expired), {name:'AbortError'});
+  assert.equal(writes, 0);
   const results = await Promise.allSettled([updateQueue(controller, x, signal), updateQueue(controller, x, signal)]);
   assert.deepEqual(results.map(r => r.status), ['fulfilled', 'rejected']);
   assert.equal(writes, 1);

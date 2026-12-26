@@ -44,10 +44,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js 24
+      - name: Set up the desktop Node.js runtime
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '24.17.0'
 
       - name: Compute release versions and verify target tags are free
         id: version
@@ -120,18 +120,17 @@ jobs:
           node scripts/bump-version.mjs --adapter-version "$ADAPTER_VERSION"
           export ROVEWIRE_ADAPTER_VERSION="$ADAPTER_VERSION"
           export ROVEWIRE_RELEASE_VERSION="$RELEASE_VERSION"
-          for id in codex claude-code antigravity dsh pi; do
-            node scripts/build-adapter.mjs --adapter "$id" --platform windows --arch x64 --out "$FRESH_DIST"
-          done
+          node scripts/build-adapter.mjs --all --platform windows --arch x64 --out "$FRESH_DIST"
           node scripts/build-catalog.mjs --out "$FRESH_DIST"
           cp "$FRESH_DIST/catalog.json" catalog.json
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git checkout -B "$BRANCH"
-          git add release.config.json catalog.json
-          for id in codex claude-code antigravity dsh pi; do
-            git add "packages/$id/package.json" "packages/$id/adapter.json"
-          done
+          node --input-type=module <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import { versionFiles } from './scripts/bump-version.mjs';
+          execFileSync('git', ['add', '--', 'release.config.json', 'catalog.json', ...versionFiles('.')]);
+          EOF
           git commit -m "chore(release): prepare $RELEASE_VERSION"
           if [ -n "$(git status --porcelain)" ]; then
             git status --porcelain
@@ -143,7 +142,7 @@ jobs:
           fi
           echo "fresh_dist=$FRESH_DIST" >> "$GITHUB_OUTPUT"
 
-      - name: Run contract checks, script tests, and five package test gates
+      - name: Run contract checks, script tests and connector suites
         shell: bash
         env:
           ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
@@ -151,9 +150,11 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/validate-contracts.mjs
-          node --test scripts/*.test.mjs
+          node --test --test-concurrency=1 scripts/*.test.mjs
 
           node scripts/build-common.mjs
+          npm --prefix packages/session-host ci --ignore-scripts
+          npm --prefix packages/session-host test
 
           npm --prefix packages/pi ci
           npm --prefix packages/pi run typecheck
@@ -206,7 +207,7 @@ jobs:
         id: sign
         shell: bash
         env:
-          ADAPTER_INDEX_SIGNING_KEY: ${{ secrets.ADAPTER_INDEX_SIGNING_KEY }}
+          ADAPTER_INDEX_SIGNING_KEY: ${{ steps.version.outputs.dry_run == 'false' && secrets.ADAPTER_INDEX_SIGNING_KEY || '' }}
           DRY_RUN: ${{ steps.version.outputs.dry_run }}
           ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
           ROVEWIRE_ADAPTER_VERSION: ${{ steps.version.outputs.adapter_version }}
@@ -229,8 +230,8 @@ jobs:
           }
           writeFileSync(process.env.RUNNER_TEMP + '/plan.json', JSON.stringify(plan, null, 2) + '\n');
           EOF
-          if [ -z "$ADAPTER_INDEX_SIGNING_KEY" ] && [ "$DRY_RUN" = 'true' ]; then
-            echo '::warning::ADAPTER_INDEX_SIGNING_KEY is empty in dry run; using an in-memory ephemeral Ed25519 key.'
+          if [ "$DRY_RUN" = 'true' ]; then
+            echo 'Using an ephemeral Ed25519 key for the dry run.'
             PUBKEY="$RUNNER_TEMP/signing-public.pem"
             node scripts/sign-updates.mjs "$FRESH_DIST" "$RUNNER_TEMP/plan.json" "$UPDATES_OUT" \
               --ephemeral-key --public-key-out "$PUBKEY"
@@ -264,11 +265,13 @@ jobs:
           FRESH_DIST: ${{ steps.prepare.outputs.fresh_dist }}
           UPDATES_OUT: ${{ steps.sign.outputs.updates_out }}
           NOTES_DIR: ${{ runner.temp }}/release-notes
+          PUBKEY: ${{ steps.sign.outputs.public_key_file }}
           RELEASE_ASSETS: ${{ runner.temp }}/release-assets
         run: |
           set -euo pipefail
           node scripts/generate-release-notes.mjs --release-version "$RELEASE_VERSION" --out-dir "$NOTES_DIR"
           node scripts/build-release-manifest.mjs build \
+            --public-key "$PUBKEY" \
             --assets-dir "$RELEASE_ASSETS" \
             --fresh-dir "$FRESH_DIST" \
             --updates-dir "$UPDATES_OUT" \
@@ -278,6 +281,7 @@ jobs:
             --adapter-version "$ADAPTER_VERSION" \
             --commit "$(git rev-parse HEAD)"
           node scripts/build-release-manifest.mjs verify \
+            --public-key "$PUBKEY" \
             --manifest "$RELEASE_ASSETS/release-manifest.json" \
             --assets-dir "$RELEASE_ASSETS"
           echo "notes_dir=$NOTES_DIR" >> "$GITHUB_OUTPUT"
@@ -289,6 +293,15 @@ jobs:
         with:
           name: release-dry-run-${{ steps.version.outputs.release_version }}
           path: ${{ steps.notes.outputs.release_assets }}
+          if-no-files-found: error
+
+      # Keep the ephemeral verification key outside the release inventory.
+      - name: Upload dry-run public verification key
+        if: steps.version.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dry-run-public-key-${{ steps.version.outputs.release_version }}
+          path: ${{ runner.temp }}/signing-public.pem
           if-no-files-found: error
 
       - name: Create one draft and verify every downloaded asset before publishing

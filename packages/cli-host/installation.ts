@@ -1,4 +1,4 @@
-import {localPath} from '@rovewire-labs/common/workspace';
+import {localPath, sameShare, selectedPath} from '@rovewire-labs/common/workspace';
 import { homedir } from 'node:os';
 import childProcess from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -31,6 +31,16 @@ function nativePath(value: unknown): string {
   if (windows && !/^[a-z]:[\\/]/i.test(path)) throw invalid();
   if (!windows && /^\/mnt\/[a-z]\//i.test(path)) throw invalid();
   return path;
+}
+
+// Only the selected binary and project grants can name network locations.
+// Keep home, authentication and state directories on their original path rules.
+function selectedNativePath(value: unknown) {
+  const path = typeof value === 'string' && selectedPath(value, windows);
+  if (!path) throw invalid();
+  const real = localPath(realpathSync.native(path), windows, [path]);
+  if (!real || !sameShare(path, real, windows)) throw invalid();
+  return real;
 }
 
 function directory(path: unknown) {
@@ -88,7 +98,7 @@ function environment(home: string, driver?: string) {
 function binary(value: unknown, name: string, state: string) {
   try {
     const file = name === 'claude-code' ? 'claude' : 'agy';
-    const exe = nativePath(value);
+    const exe = windows ? selectedNativePath(value) : nativePath(value);
     const info = statSync(exe);
     if (typeof value !== 'string' || (windows ? [value,exe].some(v=>basename(v).toLowerCase()!==file+'.exe') : basename(value)!==file) ||
         !info.isFile() || (!windows && (info.mode & 0o002))) throw binaryError();
@@ -169,9 +179,8 @@ export function qualify(config: unknown, name: string): Installation {
     const workspaces: Record<string, Workspace> = Object.create(null);
     for (const [key, value] of Object.entries(config.workspaces)) {
       if (!identifier(key) || !row(value) || Object.keys(value).length !== 4) throw invalid();
-      if(typeof value.root!=='string'||!localPath(value.root))throw invalid();
-      const root = realpathSync.native(localPath(value.root)!);
-      if(!localPath(root)||!statSync(root).isDirectory())throw invalid();
+      const root = selectedNativePath(value.root);
+      if(!statSync(root).isDirectory())throw invalid();
       if(contains(root,home))throw invalid();
       separate(root,protectedRoot);
       separate(root, state);

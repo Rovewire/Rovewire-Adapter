@@ -1,6 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import cp from 'node:child_process';
+import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {PassThrough} from 'node:stream';
 import {Windows} from '@rovewire-labs/common/live-window';
 import {Feed} from '../src/live.js';
 import {policy} from '../src/permissions.js';
@@ -17,7 +21,7 @@ import {project} from '../src/projection.js';
 import {Changes} from '../src/changes.js';
 import {select} from '../src/permissions.js';
 import {models} from '../src/models.js';
-import {rpcFailure} from '../src/rpc.js';
+import {Rpc,rpcFailure} from '../src/rpc.js';
 import type {Native,Channel} from '../src/rpc.js';
 const size=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
 const fixtures=JSON.parse(readFileSync('../contract-fixtures.json','utf8'));
@@ -169,6 +173,107 @@ test('writer deadline retains ownership until the child close event',async t=>{
   assert.equal(pool.size,0);
 });
 
+test('app-server exit drains buffered replies without waiting on an inherited stdout handle',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const signals:string[]=[];
+  const child=Object.assign(new EventEmitter(),{
+    stdin:new PassThrough(),stdout:new PassThrough(),exitCode:null,signalCode:null,
+    kill(signal:string){signals.push(signal);return true}
+  });
+  const spawn=t.mock.method(cp,'spawn',()=>child);
+  syncBuiltinESMExports();
+  t.after(()=>{spawn.mock.restore();syncBuiltinESMExports()});
+  const rpc=new Rpc({exe:'fake',home:'fake',version:'fake',verify:()=>{}},()=>{});
+  const read=rpc.call('thread/read',{});
+  const missing=assert.rejects(rpc.call('turn/start',{}),/outcome_unknown/);
+  const close=rpc.close();
+  child.stdout.write('{"id":1,"result":');
+  child.emit('exit',0,null);
+  assert.equal(child.stdout.destroyed,false);
+  await assert.rejects(rpc.call('thread/list',{}),/outcome_unknown/);
+  child.stdout.write('{"thread":"last"}}\n');
+  assert.deepEqual(await read,{thread:'last'});
+  t.mock.timers.tick(500);
+  await missing;
+  await close;
+  assert.equal(child.stdout.destroyed,true);
+  assert.equal(child.stdin.destroyed,true);
+  child.emit('close');
+  t.mock.timers.tick(5000);
+  assert.deepEqual(signals,[]);
+});
+
+test('reader close is bounded even when initialize never replies',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const signals:string[]=[];
+  const child=Object.assign(new EventEmitter(),{
+    stdin:new PassThrough(),stdout:new PassThrough(),exitCode:null,signalCode:null,
+    kill(signal:string){signals.push(signal);return true}
+  });
+  let attempts=0;
+  const spawn=t.mock.method(cp,'spawn',()=>{
+    if(!attempts++)throw new Error('temporary launch failure');
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(()=>{spawn.mock.restore();syncBuiltinESMExports()});
+  const reader=new Reader({exe:'fake',home:'fake',version:'fake',verify:()=>{}});
+  await assert.rejects(reader.call('thread/list'),/temporary launch failure/);
+  const stuck=assert.rejects(reader.call('thread/list'));
+  const closed=assert.rejects(reader.close(),/release_pending/);
+  const repeated=assert.rejects(reader.close(),/release_pending/);
+  assert.ok(child.stdin.writableEnded);
+  t.mock.timers.tick(3000);
+  await Promise.resolve();
+  t.mock.timers.tick(2000);
+  await closed;
+  await repeated;
+  assert.deepEqual(signals,['SIGTERM','SIGKILL']);
+  child.emit('close');
+  await stuck;
+  await reader.close();
+  assert.equal(attempts,2);
+});
+
+test('forced drain escalates only a live owned child and never treats a signal as exit',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const signals:string[]=[];
+  const child=()=>Object.assign(new EventEmitter(),{
+    stdin:new PassThrough(),stdout:new PassThrough(),exitCode:null,signalCode:null,
+    kill(signal:string){signals.push(signal);return true}
+  });
+  let current=child();
+  const spawn=t.mock.method(cp,'spawn',()=>current);
+  syncBuiltinESMExports();
+  t.after(()=>{spawn.mock.restore();syncBuiltinESMExports()});
+  for(const mode of ['stuck','exited','shared']){
+    signals.length=0;
+    current=child();
+    const rpc=new Rpc({exe:'fake',home:'fake',version:'fake',verify:()=>{},
+      ...(mode==='shared'?{sharedEndpoint:'endpoint'}:{})},()=>{});
+    const writer=new Writer('thread',rpc,9000);
+    writer.dispatch=0;
+    const release=writer.release();
+    assert.ok(current.stdin.writableEnded);
+    assert.deepEqual(signals,[]);
+    t.mock.timers.tick(3000);
+    await Promise.resolve();
+    assert.deepEqual(signals,mode==='shared'?[]:['SIGTERM']);
+    if(mode==='exited'){
+      current.emit('close');
+      assert.equal(await release,true);
+      t.mock.timers.tick(2000);
+      assert.deepEqual(signals,['SIGTERM']);
+    }else{
+      t.mock.timers.tick(2000);
+      assert.equal(await release,false);
+      assert.deepEqual(signals,mode==='shared'?[]:['SIGTERM','SIGKILL']);
+      current.emit('close');
+    }
+    await rpc.exited;
+  }
+});
+
 test('history deadlines are distinguishable from an unconfirmed mutation',async()=>{
   assert.equal(rpcFailure('thread/turns/list',{}, {timedOut:true}),'timeout');
   assert.equal(rpcFailure('thread/read',{}, {message:'EACCES private'}),'permission_denied');
@@ -207,6 +312,15 @@ test('thread settings updates keep permission profile and sandbox snapshot consi
   assert.equal(next.approval_policy,'on-request');
   assert.equal(next.approvals_reviewer,'user');
   assert.equal(next.live,true);
+  feed.push('thread/settings/updated',{threadId:'thread-a',threadSettings:{
+    model:'chosen',modelProvider:'local',effort:'high',activePermissionProfile:null}});
+  assert.equal(policy(writer.info).preset_id,null);
+  assert.equal(policy(writer.info).sandbox,'workspaceWrite');
+  assert.equal(writer.info.model,'chosen');
+  assert.equal(writer.info.modelProvider,'local');
+  assert.equal(writer.info.reasoningEffort,'high');
+  feed.push('thread/settings/updated',{threadId:'thread-a',threadSettings:{effort:null}});
+  assert.equal(writer.info.reasoningEffort,null);
   writer.closed=true;
   feed.close();
 });

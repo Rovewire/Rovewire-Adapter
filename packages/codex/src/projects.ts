@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import {basename} from 'node:path';
-import {all,samePath} from './catalog.js';
+import {all,samePath,type ReadApi} from './catalog.js';
 import type {Installation} from './process.js';
 import {Rpc,type Native} from './rpc.js';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
@@ -13,11 +13,11 @@ export async function discoverRoots(install:Installation){
     const projects=await all(rpc,'project/list',{});
     const paths=[...threads.map(t=>t.cwd),...projects.flatMap(p=>p.roots.map((r:Native)=>r.path))];
     return [...new Set(paths.filter(p=>typeof p==='string'&&p))];
-  }finally{rpc.drain();await rpc.exited}
+  }finally{await rpc.close()}
 }
 
 // Explicitly enabled by the installation. Never reparent an existing conversation.
-export async function ensureProject(rpc:Rpc,root:string){
+export async function ensureProject(rpc:ReadApi,root:string){
   const matches=(await all(rpc,'project/list',{})).filter(p=>p.roots.some((r:Native)=>samePath(r.path,root)));
   if(matches.length>1)throw new Rejection('catalog_inconsistent');
   if(matches.length)return matches[0]!.id;

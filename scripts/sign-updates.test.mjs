@@ -5,10 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { encode, pack, publish } from './archive.mjs';
+import { writeSourceZip } from './adapter-fixture.mjs';
 import { spkiFingerprint, runBuildUpdates, EXPECTED_PUBLIC_KEY_FINGERPRINT } from './sign-updates.mjs';
 import { verifyIndex } from './verify-index.mjs';
-import { filename, json, readAdapter, root } from './validate-contracts.mjs';
+import { json, root } from './validate-contracts.mjs';
 
 test('checked-in adapter-index public key has expected Ed25519 type and SPKI sha256 fingerprint', () => {
   const pem = readFileSync(join(root, 'keys', 'adapter-index-public.pem'), 'utf8');
@@ -23,15 +23,7 @@ test('runBuildUpdates signs through stdin end-to-end without touching argv or pr
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sourceDir = join(dir, 'source');
   mkdirSync(sourceDir);
-  const manifest = readAdapter('pi');
-  const files = new Map([
-    ['adapter.json', encode(manifest)],
-    ['package.json', encode({ version: manifest.version })],
-    ['launch.mjs', Buffer.from('export {};')],
-    ['licenses/Apache-2.0.txt', Buffer.from('test')],
-    ['node_modules/@rovewire-labs/common/package.json', encode({})],
-  ]);
-  publish(sourceDir, filename('pi', manifest.version), pack(files));
+  const manifest = writeSourceZip(sourceDir, 'pi');
   const planPath = join(dir, 'plan.json');
   writeFileSync(planPath, JSON.stringify({ pi: { version: manifest.version, notes: '修复连接稳定性问题。' } }));
   const outDir = join(dir, 'out');
@@ -68,14 +60,7 @@ test('CLI --ephemeral-key writes only public PEM to public-key-out and produces 
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sourceDir = join(dir, 'source');
   mkdirSync(sourceDir);
-  const manifest = readAdapter('dsh');
-  publish(sourceDir, filename('dsh', manifest.version), pack(new Map([
-    ['adapter.json', encode(manifest)],
-    ['package.json', encode({ version: manifest.version })],
-    ['launch.mjs', Buffer.from('export {};')],
-    ['licenses/Apache-2.0.txt', Buffer.from('test')],
-    ['node_modules/@rovewire-labs/common/package.json', encode({})],
-  ])));
+  const manifest = writeSourceZip(sourceDir, 'dsh');
   const planPath = join(dir, 'plan.json');
   writeFileSync(planPath, JSON.stringify({ dsh: { version: manifest.version, notes: '更新摘要' } }));
   const outDir = join(dir, 'out');

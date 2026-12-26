@@ -32,13 +32,25 @@ await once(proxy,'listening');
 const h={host_ref:'codex:local'};
 const transport=new GatewayTransport({gatewayCommand:bridge,gatewayArgs:[fixture,join(state,'gateway.json'),join(state,'requester.json')],
   env:{ROVEWIRE_TEST_HOST_REF:h.host_ref,ROVEWIRE_TEST_DSH_ADDRESS:'127.0.0.1:'+proxy.address().port,
-    ROVEWIRE_R3_CONTROL_GRANTS:JSON.stringify([{peer:identity,host:h.host_ref,workspace:'ws',operations:['session.release','model.list','permission.list','interaction.read','attempt.cancel']}])},
+    ROVEWIRE_R3_CONTROL_GRANTS:JSON.stringify([{peer:identity,host:h.host_ref,workspace:'ws',operations:['session.release','model.list','model.select','reasoning.select','permission.list','permission.select','interaction.read','attempt.cancel']}])},
   identity,requestTimeoutMs:30000,connectTimeoutMs:30000});
 async function call(op,target,body={},if_match,request_id=randomUUID()){
   const r=await transport.hostExchange({op,target,body,request_id,...(if_match?{if_match}:{})});
   assert.equal(r.op,op);assert.equal(r.request_id,request_id);
   send({observed:op});
   return r.result;
+}
+const workbench=process.argv[4];
+async function sessionHub(ws,opened){
+  const service=join(workbench,'apps/desktop/shared/service');
+  const {layout}=await import(join(service,'layout.mjs'));
+  layout.uiPackageDir=join(workbench,'packages/ui');
+  const {SessionHub}=await import(join(service,'session-hub.mjs'));
+  const hub=new SessionHub({refs:{local:h.host_ref},labels:{local:{runningEnterMode:'steer'}},
+    call:(op,target,body,id,match)=>call(op,target,body,match,id)});
+  const entry=hub.register(ws,opened);
+  await hub.syncSession(entry);
+  return {hub,entry};
 }
 try{
   const {hosts,failures}=await call('host.describe',{});
@@ -62,13 +74,9 @@ try{
     assert.equal(lane.requires_turn,true);
     assert.equal(lane.requires_queue_revision,true);
     const {turn_id,active_attempt_id:attempt_id}=state.controls;
-    const workbench=process.argv[4];
     if(workbench){
-      const {SessionHub}=await import(join(workbench,'scripts/local-agents/session-hub.mjs'));
       const {sendMode}=await import(join(workbench,'packages/ui/session-stream.js'));
-      const hub=new SessionHub({refs:{local:h.host_ref},labels:{local:{runningEnterMode:'steer'}},call:(op,target,body,id,match)=>call(op,target,body,match,id)});
-      const entry=hub.register(ws,opened);
-      await hub.syncSession(entry);
+      const {hub,entry}=await sessionHub(ws,opened);
       let view=hub.snapshot(entry);
       assert.equal(view.running,true);
       assert.equal(view.source,'native');
@@ -100,11 +108,66 @@ try{
     const info=await call('state.read',b);
     assert.equal(info.occupancy,'detached_idle');
     assert.equal((await call('live.baseline',b)).active,false);
-    const result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'gateway-fourth'}]},
-      {profile_epoch:info.profile_epoch,head:info.head});
+    const catalog=await call('model.list',b,{});
+    const pick=catalog.models.find(m=>m.available&&m.model_id!==info.model.model_id&&
+      m.provider_id===info.model.provider_id&&m.efforts.includes('low'));
+    assert.ok(pick,'Expected a second selectable native model with effort choices');
+    const model={provider_id:pick.provider_id,model_id:pick.model_id,scope:'session'};
+    const match={profile_epoch:info.profile_epoch,entity_revision:info.model.revision};
+    const service=workbench?await sessionHub(ws,opened):undefined;
+    const choose=async (name,body)=>{
+      const {hub,entry}=service;
+      const {result,snapshot}=await hub.directory(entry.key,name,{action:'select',scope:'session',confirm:true,requestId:randomUUID(),...body});
+      assert.equal(result.receipt.state,'accepted');
+      return snapshot;
+    };
+    if(service){
+      const staged=await choose('models',{model});
+      assert.equal(staged.model.model_id,info.model.model_id);
+      const options=(await service.hub.directory(service.entry.key,'reasoning')).result;
+      assert.equal(options.model.model_id,pick.model_id);
+      assert.ok(options.efforts.includes('low'));
+      await choose('reasoning',{effort:'low'});
+    }else{
+      assert.equal((await call('model.select',b,model,match)).receipt.state,'accepted');
+      assert.equal((await call('reasoning.select',b,{...model,reasoning_effort:'low'},match)).receipt.state,'accepted');
+    }
+    const presets=await call('permission.list',b);
+    const chosen=presets.items.find(p=>p.id===':read-only'&&p.selectable);
+    assert.ok(chosen,'Missing native read-only profile');
+    let result;
+    if(service){
+      const staged=await choose('permissions',{id:chosen.id});
+      assert.deepEqual(staged.pendingSettings,{model:{provider_id:pick.provider_id,model_id:pick.model_id},
+        effort:'low',presetId:chosen.id});
+      result=(await service.hub.submitMessage(service.entry.key,{requestId:randomUUID(),mode:'start',text:'gateway-fourth'})).result;
+    }else{
+      const selection=await call('permission.select',b,{scope:'session',selection:{preset_id:chosen.id}},
+        {profile_epoch:info.profile_epoch,entity_revision:presets.current.revision});
+      assert.equal(selection.receipt.state,'accepted');
+      assert.deepEqual(selection.current,presets.current);
+      result=await call('message.submit',b,{client_message_id:randomUUID(),mode:'start',content:[{id:'1',type:'text',text:'gateway-fourth'}]},
+        {profile_epoch:info.profile_epoch,head:info.head});
+    }
     assert.ok(result.receipt.turn_id);
     const until=Date.now()+30000;
     while((await call('state.read',b)).occupancy!=='managed_cooling')assert.ok(Date.now()<until);
+    const {current}=await call('permission.list',b);
+    assert.equal(current.live,true);
+    assert.equal(current.preset_id,chosen.id);
+    const confirmed=await call('state.read',b);
+    assert.equal(confirmed.permissions.preset_id,current.preset_id);
+    assert.equal(confirmed.model.model_id,pick.model_id);
+    assert.equal(confirmed.model.reasoning_effort,'low');
+    if(service){
+      await service.hub.syncSession(service.entry);
+      const view=service.hub.snapshot(service.entry);
+      assert.equal(view.pendingSettings,undefined);
+      assert.equal(view.model.model_id,pick.model_id);
+      assert.equal(view.thinkingLevel,'low');
+      assert.equal(view.permissions.current,chosen.id);
+      service.hub.close();
+    }
     const release=await call('session.release',b,{}, {profile_epoch:info.profile_epoch});
     assert.equal(release.receipt.evidence.kind,'process_exit');
     const history=await call('history.page',b);

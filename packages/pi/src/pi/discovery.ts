@@ -1,7 +1,8 @@
 import { realpath, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { localPath, selectedPath, workspaceIdentity } from '@rovewire-labs/common/workspace';
 import { boundedText, oneLine, safeLabel } from '../canonical.js';
 import { HostError } from '../errors.js';
 import type { PiSessionEntry, PiSessionFile, PiSessionSummary } from '../types.js';
@@ -29,21 +30,33 @@ interface SessionManagerModule {
 
 let cached: { key: string; manager: SessionManagerLike } | undefined;
 
+// Only an explicit package selection may initiate a Windows share lookup.
+function installationPath(path: string, explicit: boolean) {
+  if (process.platform === 'win32') {
+    if (!explicit && !/^[a-z]:[\\/]/i.test(path)) return;
+  } else if (/^\/mnt\/[a-z](?:\/|$)/i.test(path)) return;
+  return selectedPath(path);
+}
+
 // Loading the entire interactive CLI on the first catalog call can consume
 // the bridge deadline. Use only the exact module re-exported by pinned builds.
 export async function packageIdentity(entry:string,cli?:string) {
   try {
-    if(!native(entry)||cli&&!native(cli))throw Error();
-    const source=await realpath(entry);
-    if(!native(source)||!(await stat(source)).isFile())throw Error();
+    const requested=installationPath(entry,true);
+    const command=cli===undefined?undefined:installationPath(cli,true);
+    if(!requested||cli!==undefined&&!command)throw Error();
+    const source=installationPath(await realpath(requested),true);
+    if(!source)throw Error();
     const dist=dirname(source);
     const root=join(dist,'..');
-    if(!samePath(join(dirname(entry),'..'),root)||!samePath(await realpath(join(root,'package.json')),join(root,'package.json')))throw Error();
+    if(!installationPath(root,true)||!samePath(join(dirname(requested),'..'),root)||!(await stat(source)).isFile()||
+      !samePath(await realpath(join(root,'package.json')),join(root,'package.json')))throw Error();
     const pkg=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
     if(pkg.name==='@earendil-works/pi-coding-agent'&&['1.8.0','1.10.0'].includes(pkg.version)&&
       basename(dist)==='dist'&&basename(source)==='index.js'&&pkg.bin?.pi==='dist/bundle/cli.js'){
       const binary=join(dist,'bundle/cli.js');
-      if(samePath(await realpath(cli??binary),binary) && (await stat(binary)).isFile()){
+      if(command?.startsWith('\\\\')&&!samePath(command,binary))throw Error();
+      if(samePath(await realpath(command??binary),binary) && (await stat(binary)).isFile()){
         const files=[source,binary,join(root,'package.json'),join(dist,'core/session-manager.js')];
         const stamps=await Promise.all(files.map(async file=>{
           if(!samePath(await realpath(file),file))throw Error();
@@ -79,7 +92,9 @@ export async function loadSessionManager(packageEntry?: string): Promise<Session
 
 export function resolvePiPackageEntry(): string {
   try {
-    return fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'));
+    const entry = installationPath(fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent')), false);
+    if (!entry) throw Error();
+    return entry;
   } catch {
     throw new HostError(
       'gateway_unavailable',
@@ -88,13 +103,17 @@ export function resolvePiPackageEntry(): string {
   }
 }
 
-import {sameWorkspace} from '@rovewire-labs/common/workspace';
+export function inWorkspace(candidate: string, root: string): boolean {
+  const key = workspaceIdentity(candidate, [root]);
+  return key !== undefined && key === workspaceIdentity(root, [root]);
+}
 
 export async function canonicalWorkspace(path: string): Promise<string> {
-  if (!isAbsolute(path)) throw new HostError('invalid_request', 'workspace path must be absolute');
+  const root = selectedPath(path);
+  if (!root) throw new HostError('invalid_request', 'workspace path must be absolute');
   // Pi compares resolved paths without resolving symlinks; use the same rule so
   // junctions and short paths match the session header.
-  return resolve(path);
+  return resolve(root);
 }
 
 export function samePath(left: string, right: string): boolean {
@@ -111,7 +130,7 @@ export async function listSessions(
   const manager = await loadSessionManager(packageEntry);
   const canonical = await canonicalWorkspace(workspace);
   const list = await manager.listAll(sessionDir);
-  return list.filter((item) => sameWorkspace(item.cwd, canonical));
+  return list.filter((item) => inWorkspace(item.cwd, canonical));
 }
 
 export async function findSessionPath(
@@ -126,13 +145,15 @@ export async function findSessionPath(
   const manager = await loadSessionManager(packageEntry);
   const canonical = await canonicalWorkspace(workspace);
   if(!sessionDir){
-    const match=(await manager.listAll()).find(s=>s.id===nativeSessionId&&sameWorkspace(s.cwd,canonical));
-    if(match)return match.path;
+    const match=(await manager.listAll()).find(s=>s.id===nativeSessionId&&inWorkspace(s.cwd,canonical));
+    // A granted cwd does not authorize an unrelated network transcript.
+    const path=match&&localPath(match.path);
+    if(path)return path;
     throw new HostError('not_found','session not found in this workspace');
   }
   try {
-    const path = await manager.findById(canonical, nativeSessionId, sessionDir);
-    if (path) return path;
+    const path = selectedPath(await manager.findById(canonical, nativeSessionId, sessionDir));
+    if (path && (localPath(path) || samePath(dirname(path), sessionDir))) return path;
   } catch (error) {
     if (error instanceof HostError) throw error;
   }
@@ -159,7 +180,7 @@ async function findByHeader(
     const path = join(sessionDir, name);
     try {
       const file = await readSessionFile(path);
-      if (file.header.id === nativeSessionId && sameWorkspace(file.header.cwd, workspace)) return path;
+      if (file.header.id === nativeSessionId && inWorkspace(file.header.cwd, workspace)) return path;
     } catch {
       // Keep scanning; a damaged unrelated session is not a lookup failure.
     }
@@ -250,17 +271,13 @@ export async function isSessionFile(path: string): Promise<boolean> {
     return false;
   }
 }
-function native(path:string) {
-  return isAbsolute(path) && !/^(?:[\\/]{2}|\/mnt\/[a-z]\/)/i.test(path) &&
-    (process.platform!=='win32'||/^[a-z]:[\\/]/i.test(path));
-}
 
 /** Read-only enumeration. A version directory is never proof of package identity. */
 export async function discoverPi(roots=(process.env.PATH??'').split(delimiter),
   releases=join(homedir(),'.pi','agent','install','releases')){
-  const candidates=roots.filter(native).map(base=>join(base,'node_modules'));
-  if(process.env.APPDATA)candidates.push(join(process.env.APPDATA,'npm/node_modules'));
-  if(native(releases)){
+  const candidates=roots.filter(path=>installationPath(path,false)).map(base=>join(base,'node_modules'));
+  if(process.env.APPDATA&&installationPath(process.env.APPDATA,false))candidates.push(join(process.env.APPDATA,'npm/node_modules'));
+  if(installationPath(releases,false)){
     for(const dir of await readdir(releases,{withFileTypes:true}).catch(()=>[])){
       if(dir.isDirectory())candidates.push(join(releases,dir.name,'node_modules'));
     }
