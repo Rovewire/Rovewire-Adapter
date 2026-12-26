@@ -440,6 +440,55 @@ test('cancel records aborted settlement evidence', { skip: needsPi }, async (t) 
   assert.equal(factory.abortCount, 1);
 });
 
+test('cancel cannot reuse a previous abort before the next turn starts streaming', { skip: needsPi }, async (t) => {
+  const env = await createTestEnvironment();
+  const factory = new FakeRuntimeFactory({
+    sessionId: env.sessionId,
+    entries: writableSyntheticEntries(),
+    onPrompt: (message, runtime) => {
+      const turn = runtime.promptCalls.length;
+      const aborted = turn === 1;
+      runtime.append(...turnEntries(turn, message, aborted ? 'aborted' : 'stop'));
+      runtime.settle({ type: 'agent_settled', aborted });
+    }
+  });
+  const host = hostFor(env, factory);
+  t.after(async () => {
+    await host.close();
+    await rm(env.root, { recursive: true, force: true });
+  });
+  const { sessionId } = await openSession(host, env, 'alice', 'continue');
+  const first = await host.submit('alice', sessionId, 'req-first', 'first', undefined);
+  assert.equal(first.state, 'cancelled');
+  const runtime = factory.lastRuntime;
+  assert.ok(runtime);
+
+  const observations: unknown[] = [];
+  const tryCancel = async () => {
+    const result = await host.cancel('alice', sessionId, 'req-next', 'req-next')
+      .catch((error: unknown) => error instanceof HostError ? error.code : error);
+    observations.push([result, (await host.lookup('alice', sessionId, 'req-next'))?.state]);
+  };
+  const entries = runtime.entries.bind(runtime);
+  runtime.entries = async (since) => {
+    runtime.entries = entries;
+    await tryCancel(); // The attempt is registered, but has no settlement baseline yet.
+    return entries(since);
+  };
+  const prompt = runtime.prompt.bind(runtime);
+  runtime.prompt = async (message) => {
+    await tryCancel(); // The baseline now exists, but Pi still reports idle.
+    return prompt(message);
+  };
+
+  const next = await host.submit('alice', sessionId, 'req-next', 'second', undefined);
+  assert.deepEqual(observations, [['conflict', 'running'], ['conflict', 'running']]);
+  assert.equal(next.state, 'completed');
+  assert.equal((await host.lookup('alice', sessionId, 'req-next'))?.state, 'completed');
+  assert.deepEqual(runtime.promptCalls, ['first', 'second']);
+  assert.equal(factory.abortCount, 0);
+});
+
 test(
   'cancel without aborted evidence leaves the request outcome_unknown',
   { skip: needsPi },

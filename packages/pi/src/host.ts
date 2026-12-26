@@ -1521,17 +1521,19 @@ export class PiHostService {
     if (!record || record.attempt_id !== attemptId || record.state !== 'running') {
       throw new HostError('conflict', 'cancellation does not match an active running request');
     }
-    if (this.activeAttempts.get(sessionId) !== attemptId) {
-      throw new HostError('conflict', 'the target attempt is no longer the active run');
+    const baseline = this.attemptSettleBaselines.get(sessionId);
+    if (this.activeAttempts.get(sessionId) !== attemptId || baseline === undefined) {
+      throw new HostError('conflict', 'the target attempt is not active in Pi');
     }
-    // Capture the settlement baseline before checking state. If the run settles
-    // between the state check and waiter registration, the waiter sees the new
-    // count and resolves immediately instead of waiting out the 30 s timeout.
-    const baseline = this.attemptSettleBaselines.get(sessionId) ?? 0;
     const state = await runtime.state();
+    if (this.activeAttempts.get(sessionId) !== attemptId || this.runtimes.get(sessionId) !== runtime ||
+        this.attemptSettleBaselines.get(sessionId) !== baseline) {
+      throw new HostError('conflict', 'the active run changed while checking cancellation');
+    }
+    const count = runtime.settlementCount();
     if (!state.is_streaming) {
-      const last = runtime.lastSettled();
-      if (last?.aborted === true) {
+      // A reused Pi process retains the previous turn's settlement until the next one arrives.
+      if (count === baseline + 1 && runtime.lastSettled()?.aborted === true) {
         const updated = await this.updateJournal(record, { state: 'cancelled' });
         if (updated.state !== 'cancelled') {
           throw new HostError('conflict', 'the request had already settled with a different outcome');
@@ -1543,8 +1545,7 @@ export class PiHostService {
       }
       throw new HostError('conflict', 'the target run is no longer streaming');
     }
-    if (this.activeAttempts.get(sessionId) !== attemptId || this.runtimes.get(sessionId) !== runtime ||
-        runtime.settlementCount() !== baseline) {
+    if (count !== baseline) {
       throw new HostError('conflict', 'the active run changed while checking cancellation');
     }
     const settledPromise = runtime.waitForSettled(30_000, baseline);
