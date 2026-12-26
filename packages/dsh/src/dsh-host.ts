@@ -421,18 +421,24 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           if(x.if_match?.head!==undefined&&x.if_match.head!==head)throw new Rejection('stale_revision');
           if(x.op==='interaction.claim')return {receipt:receipt(x),...controls.dialogs.claim(peer,x)};
           if(x.op==='interaction.read')return {pending:controls.dialogs.read(peer,x)};
-          if (x.op === 'attempt.retry' || x.op === 'command.invoke') {
+          if (x.op === 'command.invoke') {
             await follow(host,sessionId,windows,deadline);
             check();
             config.track?.(sessionId);
           }
-          if (x.op === 'attempt.retry') controls.origins.register(sessionId, scopedId(peer, x.request_id.replaceAll('-', '')));
           if(x.op==='changes.summary'||x.op==='changes.diff')return directory(host,sessionId,observation.events).changes(x);
           if (x.op === 'interaction.respond') return controls.dialogs.respond(peer, x);
           if (['agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel',
             'attempt.cancel','attempt.retry','session.archive','session.clone','plan.update'].includes(x.op)) {
+            const requestId = scopedId(peer, x.request_id.replaceAll('-', ''));
             const r=await control(services(host), x, observation.events, signal, controls.stop.signal,
-              scopedId(peer, x.request_id.replaceAll('-', '')), check);
+              requestId, check, async () => {
+                const existing = windows.has(sessionId);
+                const live = await follow(host, sessionId, windows, deadline);
+                config.track?.(sessionId);
+                controls.origins.register(sessionId, requestId);
+                return live && !existing ? () => live.close() : undefined;
+              });
             if(r.native_session_id)return opened(controls.config,x,String(r.native_session_id),'','continue','0');
             if(x.op==='session.archive')return {receipt:receipt(x),archived:x.body.archived};
             if(x.op==='attempt.cancel'){

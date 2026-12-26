@@ -106,7 +106,8 @@ export async function controlState(host: Services, x: LocalExchange, events: Eve
 
 const applying = new WeakSet<Agent>();
 export async function control(host: Services, x: LocalExchange, events: Event[], signal: AbortSignal,
-  lifetime: AbortSignal, requestId: string, checkDeadline = () => signal.throwIfAborted()): Promise<Row> {
+  lifetime: AbortSignal, requestId: string, checkDeadline = () => signal.throwIfAborted(),
+  prepareRetry?: () => Promise<(() => void) | undefined>): Promise<Row> {
   const { session_id: sessionId, binding_id: binding } = x.target;
   const { body, op } = x;
   const receipt = (state: string, entity_id?: string) => ({ receipt_id: x.request_id, state, entity_id });
@@ -168,11 +169,24 @@ export async function control(host: Services, x: LocalExchange, events: Event[],
     // retryId may have awaited a native projection while the RPC expired.
     checkDeadline();
     applying.add(agent);
+    let discard: (() => void) | undefined;
+    let dispatched = false;
     try {
+      if (prepareRetry) {
+        discard = await prepareRetry();
+        // The first stream snapshot can outlive the observed turn or the RPC.
+        check(owned().status !== 'running', 'session_busy');
+        checkDeadline();
+      }
+      dispatched = true;
       const result = await host.sessionController.prompt({ sessionId, requestId, content: [], mode: 'queue' }, signal);
       check(result.accepted === true, 'outcome_unknown');
       return { receipt: receipt('queued', body.attempt_id), predecessor_attempt_id: body.attempt_id };
     } catch (e) {
+      if (!dispatched) {
+        discard?.();
+        throw e;
+      }
       if (row(e) && e.code === 'session/agent-busy') throw new Rejection('session_busy');
       throw new Rejection('outcome_unknown');
     } finally { applying.delete(agent); }

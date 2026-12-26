@@ -54,6 +54,7 @@ async function fixture(t: TestContext, sessionController: object, scoped = false
   const workspace = { id: 'ws', path, sessionIds: ['test'] };
   const events: Row[] = [];
   const dispose = t.mock.fn();
+  const track = t.mock.fn((_id: string) => {});
   const ctx = {
     fiber: { effect() {} },
     logger: () => ({ warn() {} }),
@@ -62,7 +63,7 @@ async function fixture(t: TestContext, sessionController: object, scoped = false
     sessionController,
   };
   await apply(ctx as unknown as Context, {
-    tokenFile, port, ready(p) { port = p; }, registerDisable(stop) { disable = stop; },
+    tokenFile, port, track, ready(p) { port = p; }, registerDisable(stop) { disable = stop; },
     ...(scoped && { grants: [{ workspace_id: 'ws', path, read: [peer], write: [peer], create: [peer] }] }),
   });
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -104,7 +105,7 @@ async function fixture(t: TestContext, sessionController: object, scoped = false
     }
     return { client, server, handled, read, result };
   }
-  return { open, ctx, workspace, events, dispose };
+  return { open, ctx, workspace, events, dispose, track };
 }
 
 test('an incomplete frame cannot extend 15 s admission by sending more bytes', options, async t => {
@@ -299,37 +300,70 @@ test('expiry during the initial follow snapshot aborts startup and prevents a la
   assert.equal(prompt.mock.callCount(), 0);
 });
 
-test('retry cannot submit after a late projection but a fresh request can still use the controller', options, async t => {
-  const started = deferred<AbortSignal>();
-  const release = deferred();
-  const prompt = t.mock.fn(async () => ({ accepted: true }));
+test('expired retries leave follow slots free and preserve an existing stream', options, async t => {
+  let pending: ReturnType<typeof deferred<AbortSignal>> | undefined;
+  const streams: AbortSignal[] = [];
+  const order: string[] = [];
   const controller = {
-    prompt,
+    async prompt() {
+      order.push('prompt');
+      return { accepted: true };
+    },
+    async *follow(_: object, signal: AbortSignal) {
+      streams.push(signal);
+      yield { assistantStream: { revision: 0 } };
+      order.push('ready');
+      await once(signal, 'abort');
+    },
     async projections(_: object, signal: AbortSignal) {
-      started.resolve(signal);
-      await release.promise;
+      if (pending) {
+        pending.resolve(signal);
+        await once(signal, 'abort');
+      }
       return { kind: 'sequenced', asOfSeq: 1, values: { conversationContinuation: 1 } };
     },
   };
-  const { open, ctx, events, dispose } = await fixture(t, controller);
+  const { open, ctx, workspace, events, dispose, track } = await fixture(t, controller);
   events.push({ seq: 0, type: 'assistant/attempt', data: {} }, { seq: 1, type: 'turn/end', data: {} });
-  Object.assign(ctx, { agents: { get: () => ({ status: 'idle', session: { id: 'test', seq: 2 } }) } });
+  Object.assign(ctx, { agents: { get: (id: string) => ({ status: 'idle', session: { id, seq: 2 } }) } });
   const attempt_id = alias('bound', 'failed', 0, 1);
-  const retry = () => frame(r3('attempt.retry', { attempt_id }, { if_match: { profile_epoch, head: '2', attempt_id } }));
-  const late = await open();
-  late.client.end(retry());
-  const signal = await started.promise;
-  t.mock.timers.tick(25_000);
-  assert.ok(signal.aborted);
-  release.resolve();
-  // Cancellation is detected before entering the native write, so there
-  // is no ambiguous submission to report.
-  await assert.rejects(late.handled, { name: 'AbortError' });
-  assert.equal(await late.read(), undefined);
-  assert.equal(dispose.mock.callCount(), 1);
-  assert.equal(prompt.mock.callCount(), 0);
+  const retry = (session: string) => frame(r3('attempt.retry', { attempt_id }, {
+    target: { session_id: session, binding_id: 'bound' }, route: { workspace_id: 'ws', session, mode: 'continue' },
+    if_match: { profile_epoch, head: '2', attempt_id },
+  }));
+  for (let i = 0; i < 8; i++) {
+    const session = 'expired-' + i;
+    workspace.sessionIds.push(session);
+    pending = deferred<AbortSignal>();
+    const late = await open();
+    late.client.end(retry(session));
+    const signal = await pending.promise;
+    t.mock.timers.tick(25_000);
+    assert.ok(signal.aborted);
+    await assert.rejects(late.handled, { name: 'AbortError' });
+    assert.equal(await late.read(), undefined);
+  }
+  pending = undefined;
+  assert.equal(dispose.mock.callCount(), 8);
+  assert.equal(streams.length, 0);
+  assert.deepEqual(order, []);
   const fresh = await open();
-  fresh.client.end(retry());
+  fresh.client.end(retry('test'));
   assert.equal((await fresh.result()).predecessor_attempt_id, attempt_id);
-  assert.equal(prompt.mock.callCount(), 1);
+  assert.deepEqual(order, ['ready', 'prompt']);
+  // Expire after follow returns but before prompt, without running the timer.
+  for (const session of ['test', 'expired-0']) {
+    track.mock.mockImplementationOnce(() => {
+      t.mock.timers.setTime(Date.now() + 25_000);
+      return undefined;
+    });
+    const late = await open();
+    late.client.end(retry(session));
+    await assert.rejects(late.handled, { name: 'AbortError' });
+    assert.equal(await late.read(), undefined);
+  }
+  assert.equal(streams.length, 2);
+  assert.equal(streams[0]!.aborted, false);
+  assert.equal(streams[1]!.aborted, true);
+  assert.deepEqual(order, ['ready', 'prompt', 'ready']);
 });
