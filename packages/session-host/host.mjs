@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import { Journal } from '@rovewire-labs/common/journal';
 import { idle } from '@rovewire-labs/common/live-window';
 import { Inventory, title, appendNativeHistory, recordCompression } from './inventory.mjs';
@@ -603,7 +604,10 @@ export class Host {
     let outcome = 'unknown', gap, slot, replay, compressed;
     let dispatched = false;
     try {
-      slot = await this.#attach(s, {signal:run.abort.signal});
+      // The caller already has its receipt. Budget only the cold attach,
+      // not the lifetime of the accepted turn or its interactions.
+      const deadlineMs = performance.now() + hostRpcBudgetMs('message.submit');
+      slot = await this.#attach(s, {signal:run.abort.signal, deadlineMs});
       if (run.abort.signal.aborted) fault('cancelled');
       // Some agents reset settings on load (for example, Cline Plan to
       // Act). Publish the observed choices. Never silently restore them

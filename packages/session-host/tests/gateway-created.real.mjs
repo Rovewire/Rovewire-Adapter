@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import { connect as acp } from '../acp.mjs';
 import { connect as zcode } from '../zcode.mjs';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
@@ -25,13 +26,14 @@ function answer(read, info, reply) {
 
 async function appendExternally(profile, signal, prompts) {
   const connect = agent === 'zcode' ? zcode : acp;
-  const native = await connect({...profile, agent, signal, onEvent:() => {},
+  const deadlineMs = performance.now() + hostRpcBudgetMs('session.create');
+  const native = await connect({...profile, agent, signal, deadlineMs, onEvent:() => {},
     request:async () => assert.fail('Unexpected interaction during a text-only turn')});
   try {
     assert.ok(native.capabilities.list && native.capabilities.readOnlyReplay);
     const {items} = await native.list({all:true, signal});
     assert.equal(items.length, 1);
-    const {id, history} = await native.open({id:items[0].id, replay:true, readOnly:false, signal});
+    const {id, history} = await native.open({deadlineMs, id:items[0].id, replay:true, readOnly:false, signal});
     assert.equal(id, items[0].id);
     assert.deepEqual(history.filter(m => m.role === 'user').map(m => m.text), prompts);
     assert.ok(history.some(m => m.role === 'assistant' && m.text.includes('RW_CREATED')));

@@ -38,7 +38,9 @@ after five retries or when the directory no longer matches the one it created.
 
 For a cold ACP session, initialization, opening and replay share the original
 session deadline and leave five seconds for shutdown and a reply. A login challenge is
-reported separately as `authentication_required`.
+reported separately as `authentication_required`. After a message is
+accepted, a cold reconnect gets its own startup budget. This budget
+does not limit the model response or time spent waiting for user input.
 
 A native process starts when a session needs it or the user requests history
 discovery. Each adapter allows up to two native processes, including an

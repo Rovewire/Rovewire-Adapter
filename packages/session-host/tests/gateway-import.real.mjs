@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import { connect as acp } from '../acp.mjs';
 import { connect as zcode } from '../zcode.mjs';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
@@ -21,11 +22,12 @@ const text = records => records.flatMap(r => r.payload.blocks ?? [])
 
 async function seed(agent, profile, signal, existing) {
   const connect = agent === 'zcode' ? zcode : acp;
-  const native = await connect({...profile, agent, signal, onEvent:() => {},
+  const deadlineMs = performance.now() + hostRpcBudgetMs('session.create');
+  const native = await connect({...profile, agent, signal, deadlineMs, onEvent:() => {},
     request:async () => assert.fail('A simple reply did not require tools')});
   try {
     assert.ok(native.capabilities.list && native.capabilities.readOnlyReplay, 'No native listing and replay');
-    const {id} = await native.open({id:existing});
+    const {id} = await native.open({deadlineMs, signal, id:existing});
     if (existing) assert.equal(id,existing);
     const {stopReason} = await native.prompt({text:existing ? extra : original, signal});
     assert.equal(stopReason,'end_turn');

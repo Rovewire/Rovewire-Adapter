@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { registry, responses } from '@rovewire-labs/common/contract-data';
 import { valid, validReply } from '@rovewire-labs/common/manifest';
+import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import { alias } from '@rovewire-labs/common/session-exchange';
 import { Host } from '../host.mjs';
 import { config, failure, FixtureDriver } from './fixture-driver.mjs';
@@ -133,6 +134,21 @@ test('cold open receives the original transport deadline outside the request dig
   const retry = await r.send('session.create', {profile:{}}, {request_id, deadlineMs:deadlineMs+7000, match});
   assert.equal(retry.session_id, first.session_id);
   assert.equal(r.native.opens.length, 1);
+});
+
+test('an accepted turn uses one fresh startup deadline to reconnect and load', async t => {
+  const r = rig(t);
+  const s = await r.create();
+  await s.call('session.release');
+  const before = performance.now();
+  const {turn} = await s.begin('continue after cooling', {deadlineMs:before + 5000});
+  const deadline = r.native.connections.at(-1).deadlineMs;
+  const budget = hostRpcBudgetMs('message.submit');
+  assert.ok(deadline >= before + budget && deadline <= performance.now() + budget);
+  assert.equal(r.native.opens.at(-1).deadlineMs, deadline);
+  turn.finish();
+  await s.settled();
+  assert.equal(r.native.prompts.length, 1);
 });
 
 test('create, release, resume and fork retain the native identity and isolate the branch', async t => {
