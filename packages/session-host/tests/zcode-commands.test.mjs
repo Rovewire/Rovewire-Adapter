@@ -114,45 +114,51 @@ async function open(t, options = {}) {
   return { id, config, driver, submit, update, commands, events, offers, calls, frame, send };
 }
 
-test('a confirmed create returns before its deadline and accepts a late picker during the first turn', limit, async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  t.mock.method(performance, 'now', () => 80_000);
-  const request = new AbortController();
-  const picker = Promise.withResolvers();
-  const opening = open(t, {
-    open: { id: undefined, deadlineMs: 100_000, signal: request.signal },
-    state: { config: { mode: 'build', provider: 'local', model: 'test' } },
-    picker: picker.resolve,
-  });
-  const reply = await picker.promise;
-  t.mock.timers.tick(14_999);
-  assert.equal(await Promise.race([opening, setImmediate(null)]), null);
-  t.mock.timers.tick(1);
-  const { id, config, commands, events, submit, update, send } = await opening;
-  assert.equal(id, sessionId);
-  assert.deepEqual(config.models.map(v => v.id), ['local/test']);
-  assert.deepEqual(commands.map(c => c.type), ['createSession']);
-  assert.equal(getEventListeners(request.signal, 'abort').length, 0);
-  request.abort(); // Normal socket teardown after delivery.
+for (const [scenario,requireModels,deadlineMs,waitMs] of [
+  ['ordinary open',false,100_000,1_000],
+  ['model selection',true,100_000,15_000],
+  ['limited time left after startup',false,85_500,500],
+]) {
+  test('a confirmed create accepts a late picker during the first turn: ' + scenario, limit, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.mock.method(performance, 'now', () => 80_000);
+    const request = new AbortController();
+    const picker = Promise.withResolvers();
+    const opening = open(t, {
+      open: { id: undefined, requireModels, deadlineMs, signal: request.signal },
+      state: { config: { mode: 'build', provider: 'local', model: 'test' } },
+      picker: picker.resolve,
+    });
+    const reply = await picker.promise;
+    t.mock.timers.tick(waitMs - 1);
+    assert.equal(await Promise.race([opening, setImmediate(null)]), null);
+    t.mock.timers.tick(1);
+    const { id, config, commands, events, submit, update, send } = await opening;
+    assert.equal(id, sessionId);
+    assert.deepEqual(config.models.map(v => v.id), ['local/test']);
+    assert.deepEqual(commands.map(c => c.type), ['createSession']);
+    assert.equal(getEventListeners(request.signal, 'abort').length, 0);
+    request.abort(); // Normal socket teardown after delivery.
 
-  const { result, command } = await submit({ text: 'Continue' });
-  const ref = { providerId: 'local', modelId: 'test' };
-  send({ method: 'state.updated', params: { type: 'state.updated', scope: 'session', sessionId, revision: 8,
-    patch: { model: { available: [{ ref, properties: { inputFormat: { supportsImage: false } } }] } } } });
-  t.mock.timers.tick(10_000);
-  reply({ session: { sessionId }, runtime: { stateRevision: 7 }, settings: { model: { available: [
-    { ref, properties: { inputFormat: { supportsImage: true } } },
-    { ref: { providerId: 'other', modelId: 'new' } },
-  ] } } });
-  const changed = events.at(-1);
-  assert.equal(changed.type, 'config');
-  assert.deepEqual(changed.config.models.map(v => v.id), ['local/test', 'other/new']);
-  assert.equal(changed.config.model, 'local/test');
-  assert.equal(changed.config.imageInput, false);
-  update({}, header(command.commandId, 1, 'completedSuccess'));
-  assert.deepEqual(await result, { stopReason: 'end_turn' });
-  assert.deepEqual(commands.map(c => c.type), ['createSession', 'sendText']);
-});
+    const { result, command } = await submit({ text: 'Continue' });
+    const ref = { providerId: 'local', modelId: 'test' };
+    send({ method: 'state.updated', params: { type: 'state.updated', scope: 'session', sessionId, revision: 8,
+      patch: { model: { available: [{ ref, properties: { inputFormat: { supportsImage: false } } }] } } } });
+    t.mock.timers.tick(10_000);
+    reply({ session: { sessionId }, runtime: { stateRevision: 7 }, settings: { model: { available: [
+      { ref, properties: { inputFormat: { supportsImage: true } } },
+      { ref: { providerId: 'other', modelId: 'new' } },
+    ] } } });
+    const changed = events.at(-1);
+    assert.equal(changed.type, 'config');
+    assert.deepEqual(changed.config.models.map(v => v.id), ['local/test', 'other/new']);
+    assert.equal(changed.config.model, 'local/test');
+    assert.equal(changed.config.imageInput, false);
+    update({}, header(command.commandId, 1, 'completedSuccess'));
+    assert.deepEqual(await result, { stopReason: 'end_turn' });
+    assert.deepEqual(commands.map(c => c.type), ['createSession', 'sendText']);
+  });
+}
 
 test('cold startup time counts toward discovery even without a host deadline', limit, async t => {
   let now = 0;
