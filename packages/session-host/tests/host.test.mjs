@@ -2369,3 +2369,62 @@ test('a newer native listing survives an older load, restart and failed startup 
   assert.equal((await r.bind(s.session,'read',reader)).head, latest.head);
   assert.equal(r.native.opens.length, opens);
 });
+
+for (const [agent, oversized] of [['hermes',false],['hermes',true],['kimi-code',false]]) {
+  test(agent + ' checks a tool-separated stream against native history, oversize=' + oversized, async t => {
+    const r = rig(t,agent,agent === 'hermes' ? '0.22.7+395.g36b29e8' : '2.11.0');
+    r.native.capabilities.readOnlyReplay = true;
+    const user = text => ({role:'user',text});
+    const answer = text => ({role:'assistant',text});
+    const original = user('original');
+    const external = {cwd:r.root,title:'Local',config,history:[original]};
+    r.native.sessions.set('local',external);
+    await r.host.inventory();
+    const [item] = (await r.send('catalog.list')).sessions;
+    const s = await r.bind(item);
+    const prompt = '\t read   the file \n';
+    const {turn} = await s.begin(prompt);
+    const chunk = text => turn.emit({type:'text',text});
+    chunk('  Before ');
+    chunk(' ');
+    chunk('tool. \n');
+    const tool = {type:'tool',id:'file',name:'Read'};
+    turn.emit({...tool,status:'pending'});
+    turn.emit({...tool,status:'completed',output:'ok'});
+    turn.emit({type:'reasoning',text:'local thought'});
+    chunk('\n\n');
+    const body = oversized ? 'A'.repeat(400 * 1024) : 'RW';
+    chunk('  ' + body + ' ');
+    chunk(' ');
+    chunk('OK\n');
+    chunk('\n');
+    turn.finish();
+    const before = await s.settled();
+    if (!oversized) {
+      const payload = before.records.findLast(row => row.payload.role === 'assistant').payload;
+      assert.equal(payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join(''),
+        '  Before  tool. \n\n\n  RW  OK\n\n');
+    }
+    await r.restart();
+    const normalized = [original,user('read   the file'),answer('Before  tool.'),answer(body + '  OK')];
+    const more = [user('read   the file'),answer('next')];
+    for (const changed of [
+      [...normalized.slice(0,-1),answer(body + ' OK')], [original,user('read the file'),...normalized.slice(2)],
+      ...(agent === 'hermes' ? [] : [normalized]),
+    ]) {
+      external.history = [...changed,...more];
+      await r.host.inventory();
+      await r.send('session.bind',{native_handle:item.native_handle,mode:'read'},
+        {peer:reader,error:'history_unavailable'});
+    }
+    const expected = agent === 'hermes' ? normalized :
+      [original,user(prompt),answer('  Before  tool. \n'),answer('\n\n  RW  OK\n\n')];
+    external.history = [...expected,...more];
+    await r.host.inventory();
+    const reopened = await r.bind(item,'read');
+    assert.deepEqual((await reopened.history()).records.slice(0,before.records.length),before.records);
+    const appended = await reopened.history(before.checkpoint);
+    assert.deepEqual(appended.records.map(e => e.payload.blocks[0].text), more.map(m => m.text));
+    assert.equal(r.native.prompts.length,1);
+  });
+}

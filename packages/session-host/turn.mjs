@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { TurnWindow } from '@rovewire-labs/common/live-window';
 import { textBlocks } from '@rovewire-labs/common/journal';
 import { alias, Rejection, toolArguments } from '@rovewire-labs/common/session-exchange';
+import { hermesContent } from './inventory.mjs';
 import { Changes } from './changes.mjs';
 import { Interactions } from './interactions.mjs';
 
@@ -53,8 +54,8 @@ export class Turn {
   #closed = false;
   abort = new AbortController();
 
-  constructor({peer, attempt, turn, root, changed, nativeHistory}) {
-    if (nativeHistory) this.#replay = { length:0 };
+  constructor({peer, attempt, turn, root, changed, nativeHistory, agent}) {
+    if (nativeHistory) this.#replay = { length:0, hermes:agent === 'hermes' };
     this.peer = peer;
     this.window = new TurnWindow(attempt, turn);
     this.interactions = new Interactions(this.window, changed);
@@ -85,6 +86,28 @@ export class Turn {
       r.hash = createHash('sha256');
       r.length = 0;
     }
+    if (r.hermes) {
+      // Keep a second hash only while whitespace may still be internal.
+      // Dropping it at a tool boundary or turn end also bounds memory for
+      // arbitrarily long runs of whitespace beyond the display limit.
+      const {body, tail} = hermesContent(text, !r.inMessage);
+      if (body) {
+        if (r.pending) {
+          r.hash = r.pending.hash;
+          r.length = r.pending.length;
+          r.pending = undefined;
+        }
+        r.hash.update(body, 'utf16le');
+        r.length += body.length;
+        r.inMessage = true;
+      }
+      if (tail) {
+        r.pending ??= {hash:r.hash.copy(), length:r.length};
+        r.pending.hash.update(tail, 'utf16le');
+        r.pending.length += tail.length;
+      }
+      return;
+    }
     r.hash.update(text, 'utf16le');
     r.length += text.length;
   }
@@ -110,6 +133,10 @@ export class Turn {
       if (last?.id === id) last.text += text;
       else this.#parts.push({ id, kind:type, text, index:this.#order++ });
     } else if (type === 'tool') {
+      if (this.#replay?.hermes) {
+        this.#replay.inMessage = false;
+        this.#replay.pending = undefined;
+      }
       const id = alias(w.turn, 'tool', update.id);
       const final = ['completed','failed','cancelled'].includes(update.status);
       const state = final ? update.status : update.status === 'pending' ? 'proposed' : 'running';

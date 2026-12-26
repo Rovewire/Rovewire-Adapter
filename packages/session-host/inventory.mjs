@@ -203,10 +203,35 @@ export function recordCompression(journal, session, messages) {
     'compression', session.id);
 }
 
+// Hermes replays each persisted message with Python str.strip(), including
+// the text on either side of a tool. Never trim individual deltas, the
+// displayed transcript, or the new messages supplied by another client.
+const padding = /[\p{White_Space}\u001c-\u001f]/u;
+export function hermesContent(text, start = true) {
+  let first = 0, end = text.length;
+  if (start) while (first < end && padding.test(text[first])) first++;
+  while (end > first && padding.test(text[end-1])) end--;
+  return {body:text.slice(first,end), tail:text.slice(end)};
+}
+
+function committedText(blocks, agent) {
+  if (agent !== 'hermes') return blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
+  // Text blocks can split a single message to fit the event size limit.
+  let message = '', answer = '';
+  for (const block of blocks) {
+    if (block.kind === 'text') message += block.text;
+    if (block.tool) {
+      answer += hermesContent(message).body;
+      message = '';
+    }
+  }
+  return answer + hermesContent(message).body;
+}
+
 // A checkpoint counts all events, including tools and turn boundaries. Compare
 // only committed text in order, even across pages. Never use text as a unique
 // identifier: identical requests and answers can legitimately occur twice.
-function prefix(journal, session, messages) {
+function prefix(journal, session, messages, agent) {
   let page;
   let turn;
   let index = 0, sequence = 0;
@@ -249,7 +274,7 @@ function prefix(journal, session, messages) {
       }
       if (turn?.local || kind !== 'message.committed') continue;
       if ((turn?.digest || turn?.noticesOnly) && payload.role === 'assistant') continue;
-      const text = payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
+      const text = committedText(payload.blocks, agent);
       if (!text) continue;
       if (payload.role === 'assistant') matchAnswer(text);
       else {
@@ -263,7 +288,7 @@ function prefix(journal, session, messages) {
 }
 
 // Called inside the same transaction that saves the session and the head.
-export function appendNativeHistory(journal, session, history) {
+export function appendNativeHistory(journal, session, history, agent) {
   if (!Array.isArray(history)) unavailable();
   const messages = [];
   for (const item of history) {
@@ -272,7 +297,7 @@ export function appendNativeHistory(journal, session, history) {
         journal.find('zcode-guide', session.id, item.guide)?.guided === true) continue;
     if (item.text) messages.push(item);
   }
-  const start = session.sequence ? prefix(journal, session, messages) : 0;
+  const start = session.sequence ? prefix(journal, session, messages, agent) : 0;
   for (let i = start; i < messages.length; i++) {
     const item = messages[i];
     if (Buffer.byteLength(item.text) > 384 * 1024) throw new Rejection('payload_too_large');

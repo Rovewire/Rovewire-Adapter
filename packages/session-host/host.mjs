@@ -443,7 +443,7 @@ export class Host {
       this.#observe(caps, s.config);
       this.#journal.atomic(() => {
         if (replay) {
-          appendNativeHistory(this.#journal, s, fork ? opened.history ?? [] : opened.history);
+          appendNativeHistory(this.#journal, s, fork ? opened.history ?? [] : opened.history, this.install.agent);
           if (refresh) this.#inventory.replayed(this.#journal, s.id);
           if (s.imported) s.nativeHistory = true;
           delete s.imported;
@@ -571,7 +571,7 @@ export class Host {
     if (!this.#pool.get(s.id) && s.native && !this.#flags.resume && !this.#flags.load)
       fault('history_unavailable');
     const attempt = randomUUID(), turn = randomUUID();
-    const run = new Turn({peer, attempt, turn, root:s.root, nativeHistory:s.nativeHistory,
+    const run = new Turn({peer, attempt, turn, root:s.root, agent:this.install.agent, nativeHistory:s.nativeHistory,
       changed:() => this.#notify(s.id)});
     run.compact = nativeCompact ||
       kimiBuiltin(this.install.agent, this.install.version, s.config, input.text) === 'compact';
