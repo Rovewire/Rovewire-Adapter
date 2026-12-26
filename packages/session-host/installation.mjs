@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import {
-  closeSync, existsSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync,
+  closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, rmSync, statSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
-import { selectedPath } from '@rovewire-labs/common/workspace';
+import { privateTempDirectory, selectedPath } from '@rovewire-labs/common/workspace';
 import { Rejection } from '@rovewire-labs/common/session-exchange';
 
 const run = promisify(execFile);
@@ -469,7 +469,7 @@ function parseVersion(agent, stdout) {
 }
 
 async function isolatedRun(command, args, state, env) {
-  const scratch = mkdtempSync(join(canonical(state), 'qualification-'));
+  const scratch = privateTempDirectory(join(canonical(state), 'qualification-'));
   try {
     // No workspace, account, inherited JS hooks, agent endpoints, or tools
     // from PATH are needed for version checks or the SQLite smoke query.

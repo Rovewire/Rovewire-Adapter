@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {closeSync,copyFileSync,existsSync,lstatSync,mkdtempSync,openSync,readFileSync,readSync,readdirSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {closeSync,copyFileSync,existsSync,lstatSync,openSync,readFileSync,readSync,readdirSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {privateTempDirectory} from '@rovewire-labs/common/workspace';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {sqlitePath} from '@rovewire-labs/common/journal';
@@ -57,7 +58,7 @@ function schema(path:string){
 // and reject a changing cut before native initialization or source admission.
 export async function evaluate(home:string,scratch:string,allowed:readonly string[],reference:string,
   initialize:(copy:string)=>Promise<void>){
-  const copy=mkdtempSync(join(scratch,'store-check-'));
+  const copy=privateTempDirectory(join(scratch,'store-check-'));
   try{
     const before=inventory(home,allowed);
     const hashes=new Map<string,string>();

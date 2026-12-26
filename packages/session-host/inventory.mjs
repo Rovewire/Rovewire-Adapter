@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { alias, Rejection } from '@rovewire-labs/common/session-exchange';
-import { workspaceIdentity } from '@rovewire-labs/common/workspace';
+import { privateTempDirectory, workspaceIdentity } from '@rovewire-labs/common/workspace';
 import { identifier, normalize } from './controls.mjs';
 
 const limit = 4096;
@@ -33,7 +33,7 @@ export class Inventory {
     const grants = [...scope.values()];
     // Keep the native CLI out of the journal and away from project-local
     // bootstrap code. A global session list does not require a project.
-    const cwd = mkdtempSync(join(state, 'inventory-'));
+    const cwd = privateTempDirectory(join(state, 'inventory-'));
     this.#controller = new AbortController();
     const signal = AbortSignal.any([this.#controller.signal, AbortSignal.timeout(40000)]);
     let driver;

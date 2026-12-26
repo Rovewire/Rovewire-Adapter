@@ -1,5 +1,18 @@
-import {lstatSync, readlinkSync, realpathSync, statSync} from 'node:fs';
+import {lstatSync, mkdtempSync, readlinkSync, realpathSync, statSync} from 'node:fs';
 import {isAbsolute, resolve, win32} from 'node:path';
+
+// Only for adapter-owned paths. Keep ordinary names for native CLIs when
+// possible. On Windows mkdtemp can report a missing parent for long paths
+// even though stat and mkdir succeed on that same directory.
+export function privateTempDirectory(prefix:string):string {
+  try { return mkdtempSync(prefix); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform !== 'win32' || !isAbsolute(prefix) ||
+        (code !== 'ENOENT' && code !== 'ENAMETOOLONG')) throw error;
+    return mkdtempSync(win32.toNamespacedPath(prefix));
+  }
+}
 
 const unsafe = (part:string) => !part || part === '.' || part === '..' ||
   /[\x00-\x1f\x7f<>:"|?*]|[. ]$|^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part);

@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { localHistoryTarget, localPath, pathStamp, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { privateTempDirectory, localHistoryTarget, localPath, pathStamp, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
 
 test('network histories require an existing exact project before any filesystem lookup', () => {
   const root = '\\\\nas\\work\\my project';
@@ -66,4 +70,23 @@ test('WSL project edits may change reported creation time but may not change dir
   for (const path of ['D:\\dev','\\\\server\\share\\dev']) {
     assert.notEqual(pathStamp(path,true,before),pathStamp(path,true,touched));
   }
+});
+
+test('a long installation root can still launch an isolated qualification and remove it', t => {
+  const root = mkdtempSync(join(tmpdir(), 'rw-qualification-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const state = join(root, '用户资料', 'profile-'.repeat(18), 'hosts', 'a'.repeat(96));
+  assert.ok(state.length > 260);
+  const prefix = join(state,'qualification-');
+  assert.throws(() => privateTempDirectory(prefix));
+  mkdirSync(state, {recursive:true});
+  const scratch = privateTempDirectory(prefix);
+  try {
+    execFileSync(process.execPath, ['-e', "require('node:fs').writeFileSync('probe', 'ok', {flag:'wx'})"], {
+      cwd:scratch, env:{SystemRoot:process.env.SystemRoot}, timeout:10000, windowsHide:true,
+    });
+    assert.equal(existsSync(join(scratch,'probe')),true);
+    assert.equal(readdirSync(state).length,1);
+  } finally { rmSync(scratch,{recursive:true}); }
+  assert.deepEqual(readdirSync(state),[]);
 });
