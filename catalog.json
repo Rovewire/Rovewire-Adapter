@@ -16,8 +16,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/codex-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 444836,
-          "sha256": "a6029c77a665b94ea04a3fc66c51bb721ddd74e59002056f0fc4bc8ab5368865"
+          "size_bytes": 445375,
+          "sha256": "95cd31f4a68ddf35fb8c896cbebae5c1f9e406eb30c1f2d36b205b1d7592af2e"
         }
       ]
     },
@@ -34,8 +34,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/claude-code-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 374405,
-          "sha256": "30567731fa0af200252613c6aa1b803f65c4164c0a438cc52f43d387961fb616"
+          "size_bytes": 374800,
+          "sha256": "ccd0462f2f06aa39adc74893d2448f768a0d48bd5a9f70cd78ef8501f6cb5475"
         }
       ]
     },
@@ -52,8 +52,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/antigravity-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 374560,
-          "sha256": "de763f3aea6c71c283d3b40936dead176eacac9813d628acb50d029de33b42ca"
+          "size_bytes": 374955,
+          "sha256": "ab2e0b495188e94495fc25cb7d58e4ef3ec81a2c1f777c37f8d3f055a109377f"
         }
       ]
     },
@@ -70,8 +70,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/dsh-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 869396,
-          "sha256": "5db8c2fee82c20ddf585ec4e1a365501b548bf8788c52a2b49f6cbf3ed13dcb1"
+          "size_bytes": 869791,
+          "sha256": "a78cd48bbe3268a14e1a04e1ad521eb108f4558b98aa463e4601ec1d199533ba"
         }
       ]
     },
@@ -88,8 +88,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/pi-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 590402,
-          "sha256": "c577ddcc1ab9020ea14e9fcfff0f1dcf5037bf46f173375fb81f589c6df485bb"
+          "size_bytes": 590797,
+          "sha256": "2dd391bca75d21bed4a0400f1d2eebfbb0e53ba5716e3a314558a2d7c5391db1"
         }
       ]
     },
@@ -106,8 +106,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/zcode-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589740,
-          "sha256": "662c75ba88c0f48bbe21962d3bead43a20099c88ee49784cf48143015bfb727a"
+          "size_bytes": 590135,
+          "sha256": "e01e67f9e7bc364476f6e3002ac56495c5744630fd8d88a510e2c0d9849550a7"
         }
       ]
     },
@@ -124,8 +124,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/kimi-code-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589752,
-          "sha256": "7bbc25bb7a47cca349610dd787cf43a547566945e85ef529f5ec0229cae7e835"
+          "size_bytes": 590147,
+          "sha256": "a900165ad043957afd483424fef9f28f6941a51e32313bb86491dc5ecd9380f6"
         }
       ]
     },
@@ -142,8 +142,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/opencode-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589749,
-          "sha256": "06a4ebcc1aa1a8e64fd11f5f697a1c973b30b057752ae6db1d14f2850ff52ea9"
+          "size_bytes": 590144,
+          "sha256": "cb3ec7c128d99e754bd660422dad8d50a1518d1d442eb7a91b90fe4dc12472f4"
         }
       ]
     },
@@ -160,8 +160,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/copilot-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589746,
-          "sha256": "f86c2400b6d9366373fd9f666af2bd4f997c7d2ef20c92dd7e5e255a39ebd96b"
+          "size_bytes": 590141,
+          "sha256": "2c1a9bd4d529175dbea6725b806c65abc9bf7ffa99069cfbf2e1297aff3c63d0"
         }
       ]
     },
@@ -178,8 +178,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/hermes-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589743,
-          "sha256": "eb3be8f4fba28f1033b26beb29502815316b9990ebb0f50f9fd5eeb72fae2c14"
+          "size_bytes": 590138,
+          "sha256": "523c4134366702aa1ef55f3a85b8be1030e6cc99b25022994171d73d99f1b986"
         }
       ]
     },
@@ -196,8 +196,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/minimax-code-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589761,
-          "sha256": "fb9b355061bdd246375d9d09fbf4eeff83200dcbca0add5c5b7b032eac8ea3fb"
+          "size_bytes": 590156,
+          "sha256": "7a5c352fd03d094540dd4c7bb2502e406bb1cad3b2579b18682547fc151d6074"
         }
       ]
     },
@@ -214,8 +214,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/cline-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589740,
-          "sha256": "ea769fd1f477775a69bfcdaf746080eb58849e24674e10e99a18e5678a6a5c20"
+          "size_bytes": 590135,
+          "sha256": "1c0780c11b72df2b10258ae0b6a5c79ba1a3c384bc9e1e3def798d60bee2feeb"
         }
       ]
     },
@@ -232,8 +232,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/kilo-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589737,
-          "sha256": "0addcc85087fae846253629ccc7e578732d6dff9e2f688a277e4dc6635cd142b"
+          "size_bytes": 590132,
+          "sha256": "661535be9f1a42c46afe276211eda75406a050f14acff5183e4d2d89fbf95e6c"
         }
       ]
     },
@@ -250,8 +250,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/qoder-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589740,
-          "sha256": "b25246bb765f85b9376b6f341df33e88f91505cfe67cfaeb22b76b270f3ed69b"
+          "size_bytes": 590135,
+          "sha256": "c541751f37634629d59c42f9d9a7291fcd54b2cab20ffc00f370f7f94f806b16"
         }
       ]
     },
@@ -268,8 +268,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/cursor-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 589743,
-          "sha256": "90719191476a1bd5d547fa9322c1ab8ce9c6752ba0367acfcac7eb3b06353c55"
+          "size_bytes": 590138,
+          "sha256": "ffc9466c8ee2d92a5106a219f210719c565b8de107a56ff4811f9ba5249be3d0"
         }
       ]
     }
