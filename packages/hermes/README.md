@@ -8,6 +8,11 @@ Rovewire starts the installed `hermes.exe` with the `acp` argument and exchanges
 
 Hermes owns the profile, gateway, credentials and tool execution. Model choices, reasoning levels and commands depend on what the installed version advertises for the session. Edit presets apply to file edits. Hermes can still ask about sensitive paths or commands. Answer each prompt using the choices Hermes supplies.
 
+The first session can take longer while Python loads Hermes and its gateway.
+If startup fails, check the Hermes gateway status in the same profile and
+refresh the session list before trying again. Rovewire leaves gateway
+startup, shutdown and Python caches to Hermes.
+
 After sending your first message, you can rename a saved conversation
 when Hermes exposes its built-in /title command and lists the session.
 Use /compress with an optional focus to summarize a long conversation.

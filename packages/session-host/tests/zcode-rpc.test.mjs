@@ -178,6 +178,31 @@ test('a large optional picker fails alone and preserves the following V4 ACK and
 
 const resume = '{"id":1,"result":{"messages":["';
 
+test('explicit directory readers share the original picker and leave independently', limit, async t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const {rpc, stdout, writes} = channel(t);
+  const applied = [];
+  const open = rpc.modelPicker({sessionId:'s'}, {waitMs:1000, onResult:v => applied.push(v)});
+  t.mock.timers.tick(1000);
+  await open;
+  const controller = new AbortController();
+  const listing = rpc.waitForModels({waitMs:3000});
+  const abandoning = rpc.waitForModels({waitMs:3000,signal:controller.signal});
+  const expiring = rpc.waitForModels({waitMs:200});
+  controller.abort();
+  await abandoning;
+  t.mock.timers.tick(200);
+  await expiring;
+  assert.equal(getEventListeners(controller.signal,'abort').length,0);
+  assert.equal(writes.length,1);
+  assert.deepEqual(applied,[]);
+  stdout.write(frame({id:1,result:{complete:true}}));
+  await listing;
+  assert.deepEqual(applied,[{complete:true}]);
+  await rpc.waitForModels({waitMs:3000});
+  assert.equal(writes.length,1);
+});
+
 test('returning the open receipt during an oversized picker keeps its drain and the next ACK intact', limit, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { rpc, stdout, stdin } = channel(t);

@@ -12,8 +12,10 @@ Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
 
 ZCode supplies models, thinking levels and [permission presets](https://zcode.z.ai/en/docs/safety-confirm).
 Plan mode is separate. Rovewire relays approval prompts and your answers.
-ZCode decides whether to run each tool. If you see only the current model,
-check which models are available in ZCode for that project.
+ZCode decides whether to run each tool. A new session can be ready before
+ZCode finishes loading the model list. Opening the picker joins the existing
+query. If only the current model appears, reopen the picker after startup
+and check the models available in ZCode for that project.
 
 If ZCode offers **compact**, use it to shorten the current context. The
 native action takes no extra instructions. When **goal** is available,

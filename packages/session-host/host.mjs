@@ -891,7 +891,16 @@ export class Host {
     }
     if (op === 'changes.summary' || op === 'changes.diff') return readChanges(this.#journal, s, x);
     if (['model.list','permission.list','mode.list','input.candidates'].includes(op)) {
-      const result = directory(this.install.agent, s, !!this.#pool.get(s.id)?.session, op, body);
+      const slot = this.#pool.get(s.id);
+      if (op === 'model.list' && !body.page && !run && slot?.session && slot.driver.waitForModels) {
+        await slot.driver.waitForModels(signal);
+        checkDeadline(signal);
+        if (this.#closing) fault('gateway_unavailable');
+        const grant = this.#workspace(peer, s.workspace, writable);
+        if (this.#pool.get(s.id) !== slot) fault('stale_revision');
+        return directory(this.install.agent, this.#session(s.id, grant.root), true, op, body);
+      }
+      const result = directory(this.install.agent, s, !!slot?.session, op, body);
       if (op === 'mode.list' && !sessionOperations['mode.select']?.enabled)
         for (const item of result.items) item.selectable = false;
       return result;

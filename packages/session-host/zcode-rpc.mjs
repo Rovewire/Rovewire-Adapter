@@ -112,6 +112,7 @@ export class ZCodeRpc {
   #onState;
   #deferred;
   #drain;
+  #picker;
 
   constructor({ command, args, env, cwd, signal }, onWire, onState) {
     if (!isAbsolute(command) || !isAbsolute(cwd)) throw failure('invalid_host_binary');
@@ -237,15 +238,23 @@ export class ZCodeRpc {
   // before reading the next frame. A late picker can still update the UI.
   async modelPicker(params, { signal, waitMs, onResult }) {
     if (signal?.aborted || waitMs <= 0) return;
+    const picker = this.#picker = this.call('session/resume', params, {optionalModelPicker:true, onResult});
+    const clear = () => { if (this.#picker === picker) this.#picker = undefined; };
+    picker.then(clear,clear);
+    return this.waitForModels({signal, waitMs});
+  }
+
+  // A directory opened immediately after session creation can join the
+  // original request. Leaving that directory never cancels the native read.
+  async waitForModels({signal, waitMs}) {
+    const picker = this.#picker;
+    if (!picker || signal?.aborted || waitMs <= 0) return;
     const waiting = Promise.withResolvers();
     const release = () => waiting.resolve();
     const timer = waitMs < rpcTimeoutMs ? setTimeout(release, waitMs).unref() : undefined;
     signal?.addEventListener('abort', release, { once: true });
     try {
-      await Promise.race([
-        this.call('session/resume', params, { optionalModelPicker: true, onResult }),
-        waiting.promise,
-      ]);
+      await Promise.race([picker, waiting.promise]);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', release);

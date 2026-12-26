@@ -237,6 +237,43 @@ test('paged discovery imports only exact workspace matches and replays them once
   assert.equal(r.native.prompts.length, 0);
 });
 
+test('an explicit model directory joins the pending picker without delaying state or permission reads', async t => {
+  const r = rig(t,'zcode','0.18.4');
+  const picker = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.native.initial.models = [config.models[0]];
+  r.host.connect = async options => ({...await connect(options), waitForModels:() => picker.promise});
+  const s = await r.create();
+  const first = await s.state();
+  const reading = s.call('model.list');
+  try {
+    assert.equal((await s.call('permission.list')).items.length,config.permissions.length);
+    assert.equal((await s.state()).model.revision,first.model.revision);
+    assert.equal(await Promise.race([reading, new Promise(resolve => setImmediate(resolve))]),undefined);
+    r.native.connections[0].onEvent({type:'config',config});
+  } finally { picker.resolve(); }
+  const {models} = await reading;
+  assert.deepEqual(models.map(m => m.model_id),['small','lab/large']);
+  assert.notEqual((await s.state()).model.revision,first.model.revision);
+  assert.equal(r.native.connections.length,1);
+});
+
+test('a withdrawn workspace cannot receive the late model directory', async t => {
+  const r = rig(t,'zcode','0.18.4');
+  const picker = Promise.withResolvers(), joined = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async options => ({...await connect(options), waitForModels:() => {
+    joined.resolve();
+    return picker.promise;
+  }});
+  const s = await r.create();
+  const reading = s.call('model.list',{}, {error:'grant_denied'});
+  await joined.promise;
+  try { await r.host.update({}); }
+  finally { picker.resolve(); }
+  await reading;
+});
+
 test('model, reasoning, permission and collaboration mode commit only native session choices', async t => {
   const r = rig(t);
   const s = await r.create();

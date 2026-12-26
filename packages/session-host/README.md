@@ -48,6 +48,9 @@ in-flight listing. It keeps at most one idle resumable session warm for a
 minute. A native process with an unanswered background question keeps its
 slot until the question closes or the session is released. An explicit
 release waits up to seven seconds for confirmation of process exit.
+A foreground Hermes launch stops a competing inventory. If it needs the
+last slot, it waits up to four seconds for a slot to become available
+within the remaining request budget. A scan cannot interrupt a cold replay.
 If the adapter reports `release_pending`, the slot stays reserved until
 the process exits. Reopening reads the native state again. A connection
 loss with an uncertain outcome never causes an automatic prompt or
@@ -73,7 +76,13 @@ session to load changed project settings.
 
 - Read the capabilities returned on open and refresh them from `state.read`.
   Some agents announce their first choices only after opening a session.
-  Read effort choices from the current model in `model.list`.
+  Read effort choices from the current model in `model.list`. A delayed
+  catalog can change the model revision even when the model ID stays the
+  same. Use the latest observed revision before submitting a selection.
+  ZCode allows one second for the optional picker during a normal open.
+  An explicit first-page list can wait up to three more seconds on the
+  original native request. Opening with a requested model still waits for
+  the choice within the session deadline.
 - `mode.list` and `mode.select` carry execution modes when the agent exposes
   them separately. Permission profiles use `permission.list` and
   `permission.select`. Keep opaque identifiers intact, including slashes.

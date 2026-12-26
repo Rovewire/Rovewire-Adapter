@@ -15,6 +15,7 @@ const receiptReserveMs = 5_000;
 // A normal open only needs the model observed in the conversation feed.
 // The validated picker can enrich that selection after the session is usable.
 const pickerGraceMs = 1_000;
+const directoryGraceMs = 3_000;
 const chunkSize = 512 * 1024;
 const emptyCatalog = () => ({ configOptions: [], slashCommands: [] });
 const validId = id => typeof id === 'string' && id.length > 0;
@@ -857,5 +858,6 @@ export async function connect(options) {
   return {
     version: typeof native.version === 'string' && /^\d+\.\d+\.\d+$/.test(native.version) ? native.version : 'v4',
     capabilities, list, open, rename, select, prompt, steer, close, exited: rpc.exited,
+    waitForModels:signal => rpc.waitForModels({signal, waitMs:directoryGraceMs}).catch(() => {}),
   };
 }
