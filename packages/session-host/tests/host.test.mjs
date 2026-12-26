@@ -1310,6 +1310,40 @@ test('a dispatched native create survives expiry but an additional model write d
   assert.equal(r.native.selections.length,0);
 });
 
+test('a failed open keeps its receipt while a stuck native process drains', async t => {
+  const r = rig(t);
+  const closing = Promise.withResolvers(), exit = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    const driver = await connect(options);
+    return {...driver, open:async () => { throw failure('authentication_required'); },
+      async close() {
+        closing.resolve();
+        await exit.promise;
+        await driver.close();
+        throw failure('unavailable');
+      }};
+  };
+  const opts = {request_id:randomUUID(), error:'authentication_required'};
+  const send = () => r.send('session.create', {profile:{}}, opts);
+  const opening = send();
+  await closing.promise;
+  try {
+    // Complete the microtasks for the request without releasing the child.
+    const yielded = new Promise(resolve => setImmediate(() => resolve('blocked')));
+    const result = await Promise.race([opening, yielded]);
+    assert.notEqual(result, 'blocked');
+    assert.deepEqual(await send(), result);
+    assert.equal(r.native.connections.length, 1);
+    assert.equal(r.host.processCount, 1);
+  } finally {
+    exit.resolve();
+    await r.native.connections[0].exited;
+    await opening.catch(() => {});
+  }
+  assert.equal(r.host.processCount, 0);
+});
+
 test('cancel while resuming ends the opening child without starting a prompt', {timeout:12000}, async t => {
   const r = rig(t);
   const opening = Promise.withResolvers();

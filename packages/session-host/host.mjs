@@ -457,7 +457,9 @@ export class Host {
       slot.session = s;
       return slot;
     } catch (err) {
-      await this.#pool.discard(slot);
+      // Retire the child now, but keep the slot reserved through exit.
+      // A slow or failed shutdown cannot change the native decision.
+      void this.#pool.discard(slot)?.catch(() => {});
       // Local validation or journal failure cannot undo a native child.
       if (created) fault('outcome_unknown');
       throw err;
