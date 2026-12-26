@@ -2,6 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {closeSync,copyFileSync,existsSync,lstatSync,mkdtempSync,openSync,readFileSync,readSync,readdirSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {sqlitePath} from '@rovewire-labs/common/journal';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
 
 const family=/\.(?:sqlite|db)(?:-(?:wal|shm|journal))?$/i;
@@ -37,7 +38,7 @@ export function inventory(home:string,allowed:readonly string[]){
 
 function schema(path:string){
   try{
-    const db=new DatabaseSync(path,{readOnly:true});
+    const db=new DatabaseSync(sqlitePath(path),{readOnly:true});
     try{
       db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
       const checks=db.prepare('PRAGMA quick_check').all();

@@ -1,10 +1,11 @@
 import {DatabaseSync} from 'node:sqlite';
+import {sqlitePath} from '@rovewire-labs/common/journal';
 import {alias,Rejection,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import type {Native} from './rpc.js';
 export class Journal{
   private readonly db;
   constructor(file:string){
-    this.db=new DatabaseSync(file);
+    this.db=new DatabaseSync(sqlitePath(file));
     this.db.exec('CREATE TABLE IF NOT EXISTS facts (id TEXT PRIMARY KEY,value TEXT NOT NULL)');
   }
   get(...keys:string[]):Native|undefined{

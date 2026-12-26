@@ -1,3 +1,4 @@
+import { isAbsolute, toNamespacedPath } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { budgets } from './live-window.js';
 import { alias, record, Rejection, row, type Row } from './session-exchange.js';
@@ -19,13 +20,20 @@ export type Session = {
 
 export type Decision = { digest: string; result: Row; workspace: string; binding?: string };
 
+// Windows SQLite can reject a long file name that node:fs just created.
+// Apply the native spelling only at the SQLite boundary, after validation.
+// Keep relative names and special SQLite targets such as :memory: unchanged.
+export function sqlitePath(file: string): string {
+  return isAbsolute(file) ? toNamespacedPath(file) : file;
+}
+
 // Persistence is separate from the native CLI's home. Nothing enumerates or edits
 // conversations outside this installation's own admitted turns.
 export class Journal {
   private readonly db: DatabaseSync;
 
   constructor(file: string) {
-    this.db = new DatabaseSync(file);
+    this.db = new DatabaseSync(sqlitePath(file));
     try {
       this.db.exec(`
         PRAGMA locking_mode = EXCLUSIVE;
