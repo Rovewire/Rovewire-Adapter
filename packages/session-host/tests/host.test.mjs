@@ -858,35 +858,147 @@ test('only one recoverable agent stays warm after switching idle sessions', asyn
   assert.equal(r.native.opens.at(-1).id, r.native.opens[0].id ?? [...r.native.sessions.keys()][0]);
 });
 
-test('a foreground Hermes launch stops a competing inventory before starting another runtime', async t => {
+test('a foreground Hermes launch stops a competing inventory before starting another runtime', {timeout:10000}, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
   const r = rig(t,'hermes','0.22.7+395.g36b29e8');
-  const entered = Promise.withResolvers();
+  const scan = await holdInventoryExit(r);
   const ordering = [];
+  scan.signal.addEventListener('abort', () => ordering.push('stop'), {once:true});
+  const connect = r.host.connect;
+  r.host.connect = options => {
+    ordering.push('launch');
+    return connect(options);
+  };
+  let session;
+  try {
+    session = await r.create();
+    assert.deepEqual(ordering,['stop','launch']);
+    assert.equal(r.host.processCount,2);
+  } finally { await scan.finish(); }
+  assert.equal(r.host.processCount,1);
+  assert.equal((await session.state()).occupancy,'managed_cooling');
+});
+
+for (const op of ['session.bind','session.resume']) {
+  test('a cold Hermes ' + op + ' excludes a new inventory through replay', async t => {
+    const r = rig(t,'hermes','0.22.7+395.g36b29e8');
+    r.native.capabilities.readOnlyReplay = true;
+    const s = await r.create();
+    await s.call('session.release');
+    await r.host.inventory();
+    const before = r.native.connections.length;
+    const connect = r.host.connect;
+    r.host.connect = async options => {
+      const driver = await connect(options);
+      return {...driver, open:async input => {
+        const loaded = await driver.open(input);
+        await assert.rejects(r.host.inventory(), {message:'session_busy'});
+        return loaded;
+      }};
+    };
+    if (op === 'session.bind') await r.bind(s.session);
+    else await s.call(op);
+    assert.equal(r.native.connections.length, before + 1);
+    assert.equal(r.native.opens.at(-1).replay, true);
+    assert.equal((await s.state()).occupancy, 'managed_cooling');
+  });
+}
+
+// Acknowledging cancellation and closing stdin do not prove process exit.
+async function holdInventoryExit(r) {
+  const entered = Promise.withResolvers(), stopped = Promise.withResolvers(), exit = Promise.withResolvers();
+  const connect = r.host.connect;
+  r.host.connect = async ({signal}) => ({
+    capabilities:{list:true}, close:stopped.resolve, exited:exit.promise,
+    list:() => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(failure('cancelled')), {once:true});
+      entered.resolve(signal);
+    }),
+  });
+  const scan = assert.rejects(r.host.inventory(), {code:'cancelled'});
+  const signal = await entered.promise;
+  r.host.connect = connect;
+  return {signal, stopped:stopped.promise, async finish() {
+    r.host.abortInventory();
+    exit.resolve();
+    await scan;
+  }};
+}
+
+test('Hermes resumes a closing session in its own slot while inventory exits', {timeout:10000}, async t => {
+  const r = rig(t,'hermes','0.22.7+395.g36b29e8');
+  const release = Promise.withResolvers();
   const connect = r.host.connect;
   r.host.connect = async options => {
-    if (options.cwd === r.root) ordering.push('launch');
     const driver = await connect(options);
-    return {...driver,list:() => new Promise((_, reject) => {
-      options.signal.addEventListener('abort', () => {
-        ordering.push('stop');
-        reject(failure('cancelled'));
-      },{once:true});
-      entered.resolve();
-    })};
+    return {...driver, async close() { await release.promise; await driver.close(); }};
   };
-  const scan = assert.rejects(r.host.inventory(),{code:'cancelled'});
-  await entered.promise;
+  const s = await r.create();
+  r.host.connect = connect;
+  const other = await r.create(); // Starts retiring the previous idle session.
+  await other.call('session.release');
+  const scan = await holdInventoryExit(r);
   try {
-    const session = await r.create();
-    assert.deepEqual(ordering,['stop','launch']);
-    await scan;
-    assert.equal(r.host.processCount,1);
-    assert.equal((await session.state()).occupancy,'managed_cooling');
+    const opening = s.call('session.resume');
+    await scan.stopped;
+    release.resolve();
+    await opening;
+    assert.equal(r.host.processCount, 2);
+    assert.equal(r.native.opens.length, 3);
   } finally {
-    r.host.abortInventory();
-    await scan;
+    release.resolve();
+    await scan.finish();
   }
 });
+
+test('Hermes waits for the last slot without disturbing an active session', {timeout:10000}, async t => {
+  const r = rig(t,'hermes','0.22.7+395.g36b29e8');
+  const s = await r.create();
+  const scan = await holdInventoryExit(r);
+  let turn, creating;
+  try {
+    ({turn} = await s.begin('keep running'));
+    creating = r.create();
+    await scan.stopped;
+    assert.equal(r.host.processCount, 2);
+    assert.equal(r.native.connections.length, 1);
+  } finally { await scan.finish(); }
+  await creating;
+  assert.equal(r.host.processCount, 2);
+  assert.equal(r.native.connections.length, 2);
+  assert.equal(turn.connection.signal.aborted, false);
+  turn.finish();
+  await s.settled();
+});
+
+for (const [cause, error] of [['abort','timeout'], ['deadline','timeout'],
+  ['exit timeout','backpressure'], ['shutdown','gateway_unavailable']]) {
+  test('Hermes inventory slot wait ends on ' + cause, {timeout:10000}, async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const r = rig(t,'hermes','0.22.7+395.g36b29e8');
+    const s = await r.create();
+    const scan = await holdInventoryExit(r);
+    const controller = new AbortController();
+    let closing;
+    try {
+      const deadlineMs = cause === 'deadline' ? performance.now() + 1000 : undefined;
+      const creating = r.send('session.create', {profile:{}}, {signal:controller.signal, deadlineMs, error});
+      await scan.stopped;
+      if (cause === 'abort') controller.abort();
+      else if (cause === 'shutdown') closing = r.restart();
+      else t.mock.timers.tick(cause === 'deadline' ? 1000 : 4000);
+      assert.equal((await creating).effect, 'none');
+      if (!closing) {
+        assert.equal(r.host.processCount, 2);
+        assert.equal((await s.state()).occupancy, 'managed_cooling');
+      }
+    } finally {
+      await scan.finish();
+      await closing;
+    }
+    assert.equal(r.native.connections.length, 1);
+  });
+}
 
 test('a native session listing shares the process budget with active sessions', async t => {
   const r = rig(t);

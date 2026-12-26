@@ -17,6 +17,8 @@ const validTitle = value => typeof value === 'string' && !!value.trim() && value
   !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
 const fault = (code, extra) => { throw new Rejection(code, extra); };
 const checkDeadline = signal => { if (signal?.aborted) fault('timeout'); };
+const inventorySlot = Symbol('inventory slot');
+const inventoryExitMs = 4_000; // Stdio escalates to SIGKILL after 3.5 seconds.
 const failures = new Set(['session_busy','unsupported_capability','unsupported_semantics',
   'model_unavailable','invalid_request','authentication_required','provider_denied','rate_limited',
   'outcome_unknown','execution_failed','backpressure','history_unavailable','not_found','external_locked','stale_revision',
@@ -47,6 +49,7 @@ export class Host {
     this.#pool = new SessionPool((slot, deadlineMs) => this.#connect(slot, deadlineMs), slot => {
       slot.pending?.interactions.close();
       this.#notify(slot.id);
+      if (this.#scanning) this.#notify(inventorySlot);
     }, idleMs);
     this.#flags = this.#journal.find('features', install.version) ?? {};
     if (!this.#acceptsImageBlocks) delete this.#flags.images;
@@ -219,6 +222,10 @@ export class Host {
     if (this.#scanning) return this.#scanning;
     const scan = async () => {
       if (this.#closing || this.#active.size || this.#creatingNative) fault('session_busy');
+      // A cold bind or resume holds its session lock through replay. A new
+      // Hermes listing could change the replay version underneath that load.
+      if (this.install.agent === 'hermes' && [...this.#locks].some(id => !this.#pool.get(id)?.session))
+        fault('session_busy');
       const features = await this.#pool.inventory(() => this.#inventory.scan(this.install.state, options =>
         this.connect({...this.#options(options.cwd), ...options}), this.#inventoryWorkspaces()));
       if (this.#closing) fault('gateway_unavailable');
@@ -227,7 +234,10 @@ export class Host {
       // Listing can outlive a directory change. Recheck before importing any rows.
       return this.#inventory.reconcile(this.#journal, this.#inventoryWorkspaces());
     };
-    this.#scanning = scan().finally(() => { this.#scanning = undefined; });
+    this.#scanning = scan().finally(() => {
+      this.#scanning = undefined;
+      this.#notify(inventorySlot);
+    });
     return this.#scanning;
   }
 
@@ -386,8 +396,20 @@ export class Host {
     // A Hermes listing imports the same Python runtime as an interactive
     // start. Stop that work before another cold launch. The pool still
     // owns the process and its slot until the actual exit is observed.
-    if (this.install.agent === 'hermes' && this.#scanning && !this.#pool.owns(s.id) && !signal?.aborted)
+    if (this.install.agent === 'hermes' && this.#scanning && !this.#pool.get(s.id) && !signal?.aborted) {
       this.abortInventory();
+      // acquire() already waits for a closing session's own reservation.
+      if (!this.#pool.owns(s.id) && this.#pool.full) {
+        const deadline = deadlineMs ?? Infinity;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) fault('timeout');
+        await this.#wait(inventorySlot, signal, Math.min(remaining, inventoryExitMs));
+        if (signal?.aborted) fault('cancelled');
+        if (this.#closing) fault('gateway_unavailable');
+        if (performance.now() >= deadline) fault('timeout');
+        if (this.#pool.full) fault(this.#scanning && remaining <= inventoryExitMs ? 'timeout' : 'backpressure');
+      }
+    }
     const slot = await this.#pool.acquire(s.id, s.root, signal, deadlineMs);
     if (slot.session) return slot;
     // Only this acquisition owns the opening process. A warm session must

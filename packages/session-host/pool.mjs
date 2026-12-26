@@ -18,6 +18,7 @@ export class SessionPool {
   }
 
   get size() { return this.#slots.size + Number(this.#listing); }
+  get full() { return this.size >= maxChildren; }
 
   async inventory(list) {
     if (this.#closed || this.#listing || this.size >= maxChildren) throw new Rejection('session_busy');
