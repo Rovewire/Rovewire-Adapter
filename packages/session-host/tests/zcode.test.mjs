@@ -6,7 +6,7 @@ import { TurnWindow } from '@rovewire-labs/common/live-window';
 import { Interactions } from '../interactions.mjs';
 import { connect } from '../zcode.mjs';
 import { configuration, configCommand, emitRows, interactionCommand, fileDiff, historyOf } from '../zcode-projection.mjs';
-import { Subscription, TopicFrames } from '../zcode-rpc.mjs';
+import { Subscription, TopicFrames, ZCodeRpc } from '../zcode-rpc.mjs';
 import { zcodeLoopbackConfig } from './zcode-loopback.mjs';
 
 const peer = fileURLToPath(new URL('./zcode-fixture.mjs', import.meta.url));
@@ -187,6 +187,43 @@ for (const [scenario, code] of [['unconfirmed', 'outcome_unknown'], ['stale', 's
     await instance.open();
     await assert.rejects(instance.select('permission', 'guarded'), { code });
     assert.equal(events.length, 0);
+  });
+}
+
+for (const requireModels of [false, true]) {
+  test('a slow 0.18 picker only holds opens that need a model selection: ' + requireModels, limit, async t => {
+    const {instance,events} = await driver(t,'catalog');
+    const requested = Promise.withResolvers(), resume = Promise.withResolvers(), delivered = Promise.withResolvers();
+    const call = ZCodeRpc.prototype.call;
+    t.mock.method(ZCodeRpc.prototype,'call', async function (method, ...args) {
+      if (method !== 'session/resume') return call.call(this,method,...args);
+      requested.resolve();
+      await resume.promise;
+      const result = await call.call(this,method,...args);
+      delivered.resolve();
+      return result;
+    });
+    t.mock.timers.enable({apis:['setTimeout']});
+    const opening = instance.open({requireModels});
+    try {
+      await requested.promise;
+      t.mock.timers.tick(1000);
+      const first = await Promise.race([opening,setImmediate()]);
+      if (requireModels) assert.equal(first,undefined);
+      else {
+        assert.equal(first?.config.model,'local/test');
+        assert.deepEqual(first.config.models.map(m => m.id),['local/test']);
+      }
+    } finally {
+      t.mock.timers.reset();
+      resume.resolve();
+      await delivered.promise;
+    }
+    const opened = await opening;
+    const config = requireModels ? opened.config : events.find(e => e.type === 'config')?.config;
+    assert.equal(config?.imageInput,true);
+    assert.equal(config?.models[1].id,'other/org/model');
+    assert.equal((await instance.select('model','other/org/model')).model,'other/org/model');
   });
 }
 

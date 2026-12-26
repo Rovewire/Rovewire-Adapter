@@ -382,7 +382,7 @@ export class Host {
       return this.#inventory.replayVersion(this.#journal, s.id);
   }
 
-  async #attach(s, {fork, initial, readOnly = false, signal, deadlineMs} = {}) {
+  async #attach(s, {fork, initial, requireModels, readOnly = false, signal, deadlineMs} = {}) {
     const slot = await this.#pool.acquire(s.id, s.root, signal, deadlineMs);
     if (slot.session) return slot;
     // Only this acquisition owns the opening process. A warm session must
@@ -404,7 +404,7 @@ export class Host {
       if (readOnly && !caps.readOnlyReplay) fault('history_unavailable');
       const creating = !!fork || !s.native;
       const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly,
-        ...(creating && {onDispatch}), signal, deadlineMs});
+        ...((initial || requireModels) && {requireModels:true}), ...(creating && {onDispatch}), signal, deadlineMs});
       created = creating;
       if (!creating && signal?.aborted) fault('cancelled');
       if (!identifier(opened.id) || s.native && opened.id !== s.native || opened.id === fork)
@@ -508,8 +508,8 @@ export class Host {
   async #select(x, s, context) {
     const {signal} = context;
     const agent = this.install.agent;
-    selection(agent, s, x);
-    const slot = await this.#attach(s, context);
+    const {kind} = selection(agent, s, x);
+    const slot = await this.#attach(s, {...context, requireModels:kind === 'model' || kind === 'reasoning'});
     try {
       checkDeadline(signal);
       const {kind, field, id} = selection(agent, s, x);

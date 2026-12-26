@@ -12,6 +12,9 @@ import {
 const clientMode = 'desktop-continuous';
 // Leave time for workspace verification, the durable receipt and framing.
 const receiptReserveMs = 5_000;
+// A normal open only needs the model observed in the conversation feed.
+// The validated picker can enrich that selection after the session is usable.
+const pickerGraceMs = 1_000;
 const chunkSize = 512 * 1024;
 const emptyCatalog = () => ({ configOptions: [], slashCommands: [] });
 const validId = id => typeof id === 'string' && id.length > 0;
@@ -324,7 +327,7 @@ export async function connect(options) {
     updateConfig();
   }
 
-  async function loadModelChoices(deadlineMs = Infinity, signal) {
+  async function loadModelChoices(deadlineMs = Infinity, signal, requireModels = false) {
     if (!native.sessionLifecycleWorkspace || catalog.configOptions.some(v =>
       v.id === 'model' && v.options?.length)) return;
     // 0.18.x omits models from workspace-config. On an already activated
@@ -332,8 +335,9 @@ export async function connect(options) {
     // and includes the model picker (session/read limits it to the current
     // entry). The conversation feed still owns the effective selection.
     try {
+      const remaining = deadlineMs - performance.now() - receiptReserveMs;
       await rpc.modelPicker({ sessionId, workspace }, {
-        waitMs: deadlineMs - performance.now() - receiptReserveMs, signal, onResult: applyModelChoices,
+        waitMs: requireModels ? remaining : Math.min(pickerGraceMs, remaining), signal, onResult: applyModelChoices,
       });
     } catch (error) {
       if (error.code === 'cancelled' || error.code === 'unavailable') throw error;
@@ -453,7 +457,8 @@ export async function connect(options) {
   }
 
   // An absolute performance.now() deadline also accounts for waits before spawn.
-  async function open({ id, replay = false, fork = false, readOnly, signal, onDispatch, deadlineMs = coldDeadlineMs } = {}) {
+  async function open({ id, replay = false, fork = false, readOnly, requireModels = false,
+    signal, onDispatch, deadlineMs = coldDeadlineMs } = {}) {
     if (signal?.aborted) throw failure('cancelled');
     if (closed) throw failure('unavailable');
     if (opening || sessionId || (fork && !id) || (id !== undefined && !validId(id))) {
@@ -502,11 +507,16 @@ export async function connect(options) {
         await attach(child);
       }
       await subscribe('workspace-config/' + cwd, catalogUpdate);
-      await loadModelChoices(deadlineMs, signal);
-      const history = replay ? historyOf(await replayRows()) : undefined;
+      const [, rows] = await Promise.all([
+        loadModelChoices(deadlineMs, signal, requireModels),
+        replay ? replayRows() : undefined,
+      ]);
+      const history = replay ? historyOf(rows) : undefined;
       return { id: sessionId, config: current, ...(replay && { history }) };
     } catch (error) {
-      await close();
+      // The pool owns this process until exited. Start teardown without
+      // consuming the remaining time for returning the original failure.
+      void close().catch(() => {});
       if (created) throw failure('outcome_unknown');
       throw error;
     } finally {
@@ -514,7 +524,7 @@ export async function connect(options) {
     }
   }
 
-  async function requireSession() {
+  async function requireSession(requireModels = false, signal) {
     if (closed || !sessionId || opening) throw failure('unavailable');
     if (readLocked) throw failure('unsupported_capability');
     if (!passive) return;
@@ -527,7 +537,7 @@ export async function connect(options) {
       passive = false;
       await attach(sessionId);
       await subscribe('workspace-config/' + cwd, catalogUpdate);
-      await loadModelChoices();
+      await loadModelChoices(Infinity, signal, requireModels);
     } catch (error) {
       await close();
       throw error;
@@ -564,7 +574,7 @@ export async function connect(options) {
   }
 
   async function select(kind, id, {signal} = {}) {
-    await requireSession();
+    await requireSession(kind === 'model' || kind === 'reasoning', signal);
     if (renaming || selecting) throw failure('session_busy');
     selecting = true;
     try { return await selectConfig(kind, id, signal); }
