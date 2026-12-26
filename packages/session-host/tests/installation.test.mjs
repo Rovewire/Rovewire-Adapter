@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
@@ -83,6 +83,30 @@ function imageHeader(subsystem = 3) {
 function manifest(root, pkg) {
   return write(join(root, 'package.json'), JSON.stringify(pkg));
 }
+
+test('an entry observed by the launcher is checked once without caching the next request', async t => {
+  const f = fixture(t);
+  const name = '@moonshot-ai/kimi-code';
+  const root = join(f.root, 'node_modules', name);
+  const entry = write(join(root, 'dist/main.mjs'), 'export {}');
+  const metadata = manifest(root, {name, version:'2.11.0', bin:{kimi:'./dist/main.mjs'}});
+  const installation = await f.resolve('kimi-code', 'npm', entry, root);
+  const native = t.mock.method(realpathSync, 'native');
+  const count = path => native.mock.calls.filter(call => call.arguments[0] === path).length;
+  const check = path => {
+    const real = realpathSync.native(path);
+    installation.verify({path, real, stat:statSync(real, {bigint:true})});
+  };
+  check(entry);
+  assert.equal(count(entry), 1);
+  assert.equal(count(metadata), 1);
+  assert.equal(count(process.execPath), 1);
+  check(metadata);
+  assert.equal(count(entry), 2);
+  writeFileSync(entry, 'export const replaced = true');
+  assert.throws(() => check(entry), invalid);
+  assert.throws(installation.verify, invalid);
+});
 
 for (const [agent, name, key, path, args, account] of [
   ['kimi-code', '@moonshot-ai/kimi-code', 'kimi', 'dist/main.mjs', ['acp'], 'KIMI_API_KEY'],

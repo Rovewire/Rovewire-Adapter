@@ -13,8 +13,11 @@ export async function startSessionHost(c, {home, token, table, verify, adapterVe
   verify();
   const native = await qualify({ agent, installation:c.installation, home, state });
   function recheck(scope) {
-    const checked = verify(scope);
-    native.verify();
+    // A UNC lookup can be expensive. Share the entry observation only
+    // within this synchronous check. Each layer keeps its own identity rules.
+    let entry;
+    const checked = verify(scope, value => { entry = value; });
+    native.verify(entry);
     return checked;
   }
   recheck();

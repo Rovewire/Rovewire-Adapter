@@ -40,13 +40,18 @@ function checkPaths(c, grants) {
   const pins = [];
   function pin(path, directory=true, checks=pins) {
     const root = native(path);
-    const stamp = current => {
-      const s = statSync(current,{bigint:true});
+    const stamp = (current, s) => {
       if (directory ? !s.isDirectory() : !s.isFile()) fail('invalid_request');
       return pathStamp(current,directory,s) ?? fail('invalid_request');
     };
-    const initial = stamp(root);
-    checks.push(() => { if (initial !== stamp(native(path))) fail('invalid_request'); });
+    const initial = stamp(root,statSync(root,{bigint:true}));
+    checks.push(observe => {
+      const real = native(path);
+      const stat = statSync(real,{bigint:true});
+      if (initial !== stamp(real,stat)) fail('invalid_request');
+      if (!directory && path === c.installation.entry_path && path === selectedPath(path))
+        observe?.({path,real,stat});
+    });
     return root;
   }
   const home = pin(homedir());
@@ -99,8 +104,8 @@ function checkPaths(c, grants) {
     for (const root of roots) separate(path,root);
     if (![...g.read,...g.write,...g.create].every(p=>/^[a-f0-9]{64}$/.test(p))) fail('invalid_request');
   }
-  return scope => {
-    for (const check of pins) check();
+  return (scope, observeEntry) => {
+    for (const check of pins) check(observeEntry);
     // The Gateway describes the host before every exchange. An unrelated
     // volume going offline must not break that probe or another project.
     if (scope===false || scope?.op==='host.describe') return;
@@ -302,7 +307,7 @@ async function openAdapter(config, instance_id) {
       !/^managed-[0-9]+-[a-z0-9]+$/.test(instance_id)) fail('invalid_request');
   let verify = checkPaths(config, config.workspaces);
   remember(config.workspaces);
-  const runtime = await start(config, instance_id, scope => verify(scope));
+  const runtime = await start(config, instance_id, (scope, observeEntry) => verify(scope, observeEntry));
   async function update(workspaces) {
     // An unplugged share must be revocable without touching it. Keep the
     // original launcher, profile, token and state identities pinned.

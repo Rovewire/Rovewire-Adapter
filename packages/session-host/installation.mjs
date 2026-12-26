@@ -117,8 +117,9 @@ function share(path) {
   return root.startsWith('\\\\') ? root.toLowerCase() : '';
 }
 
-function canonical(path) {
-  const real = local(ordinary(realpathSync.native(local(path, true))), true);
+function canonical(path, resolved) {
+  local(path, true);
+  const real = local(ordinary(resolved ?? realpathSync.native(path)), true);
   requireValid(share(path) === share(real));
   return real;
 }
@@ -127,8 +128,7 @@ function same(a, b) {
   return relative(a, b) === '';
 }
 
-function identity(file) {
-  const info = statSync(file, { bigint:true });
+function identity(file, info = statSync(file, { bigint:true })) {
   requireValid(info.isFile() && info.size > 0n && (windows || !(info.mode & 0o002n)));
   return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/');
 }
@@ -146,10 +146,12 @@ function selection() {
   function owned(root, name) {
     return file(join(root, name), join(canonical(root), name));
   }
-  function verify() {
+  function verify(entry) {
     try {
       for (const [path, { real, stamp }] of files) {
-        requireValid(same(canonical(path), real) && identity(real) === stamp);
+        const observed = entry?.path === path ? entry : undefined;
+        requireValid(same(canonical(path, observed?.real), real));
+        requireValid(identity(real, observed?.real === real ? observed.stat : undefined) === stamp);
       }
     } catch {
       throw new Rejection('invalid_host_binary');
