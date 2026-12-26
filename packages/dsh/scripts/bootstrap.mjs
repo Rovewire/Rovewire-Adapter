@@ -5,18 +5,34 @@ import { readFileSync, realpathSync, statSync, mkdirSync, mkdtempSync, writeFile
 import { dirname, join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
+const requiredServices = ['workspaceRegistry', 'sessionQuery', 'sessionController'];
+
+// The packaged runtime and the kernel must be a qualified pair. The CLI's
+// broader engines range alone cannot establish native PTY compatibility.
+export function kernelProfile(pkg, runtime) {
+  const rc5 = pkg.version === '0.3.0-rc.5';
+  const supported = rc5
+    ? runtime.versions.node === '24.24.0' && pkg.engines?.node === '^24.22.3 || >=26.13.1'
+    : pkg.version === '0.2.2-rc.5' && ['24.17.0', '24.22.1', '24.24.0'].includes(runtime.versions.node);
+  if (pkg.name !== '@deepseek-ai/dsh' || !supported || runtime.versions.modules !== '137' ||
+      runtime.arch !== 'x64' || runtime.platform !== 'win32') throw Error('incompatible_kernel');
+  return {
+    inject: rc5 ? [...requiredServices, 'modelController'] : [...requiredServices],
+    catalog: rc5 ? ctx => ctx.modelController.catalog() : ctx => ctx.sessionController.modelCatalog(),
+  };
+}
+
 function check(entry) {
   const bin=realpathSync.native(entry);
   const root=dirname(dirname(bin));
   const anchor=join(root,'package.json');
   const pkg=JSON.parse(readFileSync(anchor,'utf8'));
-  if(pkg.name!=='@deepseek-ai/dsh'||pkg.version!=='0.2.2-rc.5'||
-     bin!==join(root,'lib','bin.js')||!['24.17.0','24.22.1'].includes(process.versions.node)||
-     process.versions.modules!=='137'||process.arch!=='x64'||process.platform!=='win32')throw Error('incompatible_kernel');
+  if(bin!==join(root,'lib','bin.js')) throw Error('incompatible_kernel');
+  const kernel=kernelProfile(pkg,process);
   const require=createRequire(anchor);
   const pty=dirname(require.resolve('node-pty/package.json'));
   require(join(pty,'prebuilds/win32-x64/conpty.node'));
-  return {root,anchor,require,version:pkg.version};
+  return {root,anchor,require,version:pkg.version,kernel};
 }
 
 function workspaceSnapshot(grants) {
@@ -34,7 +50,7 @@ function workspaceSnapshot(grants) {
 
 // The harness accepts an application-owned profile independently of DSH_HOME.
 async function worker(c) {
-  const {root,anchor,require,version}=check(c.installation.entry_path);
+  const {root,anchor,require,version,kernel}=check(c.installation.entry_path);
   const boot=await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')).href);
   const {runProfile}=await import(pathToFileURL(join(root,'lib/profile-boot.js')).href);
   const base=mkdtempSync(join(c.state_dir,'profile-'));
@@ -48,14 +64,15 @@ async function worker(c) {
   write(join(plugin,'package.json'),{name:'rovewire-host',version:'0.0.1',private:true,type:'module',
     exports:{'.':'./host.mjs','./package.json':'./package.json'},dsh:{bundle:{patch:'./cordis.patch.yml'}}});
   write(join(plugin,'cordis.patch.yml'),'- insert:\n    - id: rovewire-host\n      name: rovewire-host\n');
-  const source='export {inject,apply} from '+JSON.stringify(import.meta.url)+';\n';
+  const source='export {apply} from '+JSON.stringify(import.meta.url)+';\n'+
+    'export const inject='+JSON.stringify(kernel.inject)+';\n';
   const module=join(plugin,'host.mjs');
   write(module,source);
   if(realpathSync.native(module)!==module||readFileSync(module,'utf8')!==source)throw Error('invalid_request');
   const profile=boot.loadProfile('dsh',name,anchor,base);
   let resolve;
   const ready=new Promise(r=>{resolve=r});
-  current={c,version,resolve,tracked:new Set()};
+  current={c,version,kernel,resolve,tracked:new Set()};
   // The parent can disappear during cold boot, before Cordis reports ready.
   const abortBoot=()=>process.exit(1);
   process.once('disconnect',abortBoot);
@@ -90,18 +107,18 @@ async function worker(c) {
   process.send({version,port});
 }
 let current;
-export const inject=['workspaceRegistry','sessionQuery','sessionController'];
 export async function apply(ctx){
-  const {c,version,resolve}=current;
+  const {c,version,kernel,resolve}=current;
   const {apply:install}=await import('./dist/dsh-host.js');
-  const catalog=await ctx.sessionController.modelCatalog();
+  const localCatalog=()=>kernel.catalog(ctx);
+  const catalog=await localCatalog();
   if(!catalog.routableProviders?.length){
     process.send({error:'credentials_required'});
     throw Error('credentials_required');
   }
   current.registry=ctx.workspaceRegistry;
   current.controller=ctx.sessionController;
-  current.config={track:id=>current.tracked.add(id),hostRef:c.host_ref,version,tokenFile:c.token_file,port:c.listen.port,grants:workspaceSnapshot(c.workspaces),ready:resolve};
+  current.config={track:id=>current.tracked.add(id),hostRef:c.host_ref,version,localCatalog,tokenFile:c.token_file,port:c.listen.port,grants:workspaceSnapshot(c.workspaces),ready:resolve};
   await install(ctx,current.config);
 }
 if(process.argv[2]==='--worker'){

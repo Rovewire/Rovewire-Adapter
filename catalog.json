@@ -70,8 +70,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.1.26.1225.1/dsh-windows-x64-v0.0.1.26.1225.1.zip",
-          "size_bytes": 832170,
-          "sha256": "dca7ebb841cfbdd23d320bbf67e1e47e5be2c3e612715fbbc0780b723a77a8c1"
+          "size_bytes": 832989,
+          "sha256": "79dc76a08bce2a964595713e0d6f7969892d426b5885b1d9a34fbcf5e0f4fc56"
         }
       ]
     },
