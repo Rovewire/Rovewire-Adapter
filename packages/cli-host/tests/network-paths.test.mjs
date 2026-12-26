@@ -20,8 +20,13 @@ test('the selected CLI and project can use shares while state and authentication
     exe, host: 'test', home: 'C:\\profile', state: 'D:\\state', port: 0, token_file: 'D:\\state\\token',
     workspaces: { sample: { root, read: ['a'.repeat(64)], write: [], create: [] } },
   };
-  t.mock.property(process, 'platform', 'win32');
-  t.mock.property(process, 'env', { SystemRoot: 'C:\\Windows', CLAUDE_CONFIG_DIR: 'C:\\profile\\.claude' });
+  const { platform, env } = process;
+  t.after(() => {
+    Object.defineProperty(process, 'platform', { value: platform });
+    process.env = env;
+  });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  process.env = { SystemRoot: 'C:\\Windows', CLAUDE_CONFIG_DIR: 'C:\\profile\\.claude' };
   const { qualify } = await load('installation');
   for (const key of ['isAbsolute', 'relative', 'join', 'basename']) t.mock.method(path, key, path.win32[key]);
   const lookups = [];
@@ -75,7 +80,9 @@ test('Claude transcripts and Antigravity lists resolve only explicitly granted s
   const sessions = ['\\\\?\\UNC\\NAS\\work\\SAMPLE', root + '\\child', '\\\\other\\work\\sample']
     .map((cwd, i) => ({ cwd, sessionId: '00000000-0000-0000-0000-00000000000' + i }));
   const lookups = [];
-  t.mock.property(process, 'platform', 'win32');
+  const platform = process.platform;
+  t.after(() => { Object.defineProperty(process, 'platform', { value: platform }); });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
   t.mock.method(fs.realpathSync, 'native', file => { lookups.push(file); return file; });
   t.mock.method(fs, 'statSync', () => ({ isDirectory: () => true, dev: 1n, ino: 2n, size: 200 }));
   t.mock.method(fs, 'existsSync', () => true);

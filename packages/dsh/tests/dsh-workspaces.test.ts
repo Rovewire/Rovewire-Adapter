@@ -13,7 +13,9 @@ test('DSH registry aliases and observed cwd use the same exact network grants', 
     { id: 'unknown', path: '\\\\other\\team\\repo', sessionIds: [] },
   ];
   const visits: string[] = [];
-  t.mock.property(process, 'platform', 'win32');
+  const platform = process.platform;
+  t.after(() => { Object.defineProperty(process, 'platform', { value: platform }); });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
   t.mock.method(fs.realpathSync, 'native', (input: string) => { visits.push(input); return input; });
   t.mock.method(fs, 'statSync', () => ({ isDirectory: () => true, dev: 1n, ino: 2n }));
   syncBuiltinESMExports();

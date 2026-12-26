@@ -14,8 +14,13 @@ test('Pi checks an explicitly selected share package without scanning network di
   const visits: string[] = [];
   const pkg = { name: '@earendil-works/pi-coding-agent', version: '1.8.0', bin: { pi: 'dist/bundle/cli.js' } };
   let redirect = false;
-  t.mock.property(process, 'platform', 'win32');
-  t.mock.property(process, 'env', { APPDATA: root });
+  const { platform, env } = process;
+  t.after(() => {
+    Object.defineProperty(process, 'platform', { value: platform });
+    process.env = env;
+  });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  process.env = { APPDATA: root };
   for (const key of ['dirname', 'basename', 'join', 'resolve'] as const) {
     t.mock.method(path, key, path.win32[key]);
   }
@@ -60,7 +65,9 @@ test('Pi checks an explicitly selected share package without scanning network di
 test('Pi session headers require an exact SMB grant before resolving the directory', t => {
   const root = '\\\\nas\\project\\one';
   const visits: string[] = [];
-  t.mock.property(process, 'platform', 'win32');
+  const platform = process.platform;
+  t.after(() => { Object.defineProperty(process, 'platform', { value: platform }); });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
   t.mock.method(fs.realpathSync, 'native', (file: string) => { visits.push(file); return file; });
   const components: string[] = [];
   t.mock.method(fs, 'lstatSync', (file: string) => {

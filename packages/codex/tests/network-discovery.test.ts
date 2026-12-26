@@ -8,8 +8,13 @@ import {samePath} from '../src/catalog.js';
 test('only explicitly selected, signed, stable Windows kernels can come from a share',async t=>{
   const folder='\\\\nas\\tools\\openai';
   const exe=folder+'\\codex.exe';
-  t.mock.property(process,'platform','win32');
-  t.mock.property(process,'env',{SystemRoot:'C:\\Windows',APPDATA:folder});
+  const { platform, env } = process;
+  t.after(() => {
+    Object.defineProperty(process, 'platform', { value: platform });
+    process.env = env;
+  });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  process.env = {SystemRoot:'C:\\Windows',APPDATA:folder};
   // Discovery captures the platform at module initialization.
   const {discover,installations}:typeof import('../src/discovery.js')=
     await import(new URL('../src/discovery.js?windows',import.meta.url).href);
@@ -68,7 +73,9 @@ test('only explicitly selected, signed, stable Windows kernels can come from a s
 test('Codex only resolves the exact granted project and recognizes WSL aliases',t=>{
   const root='\\\\nas\\team\\repo';
   const paths:string[]=[];
-  t.mock.property(process,'platform','win32');
+  const platform = process.platform;
+  t.after(() => { Object.defineProperty(process, 'platform', { value: platform }); });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
   t.mock.method(fs.realpathSync,'native',(path:string)=>{paths.push(path);return path});
   t.mock.method(fs,'statSync',()=>({isDirectory:()=>true,dev:1n,ino:2n}));
   syncBuiltinESMExports();
