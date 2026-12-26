@@ -158,6 +158,21 @@ test('native mode selection preserves pre-tool text when result covers only the 
   assert.equal(result.text, 'before done!')
 })
 
+for (const [scenario, expected] of [
+  ['multi-overlap', 'OK\nOK\nOK'],
+  ['multi-cumulative', 'OK\nOK'],
+  ['multi-unconfirmed', 'OK\nOK'],
+  ['multi-missing-ids', 'OK\nOK'],
+]) {
+  test('repeated prefix after a tool: ' + scenario, async t => {
+    intercept(t, scenario)
+    const deltas = []
+    const result = await runTurn({ ...turn, onText: delta => deltas.push(delta) })
+    assert.equal(deltas.join(''), expected)
+    assert.equal(result.text, expected)
+  })
+}
+
 test('a different native permission mode cannot silently satisfy selection', async t => {
   intercept(t, 'normal')
   await assert.rejects(runTurn({ ...turn, permissionMode:'plan' }), { code:'outcome_unknown' })

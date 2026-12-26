@@ -38,6 +38,22 @@ switch (scenario) {
     out(delta('done'))
     finish('done!')
     break
+  case 'multi-overlap':
+  case 'multi-cumulative':
+  case 'multi-missing-ids':
+  case 'multi-unconfirmed': {
+    const snapshot = (id, text) => ({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } })
+    out(delta('OK\n'))
+    out({ type: 'stream_event', event: { type: 'message_start', message: scenario === 'multi-missing-ids' ? {} : { id: 'last' } } })
+    out(delta('OK'))
+    if (scenario === 'multi-overlap') out(snapshot('last', 'OK\nOK'))
+    if (scenario === 'multi-missing-ids') out(snapshot(undefined, 'OK\nOK'))
+    if (scenario === 'multi-cumulative') out(snapshot('last', 'OK'))
+    if (scenario === 'multi-unconfirmed') out(snapshot('earlier', 'OK\nOK'))
+    out({ ...snapshot('child', 'OK\nOK'), parent_tool_use_id: 'tool' })
+    finish('OK\nOK')
+    break
+  }
   case 'invalidate':
   case 'normal':
     out({ ...delta('hidden'), parent_tool_use_id: 'child' })

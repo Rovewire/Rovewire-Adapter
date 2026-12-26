@@ -61,6 +61,7 @@ function transcript({ conversationId: resume, permissionMode, onPermissionMode, 
   let text = ''
   let bytes = 0
   let messageStart = 0
+  let messageId, lastSnapshot
   function append(delta) {
     if (typeof delta !== 'string' || (bytes += Buffer.byteLength(delta)) > maxText) {
       throw failure('outcome_unknown')
@@ -101,16 +102,27 @@ function transcript({ conversationId: resume, permissionMode, onPermissionMode, 
       if (!conversationId) throw failure('outcome_unknown')
       if (message.type === 'stream_event' && !message.parent_tool_use_id) {
         const event = message.event
-        if (event?.type === 'message_start') messageStart = text.length
+        if (event?.type === 'message_start') {
+          messageStart = text.length
+          messageId = event.message?.id
+          lastSnapshot = undefined
+        }
         if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta') append(event.delta.text)
+      }
+      if (message.type === 'assistant' && !message.parent_tool_use_id && messageStart > 0) {
+        const { id, content } = message.message ?? {}
+        lastSnapshot = !message.error && typeof id === 'string' && id.length > 0 &&
+          id === messageId && Array.isArray(content) &&
+          content.length === 1 && content[0]?.type === 'text' ? content[0].text : undefined
       }
       if (message.type === 'result') {
         const final = message.result
-        // After a tool, result can contain only the final assistant message.
-        const prefix = typeof final === 'string' && final.startsWith(text) ? text : text.slice(messageStart)
-        if (message.is_error !== false || typeof final !== 'string' || !final.startsWith(prefix)) {
-          throw failure('outcome_unknown')
-        }
+        if (message.is_error !== false || typeof final !== 'string') throw failure('outcome_unknown')
+        // Both prefixes can match after a tool. Only an exact snapshot breaks the tie.
+        const last = text.slice(messageStart)
+        const matchesLast = lastSnapshot === final && final.startsWith(last)
+        const prefix = !matchesLast && final.startsWith(text) ? text : last
+        if (!final.startsWith(prefix)) throw failure('outcome_unknown')
         onResult()
         append(final.slice(prefix.length))
         const usage = tokenCounts(message.usage)
