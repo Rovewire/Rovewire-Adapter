@@ -468,7 +468,12 @@ function parseVersion(agent, stdout) {
   return version(output);
 }
 
-async function isolatedRun(command, args, state, env) {
+// Allow a cold CLI to initialize while leaving room in the 60 s owner
+// registration deadline for the rest of startup, including a second probe.
+const probeLimitMs = 20_000;
+
+async function isolatedRun(command, args, state, env, timeout) {
+  requireValid(Number.isInteger(timeout) && timeout > 0 && timeout <= probeLimitMs);
   const scratch = privateTempDirectory(join(canonical(state), 'qualification-'));
   try {
     // No workspace, account, inherited JS hooks, agent endpoints, or tools
@@ -483,7 +488,7 @@ async function isolatedRun(command, args, state, env) {
     };
     const { stdout } = await run(command, args, {
       cwd:scratch, env:isolated, encoding:'utf8', windowsHide:true, shell:false,
-      timeout:8000, killSignal:'SIGKILL', maxBuffer:8192,
+      timeout, killSignal:'SIGKILL', maxBuffer:8192,
     });
     return stdout;
   } finally {
@@ -492,7 +497,7 @@ async function isolatedRun(command, args, state, env) {
 }
 
 /** Revalidate the exact installation selected by the desktop, without PATH search. */
-export async function qualify({ agent, installation, home, state, env = process.env }) {
+export async function qualify({ agent, installation, home, state, env = process.env, probeTimeoutMs = probeLimitMs }) {
   try {
     requireValid(typeof agent === 'string' && Object.hasOwn(agents, agent));
     const { kind, entry_path:entry, package_root:root } = installation;
@@ -514,20 +519,24 @@ export async function qualify({ agent, installation, home, state, env = process.
     if (selected.js) files.file(process.execPath, canonical(process.execPath));
     const command = selected.js ? process.execPath : selected.file;
     const prefix = selected.js ? [selected.file] : [];
+    const probe = args => isolatedRun(command, args, state, env, probeTimeoutMs);
     if (selected.sqlite || !selected.version) files.verify();
     if (selected.sqlite) {
       const args = ['--input-type=commonjs', '--eval', sqliteCheck, '--', selected.file, selected.sqlite];
-      requireValid(await isolatedRun(command, args, state, env) === 'ok');
+      requireValid(await probe(args) === 'ok');
     }
     const found = selected.version ??
-      parseVersion(agent, await isolatedRun(command, [...prefix, '--version'], state, env));
+      parseVersion(agent, await probe([...prefix, '--version']));
     if (selected.expected) requireValid(selected.expected === found);
     files.verify();
     return {
       agent, version:found, command, args:[...prefix, ...(agents[agent].args ?? ['acp'])],
       env:environment(agent, selected.file, home, env), verify:files.verify,
     };
-  } catch {
+  } catch (error) {
+    // execFile kills a child on timeout. Excessive output is a failed
+    // qualification even on platforms that also report the process as killed.
+    if (error?.killed && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Rejection('timeout');
     // Paths, package text and the diagnostic streams are local-only.
     throw new Rejection('invalid_host_binary');
   }

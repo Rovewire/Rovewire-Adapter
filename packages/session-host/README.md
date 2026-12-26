@@ -28,6 +28,14 @@ revalidates the selected paths and runs native executables directly.
 For supported JavaScript entries it uses the same runtime that launched
 the adapter. No package installation occurs at connection time.
 
+Registration may run an isolated version or SQLite check, with up to
+20 seconds per check. A timed-out probe reports `timeout`. A missing or
+mismatched installation, malformed output or a failed check reports
+`invalid_host_binary`. Check the selected CLI before reinstalling it.
+For a cold ACP session, initialization shares the original session deadline
+and leaves five seconds for shutdown and a reply. A login challenge is
+reported separately as `authentication_required`.
+
 A native process starts when a session needs it or the user requests history
 discovery. Each adapter allows up to two native processes, including an
 in-flight listing. It keeps at most one idle resumable session warm for a

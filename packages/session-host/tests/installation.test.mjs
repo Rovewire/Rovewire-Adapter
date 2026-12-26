@@ -473,11 +473,20 @@ test('Hermes checkout-local launcher requires one unambiguous project and pins i
   await assert.rejects(resolve(), invalid);
 });
 
-test('ZCode desktop checks bundle identity and probes only its version in disposable state', async t => {
+function zcodeBundle(t) {
   const f = fixture(t);
   const root = join(f.root, 'ZCode');
   const dir = join(root, 'resources/glm');
   if (windows) write(join(root, 'ZCode.exe'), imageHeader(2));
+  const meta = {
+    runtime:'electron-node', platform:process.platform + '-' + process.arch,
+    entry:'zcode.cjs', source:'apps/zcode-cli/packages/cli/dist/zcode.cjs',
+  };
+  return {f, root, dir, meta};
+}
+
+test('ZCode desktop checks bundle identity and probes only its version in disposable state', async t => {
+  const {f, root, dir, meta} = zcodeBundle(t);
   const entry = write(join(dir, 'zcode.cjs'), [
     'const { env, argv } = process;',
     'if (argv.length !== 3 || argv[2] !== "--version") process.exit(10);',
@@ -487,10 +496,6 @@ test('ZCode desktop checks bundle identity and probes only its version in dispos
     'console.log("0.18.4");',
   ].join('\n'));
   f.env.ZCODE_HOME = join(f.home, '.zcode');
-  const meta = {
-    runtime:'electron-node', platform:process.platform + '-' + process.arch,
-    entry:'zcode.cjs', source:'apps/zcode-cli/packages/cli/dist/zcode.cjs',
-  };
   const path = join(dir, '.node-bundle-meta.json');
   const resolve = () => f.resolve('zcode', 'managed_package', entry, root);
   for (const change of [{ entry:'other.cjs' }, { runtime:'shell' }, { platform:'other' }]) {
@@ -518,6 +523,20 @@ test('ZCode desktop checks bundle identity and probes only its version in dispos
     });
     assert.deepEqual(readdirSync(f.state), []);
   }
+});
+
+test('a stalled version probe times out without diagnosing a broken installation', async t => {
+  const {f, root, dir, meta} = zcodeBundle(t);
+  write(join(dir, '.node-bundle-meta.json'), JSON.stringify(meta));
+  const entry = write(join(dir, 'zcode.cjs'), 'process.stderr.write("private"); process.stdin.resume();');
+  const installation = {kind:'managed_package', entry_path:entry, package_root:root};
+  await assert.rejects(qualify({agent:'zcode', installation, home:f.home, state:f.state,
+    env:f.env, probeTimeoutMs:1}), error => {
+    assert.equal(error.message, 'timeout');
+    assert.doesNotMatch(JSON.stringify(error), /private|zcode\.cjs|installation test/);
+    return true;
+  });
+  assert.deepEqual(readdirSync(f.state), []);
 });
 
 test('PATH wrappers, generic aliases and renamed scripts cannot launch as native agents', async t => {
