@@ -383,6 +383,11 @@ export class Host {
   }
 
   async #attach(s, {fork, initial, requireModels, readOnly = false, signal, deadlineMs} = {}) {
+    // A Hermes listing imports the same Python runtime as an interactive
+    // start. Stop that work before another cold launch. The pool still
+    // owns the process and its slot until the actual exit is observed.
+    if (this.install.agent === 'hermes' && this.#scanning && !this.#pool.owns(s.id) && !signal?.aborted)
+      this.abortInventory();
     const slot = await this.#pool.acquire(s.id, s.root, signal, deadlineMs);
     if (slot.session) return slot;
     // Only this acquisition owns the opening process. A warm session must

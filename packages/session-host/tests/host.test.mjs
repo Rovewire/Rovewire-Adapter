@@ -858,6 +858,36 @@ test('only one recoverable agent stays warm after switching idle sessions', asyn
   assert.equal(r.native.opens.at(-1).id, r.native.opens[0].id ?? [...r.native.sessions.keys()][0]);
 });
 
+test('a foreground Hermes launch stops a competing inventory before starting another runtime', async t => {
+  const r = rig(t,'hermes','0.22.7+395.g36b29e8');
+  const entered = Promise.withResolvers();
+  const ordering = [];
+  const connect = r.host.connect;
+  r.host.connect = async options => {
+    if (options.cwd === r.root) ordering.push('launch');
+    const driver = await connect(options);
+    return {...driver,list:() => new Promise((_, reject) => {
+      options.signal.addEventListener('abort', () => {
+        ordering.push('stop');
+        reject(failure('cancelled'));
+      },{once:true});
+      entered.resolve();
+    })};
+  };
+  const scan = assert.rejects(r.host.inventory(),{code:'cancelled'});
+  await entered.promise;
+  try {
+    const session = await r.create();
+    assert.deepEqual(ordering,['stop','launch']);
+    await scan;
+    assert.equal(r.host.processCount,1);
+    assert.equal((await session.state()).occupancy,'managed_cooling');
+  } finally {
+    r.host.abortInventory();
+    await scan;
+  }
+});
+
 test('a native session listing shares the process budget with active sessions', async t => {
   const r = rig(t);
   const entered = Promise.withResolvers(), ready = Promise.withResolvers();
