@@ -54,6 +54,118 @@ function fixture(t) {
     bind:(native_handle, mode) => call('session.bind', {native_handle, mode})};
 }
 
+function scanDeadline(t) {
+  let deadline;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    assert.equal(ms, 40_000);
+    deadline = new AbortController();
+    return deadline.signal;
+  });
+  return () => deadline.abort(new DOMException('Scan timed out', 'TimeoutError'));
+}
+
+test('the read deadline cannot discard completed pages or release a live driver during shutdown', async t => {
+  const r = fixture(t);
+  const host = r.start();
+  const expire = scanDeadline(t);
+  const closing = Promise.withResolvers();
+  const remove = t.mock.method(fs, 'rm');
+  for (const id of ['first', 'last']) r.native.sessions.set(id, entry(r.root, id));
+  host.connect = async options => ({...await r.native.connect(options), close:closing.resolve});
+  const listing = host.inventory();
+  await closing.promise;
+  const [connection] = r.native.connections;
+  try {
+    expire();
+    await assert.rejects(host.update({}), /session_busy/);
+    assert.equal(connection.signal.aborted, false);
+    assert.equal(host.processCount, 1);
+    assert.equal(remove.mock.callCount(), 0);
+  } finally {
+    connection.disconnect();
+    await listing;
+  }
+  assert.equal(host.processCount, 0);
+  assert.equal(remove.mock.callCount(), 1);
+  assert.deepEqual((await r.catalog()).map(s => s.title).sort(), ['first', 'last']);
+});
+
+test('directory cleanup ignores the read deadline but still honors an explicit abort', async t => {
+  const {root, journal, inventory, scan} = fixture(t);
+  await scan(() => ({items:[entry(root, 'keep')]}));
+  const expire = scanDeadline(t);
+  const rm = fs.rm;
+  let cancel = false;
+  t.mock.method(fs, 'rm', (...args) => {
+    if (cancel) inventory.abort();
+    else expire();
+    return rm(...args);
+  });
+  await scan(() => ({items:[entry(root, 'seen')], partial:true}));
+  const before = [...journal.sessions(root)];
+  assert.deepEqual(before.filter(s => !s.inventoryMissing).map(s => s.native).sort(), ['keep', 'seen']);
+  cancel = true;
+  await assert.rejects(scan(() => ({items:[entry(root, 'stale')]})), /host_unavailable/);
+  inventory.reconcile(journal, {project:grant(root)});
+  assert.deepEqual([...journal.sessions(root)], before);
+});
+
+test('a completed list can retire placeholders only for grants still present at reconciliation', async t => {
+  const {root, journal, inventory, scan} = fixture(t);
+  await scan(() => ({items:[entry(root, 'keep')]}));
+  const [original] = journal.sessions(root);
+  const expire = scanDeadline(t);
+  const workspaces = {project:grant(root)};
+  await scan(() => ({items:[]}), workspaces, () => {
+    expire();
+    delete workspaces.project;
+  });
+  inventory.reconcile(journal, {project:grant(root)});
+  assert.deepEqual(journal.session(original.id, root), original);
+  await scan(() => ({items:[]}), undefined, expire);
+  assert.equal(journal.session(original.id, root).inventoryMissing, true);
+});
+
+test('a timeout during connection or either page rejects late results without changing the journal', async t => {
+  const {state, root, journal, inventory, scan} = fixture(t);
+  await scan(() => ({items:[entry(root, 'keep')]}));
+  const before = [...journal.sessions(root)];
+  const grants = {project:grant(root)};
+  const expire = scanDeadline(t);
+  for (const [phase, expected] of [['connect', []], ['first', ['first']], ['last', ['first', 'last']]]) {
+    const pages = [];
+    let signal;
+    await assert.rejects(inventory.scan(state, async options => {
+      signal = options.signal;
+      if (phase === 'connect') expire();
+      return {
+        capabilities:{list:true}, close() {},
+        list({cursor}) {
+          const page = cursor ?? 'first';
+          pages.push(page);
+          if (phase === page) expire();
+          return {items:[entry(root, page)], next:cursor ? undefined : 'last'};
+        },
+      };
+    }, grants), /host_unavailable/);
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(pages, expected);
+    inventory.reconcile(journal, grants);
+    assert.deepEqual([...journal.sessions(root)], before);
+  }
+});
+
+test('cleanup preserves the first failure and still reports a failed close after a successful list', async t => {
+  const {scan} = fixture(t);
+  const expire = scanDeadline(t);
+  const remove = t.mock.method(fs, 'rm', async () => { throw new Error('remove failed'); });
+  const close = () => { expire(); throw new Error('close failed'); };
+  await assert.rejects(scan(() => { throw new Error('list failed'); }, undefined, close), /list failed/);
+  await assert.rejects(scan(() => ({items:[]}), undefined, close), /close failed/);
+  await assert.rejects(scan(() => ({items:[]})), /remove failed/);
+  assert.equal(remove.mock.callCount(), 3);
+});
+
 test('a locked inventory directory is retired after the successful list is committed', async t => {
   const {root, scan, journal} = fixture(t);
   t.mock.timers.enable({apis:['setTimeout']});

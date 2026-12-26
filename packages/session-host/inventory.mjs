@@ -34,20 +34,26 @@ export class Inventory {
     // Keep the native CLI out of the journal and away from project-local
     // bootstrap code. A global session list does not require a project.
     const {path:cwd, dispose} = probeDirectory(join(state, 'inventory-'));
-    this.#controller = new AbortController();
-    const signal = AbortSignal.any([this.#controller.signal, AbortSignal.timeout(40000)]);
+    const controller = new AbortController();
+    this.#controller = controller;
+    const {signal} = controller;
+    const deadline = AbortSignal.timeout(40_000);
+    const expire = () => controller.abort(deadline.reason);
+    deadline.addEventListener('abort', expire, {once:true});
+    const failures = [];
     let driver;
     const entries = new Map();
     let complete = false;
     try {
       driver = await connect({cwd, signal, onEvent:() => {}, request:async () => null});
+      if (signal.aborted) throw new Rejection('host_unavailable');
       if (driver.capabilities.list) {
         const seen = new Set();
         const paths = new Map();
         let cursor, count = 0, partial = false;
         do {
-          const result = await driver.list({cursor, all:true});
-          if (!Array.isArray(result?.items)) throw new Rejection('host_unavailable');
+          const result = await driver.list({cursor, all:true, signal});
+          if (signal.aborted || !Array.isArray(result?.items)) throw new Rejection('host_unavailable');
           count += result.items.length;
           if (result.partial || result.truncated || result.complete === false) partial = true;
           for (const item of result.items) {
@@ -80,15 +86,29 @@ export class Inventory {
           }
           if (typeof cursor !== 'string' || !cursor || seen.has(cursor)) break;
           seen.add(cursor);
-        } while (!signal.aborted && seen.size < 32 && entries.size < limit);
+        } while (seen.size < 32 && entries.size < limit);
       }
+    } catch (error) {
+      failures.push(error);
     } finally {
-      try { await driver?.close(); }
-      finally {
-        this.#controller = undefined;
-        await dispose();
+      // The deadline covers connection and all pages. Owner cancellation
+      // still invalidates the scan until cleanup has finished.
+      deadline.removeEventListener('abort', expire);
+      if (driver) {
+        try { await driver.close(); }
+        catch (error) {
+          failures.push(error);
+          controller.abort();
+        }
+        // Keep the pool reservation even if close returns before process exit.
+        try { await driver.exited; }
+        catch (error) { failures.push(error); }
       }
+      try { await dispose(); }
+      catch (error) { failures.push(error); }
+      this.#controller = undefined;
     }
+    if (failures.length) throw failures[0];
     if (signal.aborted) throw new Rejection('host_unavailable');
     this.#entries = entries;
     // A partial or later listing cannot discharge a previously observed
