@@ -145,7 +145,15 @@ export async function runTurn(options = {}) {
     if (rootCode === undefined) stop(child);
     else done();
   };
-  const abort = () => terminate('cancelled');
+  const abort = () => {
+    if (rootCode === 0 && line) {
+      // Leave the final line intact so the reader still validates it and any trailing data.
+      try {
+        if (JSON.parse(line)?.event === 'result') return;
+      } catch { /* An incomplete frame is still cancellable. */ }
+    }
+    terminate('cancelled');
+  };
   const timeout = setTimeout(() => terminate('outcome_unknown'), 16 * 60_000);
   const stream = reader(options, () => {
     // A late abort cannot undo a terminal result. Still require a clean exit.

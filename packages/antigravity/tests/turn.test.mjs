@@ -197,6 +197,38 @@ for (const [reason, tail] of [
   });
 }
 
+test('late cancellation preserves a complete result without a newline after clean exit', async t => {
+  const { child, controller, exit, pending, text } = inheritedPipes(t);
+  child.stdout.write(success('ok'));
+  exit();
+  controller.abort();
+  t.mock.timers.tick(500);
+  assert.equal((await pending).text, 'ok');
+  assert.deepEqual(text, ['ok']);
+});
+
+test('late cancellation still rejects data following a buffered result', async t => {
+  const { child, controller, exit, pending, text } = inheritedPipes(t);
+  child.stdout.write(success('ok'));
+  exit();
+  controller.abort();
+  child.stdout.write('\n' + success('extra'));
+  t.mock.timers.tick(500);
+  await assert.rejects(pending, { code: 'outcome_unknown' });
+  assert.deepEqual(text, []);
+});
+
+test('late cancellation wins if the result is incomplete when cancelled', async t => {
+  const { child, controller, exit, pending, text } = inheritedPipes(t);
+  child.stdout.write(success('ok').slice(0, -1));
+  exit();
+  controller.abort();
+  child.stdout.write('}');
+  t.mock.timers.tick(500);
+  await assert.rejects(pending, { code: 'cancelled' });
+  assert.deepEqual(text, []);
+});
+
 test('cancellation during drain releases inherited pipes without waiting for close', async t => {
   const { child, controller, exit, pending } = inheritedPipes(t);
   exit();
