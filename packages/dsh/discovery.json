@@ -18,7 +18,10 @@
         "bin": {"dsh": "lib/bin.js"},
         "engines": {
           "node": ">=24.9.0",
-          "node_by_version": {"0.3.0-rc.5": "^24.22.3 || >=26.13.1"}
+          "node_by_version": {
+            "0.3.0-rc.4": "^24.22.3 || >=26.13.1",
+            "0.3.0-rc.5": "^24.22.3 || >=26.13.1"
+          }
         }
       },
       "exclusions": {"segments": ["_npx"],"unowned_commands": true}

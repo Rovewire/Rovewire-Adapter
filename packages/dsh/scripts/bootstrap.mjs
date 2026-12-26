@@ -10,15 +10,15 @@ const requiredServices = ['workspaceRegistry', 'sessionQuery', 'sessionControlle
 // The packaged runtime and the kernel must be a qualified pair. The CLI's
 // broader engines range alone cannot establish native PTY compatibility.
 export function kernelProfile(pkg, runtime) {
-  const rc5 = pkg.version === '0.3.0-rc.5';
-  const supported = rc5
+  const separateModels = pkg.version === '0.3.0-rc.4' || pkg.version === '0.3.0-rc.5';
+  const supported = separateModels
     ? runtime.versions.node === '24.24.0' && pkg.engines?.node === '^24.22.3 || >=26.13.1'
     : pkg.version === '0.2.2-rc.5' && ['24.17.0', '24.22.1', '24.24.0'].includes(runtime.versions.node);
   if (pkg.name !== '@deepseek-ai/dsh' || !supported || runtime.versions.modules !== '137' ||
       runtime.arch !== 'x64' || runtime.platform !== 'win32') throw Error('incompatible_kernel');
   return {
-    inject: rc5 ? [...requiredServices, 'modelController'] : [...requiredServices],
-    catalog: rc5 ? ctx => ctx.modelController.catalog() : ctx => ctx.sessionController.modelCatalog(),
+    inject: separateModels ? [...requiredServices, 'modelController'] : [...requiredServices],
+    catalog: separateModels ? ctx => ctx.modelController.catalog() : ctx => ctx.sessionController.modelCatalog(),
   };
 }
 
