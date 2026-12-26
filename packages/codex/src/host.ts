@@ -543,14 +543,22 @@ export class Host{
       }
       checkDeadline(signal);
       const window=windows.reserve(id,()=>new TurnWindow(x.request_id,x.request_id));
+      const previousAttempt=writer.attempt;
       writer.attempt=x.request_id;writer.active=true;
+      let replied=false;
       try{
         const {turn}=await writer.rpc.call('turn/start',{threadId:id,input,clientUserMessageId:body.client_message_id,...settings?.params});
+        replied=true;
         if(writer.active)writer.turn=window.turn=turn.id;
         this.journal.put({},...key);
         return {receipt:receipt(x,'accepted',{client_message_id:body.client_message_id,attempt_id:x.request_id,turn_id:turn.id})};
       }catch(e){
-        windows.delete(id);writer.unknown=true;throw e;
+        // Only a native invalid-params refusal (-32602) before any observed start is safe to roll back.
+        if(!replied&&e instanceof Rejection&&e.message==='invalid_request'&&
+            writer.active&&!writer.turn&&windows.current(id)===window){
+          writer.active=false;writer.attempt=previousAttempt;
+        }else writer.unknown=true;
+        windows.delete(id);throw e;
       }
     });
   }

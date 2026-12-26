@@ -12,7 +12,7 @@ import {validReply} from '@rovewire-labs/common/manifest';
 import {Host} from '../src/host.js';
 import {Writer,type Pool} from '../src/writer-pool.js';
 import type {Reader} from '../src/reader.js';
-import type {Channel,Native} from '../src/rpc.js';
+import {rpcFailure,type Channel,type Native} from '../src/rpc.js';
 import type {Installation} from '../src/process.js';
 import {disposeLockProbes} from '../src/lock-observer.js';
 import {holdLock,type LockHolder} from './lock-holder.js';
@@ -476,6 +476,46 @@ test('native forkedFromId is resolved without a journal entry and falls back to 
   const read=await call(env,state,'state.read');
   assert.deepEqual(read.result.forked_from,{title:'Root title',native_id:'root-thread'});
 });
+
+for(const scenario of ['invalid params','timeout','invalid params after turn/started']){
+  test('turn/start failure: '+scenario,async t=>{
+    const {env,world,host,id,state,request,send}=await ownedSession(t);
+    const writer=world.pool.members.get(id)!;
+    const {head}=(await call(env,state,'state.read')).result;
+    const submit=(text:string)=>request('message.submit',{mode:'start',client_message_id:randomUUID(),
+      content:[{id:'p',type:'text',text}]},{head});
+    const original=world.channelCall.bind(world);
+    let starts=0;
+    world.channelCall=async(method,params)=>{
+      if(method==='turn/start'&&++starts===1){
+        if(scenario==='invalid params after turn/started')
+          host.domain.feeds.get(writer)!.push('turn/started',{threadId:id,turn:{id:'observed'}});
+        const error=scenario==='timeout'?{timedOut:true}:{code:-32602};
+        throw new Rejection(rpcFailure(method,params,error));
+      }
+      return original(method,params);
+    };
+    const first=submit('first');
+    const failed=await send(first);
+    assert.equal(failed.error?.code,scenario==='timeout'?'outcome_unknown':'invalid_request');
+    assert.equal(failed.result,undefined);
+    assert.deepEqual(await send(first),failed);
+    assert.equal(starts,1);
+    if(scenario==='invalid params'){
+      assert.equal(writer.idle,true);
+      assert.equal(writer.attempt,'');
+      const next=submit('corrected');
+      const accepted=await send(next);
+      assert.equal(accepted.result.receipt.state,'accepted');
+      assert.equal(accepted.result.receipt.attempt_id,next.request_id);
+      assert.equal(starts,2);
+    }else{
+      assert.equal(writer.unknown,true);
+      assert.equal((await send(submit('another'))).error?.code,'session_busy');
+      assert.equal(starts,1);
+    }
+  });
+}
 
 test('message.submit waits for an auto-releasing writer to exit, then resumes a fresh writer',async t=>{
   const world=new FakeService('');
