@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, promises as fs, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -53,6 +53,47 @@ function fixture(t) {
     catalog:async () => (await call('catalog.list')).result.sessions,
     bind:(native_handle, mode) => call('session.bind', {native_handle, mode})};
 }
+
+test('a locked inventory directory is retired after the successful list is committed', async t => {
+  const {root, scan, journal} = fixture(t);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const removed = Promise.withResolvers();
+  const rm = fs.rm;
+  let locked;
+  t.mock.method(fs, 'rm', async (dir, options) => {
+    if (!locked) {
+      locked = dir;
+      throw Object.assign(new Error(), {code:'EPERM'});
+    }
+    try {
+      assert.equal(dir, locked);
+      await rm(dir, options);
+      removed.resolve();
+    } catch (error) { removed.reject(error); }
+  });
+  assert.deepEqual(await scan(() => ({items:[entry(root,'hermes')]})), [{path:root, count:1}]);
+  assert.deepEqual([...journal.sessions(root)].map(s => s.native), ['hermes']);
+  assert.ok(existsSync(locked));
+  t.mock.timers.tick(100);
+  await removed.promise;
+  assert.equal(existsSync(locked), false);
+});
+
+test('deferred cleanup preserves the original error and never removes a replacement directory', async t => {
+  const {scan, state} = fixture(t);
+  t.mock.timers.enable({apis:['setTimeout']});
+  let path;
+  const remove = t.mock.method(fs, 'rm', async dir => {
+    path = dir;
+    throw Object.assign(new Error(), {code:'EBUSY'});
+  });
+  await assert.rejects(scan(() => { throw new Error('listing failed'); }), /listing failed/);
+  renameSync(path, join(state, 'retained'));
+  mkdirSync(path);
+  t.mock.timers.tick(100);
+  assert.equal(remove.mock.callCount(), 1);
+  assert.ok(existsSync(path));
+});
 
 test('rediscovery under a new grant keeps the original history and recovered unknown outcome', async t => {
   const r = fixture(t);

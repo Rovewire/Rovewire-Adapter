@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import {
-  closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, rmSync, statSync,
+  closeSync, existsSync, lstatSync, openSync, promises as fs, readSync, realpathSync, statSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, sep, win32 } from 'node:path';
@@ -468,13 +468,37 @@ function parseVersion(agent, stdout) {
   return version(output);
 }
 
+// Windows can retain a handle to the working directory after the CLI exits.
+// A sharing violation during cleanup must not invalidate a completed listing
+// or a version check. Retry only the directory we actually created, without
+// holding the adapter open or scanning other generations' state.
+const cleanupDelays = [100, 500, 2_000, 10_000, 60_000];
+export function probeDirectory(prefix) {
+  const path = privateTempDirectory(prefix);
+  const initial = lstatSync(path, {bigint:true});
+  let attempt = 0;
+  async function dispose() {
+    try {
+      const current = lstatSync(path, {bigint:true, throwIfNoEntry:false});
+      if (!current?.isDirectory() || current.dev !== initial.dev || current.ino !== initial.ino ||
+          current.birthtimeNs !== initial.birthtimeNs) return;
+      await fs.rm(path, {recursive:true, force:true});
+    } catch (error) {
+      if (!['EBUSY','EPERM','EACCES','ENOTEMPTY'].includes(error.code)) throw error;
+      const delay = cleanupDelays[attempt++];
+      if (delay && initial.ino) setTimeout(() => dispose().catch(() => {}), delay).unref();
+    }
+  }
+  return {path, dispose};
+}
+
 // Allow a cold CLI to initialize while leaving room in the 60 s owner
 // registration deadline for the rest of startup, including a second probe.
 const probeLimitMs = 20_000;
 
 async function isolatedRun(command, args, state, env, timeout) {
   requireValid(Number.isInteger(timeout) && timeout > 0 && timeout <= probeLimitMs);
-  const scratch = privateTempDirectory(join(canonical(state), 'qualification-'));
+  const {path:scratch, dispose} = probeDirectory(join(canonical(state), 'qualification-'));
   try {
     // No workspace, account, inherited JS hooks, agent endpoints, or tools
     // from PATH are needed for version checks or the SQLite smoke query.
@@ -492,7 +516,7 @@ async function isolatedRun(command, args, state, env, timeout) {
     });
     return stdout;
   } finally {
-    rmSync(scratch, { recursive:true, force:true });
+    await dispose();
   }
 }
 
