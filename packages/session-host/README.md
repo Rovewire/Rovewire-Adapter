@@ -115,6 +115,10 @@ session to load changed project settings.
   After a confirmed Kimi compaction, earlier assistant replies can also
   disappear from native replay. The adapter retains the original replies
   and checks every user message, every remaining reply and all later turns.
+  Hermes removes leading and trailing whitespace from each message during
+  replay. Comparisons follow these boundaries, including text before and
+  after a tool call. The journal retains the original spacing. A change to
+  the words or the whitespace between them still prevents an append.
   Hermes can replace entire turns with a summary. When compressing a
   session with replay support, the adapter checks the summary marker and the
   reported message count before saving a digest. If replay omits rows,

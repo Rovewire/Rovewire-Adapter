@@ -9,11 +9,19 @@ import { connect as acp } from '../acp.mjs';
 import { connect as zcode } from '../zcode.mjs';
 import { requiredPath, withManagedGateway } from './gateway-support.mjs';
 import { startLoopbackProvider } from './loopback-provider.mjs';
-import { createProfile } from './native-profile.mjs';
+import { createProfile, readToolReply } from './native-profile.mjs';
 
 const agent = process.env.ROVEWIRE_AGENT ?? 'kimi-code';
 const repeated = 'Report the current project status.';
 const text = row => row.payload.blocks.filter(b => b.kind === 'text').map(b => b.text).join('');
+
+// Hermes streams paragraph separators after a tool and omits them on
+// session/load. Exercise that split before another client appends text.
+function answer(read, info, reply) {
+  if (agent !== 'hermes' || reply !== 'RW_CREATED') return reply;
+  const step = read(info);
+  return {...step, text:step.tool ? '  Before  tool.  ' : '  ' + reply + '  '};
+}
 
 async function appendExternally(profile, signal, prompts) {
   const connect = agent === 'zcode' ? zcode : acp;
@@ -41,7 +49,9 @@ test(agent + ' reconciles a repeated native prompt on the original created bindi
   const root = mkdtempSync(join(tmpdir(), 'rw-'));
   t.after(() => rmSync(root, {recursive:true, force:true, maxRetries:3}));
   let reply = 'RW_CREATED';
-  const provider = await startLoopbackProvider({requireAuth:false, reply:() => reply});
+  const read = readToolReply(join(root,'project'));
+  const provider = await startLoopbackProvider({requireAuth:false, reasoning:agent === 'hermes',
+    reply:info => answer(read,info,reply)});
   try {
     const profile = await createProfile({agent, entry, root, provider});
     await withManagedGateway(t, {root, entry, agent, profile, installation}, async ({call, host_ref, inventory, restart}) => {
@@ -84,6 +94,11 @@ test(agent + ' reconciles a repeated native prompt on the original created bindi
       }
 
       const first = await complete(await session('state.read'), repeated);
+      if (agent === 'hermes') {
+        assert.ok(provider.requests.some(r => r.toolCalled) && provider.requests.some(r => r.hasToolResult));
+        assert.match(text(first.records.findLast(r => r.payload.role === 'assistant')), /Before  tool\./);
+        t.diagnostic('Hermes returned text on both sides of the native tool call.');
+      }
       await release();
       const detached = await session('state.read');
       reply = 'RW_EXTERNAL';
