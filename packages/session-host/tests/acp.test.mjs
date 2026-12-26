@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { StdioRpc } from '../rpc.mjs';
 import { connect, sessionEnvironment, startupDirectory } from '../acp.mjs';
 
 const fixture = fileURLToPath(new URL('acp-fixture.mjs', import.meta.url));
@@ -70,6 +71,23 @@ async function client(t, scenario = 'normal', options = {}) {
   t.after(() => driver.close());
   return driver;
 }
+
+test('initialize shares the cold session budget and reports expiry before native creation', timed, async t => {
+  const calls = [];
+  t.mock.method(StdioRpc.prototype, 'call', async (method, params, {timeoutMs}) => {
+    calls.push({method, timeoutMs});
+    throw Object.assign(new Error('private diagnostic'), {code:'timeout'});
+  });
+  const deadlineMs = performance.now() + 80_000;
+  await assert.rejects(client(t, 'normal', {agent:'qoder', deadlineMs}), {code:'timeout'});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'initialize');
+  assert.ok(calls[0].timeoutMs > 30_000 && calls[0].timeoutMs <= 75_000);
+  await assert.rejects(client(t, 'normal', {deadlineMs:performance.now() + 1_000}), {code:'timeout'});
+  assert.equal(calls.length, 1);
+  await assert.rejects(client(t), {code:'timeout'});
+  assert.deepEqual(calls[1], {method:'initialize', timeoutMs:30_000});
+});
 
 test('negotiates v1, lists opaque cursors and preserves commands sent before session/new returns', timed, async t => {
   const driver = await client(t);

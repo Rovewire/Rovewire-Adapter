@@ -43,7 +43,7 @@ export class Host {
     // binding, in contrast, must not be able to address a replacement host.
     const key = alias(install.agent, install.installationId);
     this.#journal = new Journal(join(install.state, key + '.sqlite'));
-    this.#pool = new SessionPool(slot => this.#connect(slot), slot => {
+    this.#pool = new SessionPool((slot, deadlineMs) => this.#connect(slot, deadlineMs), slot => {
       slot.pending?.interactions.close();
       this.#notify(slot.id);
     }, idleMs);
@@ -123,10 +123,10 @@ export class Host {
     return { agent, installedVersion:this.install.version, command, args, env, cwd };
   }
 
-  async #connect(slot) {
+  async #connect(slot, deadlineMs) {
     const current = () => !slot.lifetime.signal.aborted && this.#pool.get(slot.id) === slot;
     const driver = await this.connect({
-      ...this.#options(slot.cwd), signal:slot.lifetime.signal,
+      ...this.#options(slot.cwd), signal:slot.lifetime.signal, deadlineMs,
       onEvent:event => {
         if (!current()) return;
         if (event.type === 'title') {
@@ -382,7 +382,7 @@ export class Host {
   }
 
   async #attach(s, {fork, initial, readOnly = false, signal, deadlineMs} = {}) {
-    const slot = await this.#pool.acquire(s.id, s.root, signal);
+    const slot = await this.#pool.acquire(s.id, s.root, signal, deadlineMs);
     if (slot.session) return slot;
     // Only this acquisition owns the opening process. A warm session must
     // remain usable if a new turn is cancelled before dispatch.

@@ -34,7 +34,7 @@ export class SessionPool {
   // Ownership lasts through exit, even when no caller can use the driver.
   owns(id) { return this.#slots.has(id); }
 
-  async acquire(id, cwd, signal) {
+  async acquire(id, cwd, signal, deadlineMs) {
     for (;;) {
       if (signal?.aborted) throw new Rejection('cancelled');
       if (this.#closed) throw new Rejection('gateway_unavailable');
@@ -59,7 +59,7 @@ export class SessionPool {
 
     const slot = { id, cwd, busy:true, lifetime:new AbortController() };
     this.#slots.set(id, slot);
-    slot.starting = this.#connect(slot);
+    slot.starting = this.#connect(slot, deadlineMs);
     const ready = Promise.withResolvers();
     // Detach a cancelled caller immediately. The pool keeps ownership of a
     // late driver until exit, independently of the turn's signal.
@@ -87,9 +87,9 @@ export class SessionPool {
     }
   }
 
-  async #connect(slot) {
+  async #connect(slot, deadlineMs) {
     try {
-      slot.driver = await this.connect(slot);
+      slot.driver = await this.connect(slot, deadlineMs);
     } catch (error) {
       if (this.#slots.get(slot.id) === slot) this.#slots.delete(slot.id);
       throw error;

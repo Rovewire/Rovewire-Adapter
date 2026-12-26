@@ -29,6 +29,7 @@ function kimiNotice(update) {
 function translate(error, method, kind) {
   const code = error?.code;
   if (['cancelled','invalid_host_binary','payload_too_large','backpressure'].includes(code)) return failure(code);
+  if (method === 'initialize' && code === 'timeout') return failure('timeout');
   const rpcCode = error?.rpcCode;
   if (rpcCode === -32601) return failure('unsupported_capability');
   if (rpcCode === -32800) return failure('cancelled');
@@ -186,7 +187,7 @@ function titleCommand(agent, installed, reported, capabilities) {
     return {id:'title',description:'Show or set the session title'};
 }
 
-export async function connect({ agent, installedVersion, command, args, env, cwd, signal, onEvent = () => {}, request }) {
+export async function connect({ agent, installedVersion, command, args, env, cwd, signal, deadlineMs, onEvent = () => {}, request }) {
   const config = new SessionConfig(agent);
   let sessionId, opening, reading, turn, closing, selecting;
   let rpc, renaming = false;
@@ -295,6 +296,11 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
     catch (err) { throw translate(err, method, kind); }
   }
 
+  // A cold session can spend over 30 s in initialize alone (Qoder).
+  // Charge queueing and startup to the same deadline, reserving time for
+  // shutdown and a definitive reply. Inventory has its own shorter limit.
+  const timeoutMs = deadlineMs === undefined ? 30_000 : Math.floor(deadlineMs - performance.now() - 5_000);
+  if (timeoutMs <= 0) throw failure('timeout');
   let initialized, capabilities;
   try {
     rpc = new StdioRpc({ command, args, env:sessionEnvironment(agent,cwd,env),
@@ -303,7 +309,7 @@ export async function connect({ agent, installedVersion, command, args, env, cwd
       protocolVersion:1, clientInfo:{ name:'rovewire', version:'1.0.0' },
       clientCapabilities:{ elicitation:{ form:{} }, plan:{},
         session:{ configOptions:{ boolean:{} }, ...(agent === 'kimi-code' && {notices:{}}) } },
-    }, { timeoutMs:30000 });
+    }, { timeoutMs });
     capabilities = Object.freeze(negotiate(initialized));
     void rpc.exited.then(() => turn?.compaction?.disconnected());
   } catch (err) {

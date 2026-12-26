@@ -128,6 +128,7 @@ test('cold open receives the original transport deadline outside the request dig
   const match = {profile_epoch:r.host.capabilities.profile_epoch};
   const first = await r.send('session.create', {profile:{}}, {request_id, deadlineMs, match});
   assert.equal(first.receipt.state, 'completed');
+  assert.equal(r.native.connections[0].deadlineMs, deadlineMs);
   assert.equal(r.native.opens[0].deadlineMs, deadlineMs);
   const retry = await r.send('session.create', {profile:{}}, {request_id, deadlineMs:deadlineMs+7000, match});
   assert.equal(retry.session_id, first.session_id);
