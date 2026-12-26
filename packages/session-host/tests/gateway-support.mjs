@@ -113,7 +113,7 @@ export async function withManagedGateway(t, { root, entry, profile, agent = 'kim
   const unset = Object.fromEntries(Object.keys(process.env).map(key => [key, undefined]));
   const transport = new GatewayTransport({
     gatewayCommand:binary, gatewayArgs:[...bridge, '--attach-only'], cwd:data,
-    env:{ ...unset, ...env }, identity:peer, requestTimeoutMs:45_000, connectTimeoutMs:20_000,
+    env:{ ...unset, ...env }, identity:peer, connectTimeoutMs:20_000,
   });
   const owner = await startOwner(binary, config, data, { ...profile.env, ...env });
   try {
@@ -136,12 +136,8 @@ export async function withManagedGateway(t, { root, entry, profile, agent = 'kim
       host_ref:slot.host_ref, generation:slot.generation, ...fields });
     async function call(op, target = {}, body = {}, if_match, request_id = randomUUID()) {
       try {
-        const opening = ['session.create','session.bind','session.resume','session.fork_latest',
-          'session.rename','model.select','reasoning.select','permission.select','mode.select',
-          'message.submit','command.invoke','context.compact',
-          'sync.snapshot','sync.pull','state.read','history.page'].includes(op);
-        const reply = await transport.hostExchange({ op, target, body, request_id, if_match },
-          {signal:t.signal,...(opening && {timeoutMs:115_000})});
+        // Exercise production request budgets, including cold session restoration.
+        const reply = await transport.hostExchange({ op, target, body, request_id, if_match }, {signal:t.signal});
         return reply.result;
       } catch (error) {
         // Keep the R3 code for rejection assertions. Never dump a native payload.
