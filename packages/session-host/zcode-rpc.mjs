@@ -252,6 +252,39 @@ export class ZCodeRpc {
     }
   }
 
+  // Keep listening for the original ACK while checking the native inbox.
+  // Both reads cover the same command and share the former 60s + 30s limit.
+  async command(envelope, {onDispatch, remainingMs = Infinity} = {}) {
+    const timeoutMs = Math.min(90_000, remainingMs);
+    if (timeoutMs <= 0) throw failure('timeout');
+    const {sessionId, commandId} = envelope;
+    const stop = new AbortController();
+    const {signal} = stop;
+    const receipt = Promise.withResolvers();
+    const check = setTimeout(async () => {
+      try {
+        const {results} = await this.call('v4/commands/query', {
+          commands:[{sessionId, commandId}],
+        }, {signal});
+        const ack = results.find(({key}) => key?.commandId === commandId && key.sessionId === sessionId)?.result;
+        if (ack?.commandId === commandId && Number.isSafeInteger(ack.revisionAtDecision) &&
+            ['accepted','duplicate','noop','rejected','stale','failed'].includes(ack.status)) receipt.resolve(ack);
+      } catch {
+        // An unavailable inbox or an incomplete record cannot settle a write.
+      }
+    }, Math.floor(timeoutMs * 2 / 3)).unref();
+    try {
+      const direct = this.call('v4/command', envelope, {signal, timeoutMs, onDispatch});
+      return await Promise.race([direct, receipt.promise]);
+    } catch (error) {
+      if (error.code === 'timeout') throw failure('outcome_unknown');
+      throw error;
+    } finally {
+      clearTimeout(check);
+      stop.abort();
+    }
+  }
+
   async call(method, params, { signal, timeoutMs = rpcTimeoutMs, onResult, onDispatch, optionalModelPicker } = {}) {
     if (!this.#io.writable || this.#pending.size >= 64) throw failure('unavailable');
     if (signal?.aborted) throw failure('cancelled');

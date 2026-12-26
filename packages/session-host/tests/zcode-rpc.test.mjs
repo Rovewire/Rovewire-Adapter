@@ -57,6 +57,55 @@ function nativeRead(line) {
   return JSON.parse(text);
 }
 
+const command = { commandId:'cmd', sessionId:null, type:'createSession', payload:{} };
+const accepted = { commandId:'cmd', revisionAtDecision:1, status:'accepted', result:{sessionId:'s'} };
+
+test('a delayed command ACK still settles the write while the inbox lookup is in flight', limit, async t => {
+  const {rpc, stdout, writes} = channel(t);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const reply = rpc.command(command);
+  t.mock.timers.tick(60_000);
+  const [write, lookup] = writes.map(nativeRead);
+  assert.equal(write.method, 'v4/command');
+  assert.equal(lookup.method, 'v4/commands/query');
+  assert.deepEqual(lookup.params.commands, [{commandId:'cmd', sessionId:null}]);
+  stdout.write(frame({id:write.id, result:accepted}));
+  assert.deepEqual(await reply, accepted);
+  stdout.write(frame({id:lookup.id, result:{results:[]}}));
+  t.mock.timers.tick(30_000);
+  assert.equal(writes.length, 2);
+});
+
+test('an inbox receipt can win, but a missing or unrelated receipt cannot mask the ACK', limit, async t => {
+  const {rpc, stdout, writes} = channel(t);
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const match of ['missing','other-session','other-command','match']) {
+    const reply = rpc.command(command);
+    t.mock.timers.tick(60_000);
+    const [write, lookup] = writes.splice(0).map(nativeRead);
+    const key = {commandId:'cmd', sessionId:match === 'other-session' ? 'other' : null};
+    const result = {...accepted, commandId:match === 'other-command' ? 'other' : 'cmd'};
+    const results = match === 'missing' ? [] : [{key, result}];
+    stdout.write(frame({id:lookup.id, result:{results}}));
+    if (match === 'match') assert.deepEqual(await reply, accepted);
+    const later = {...accepted, revisionAtDecision:2};
+    stdout.write(frame({id:write.id, result:later}));
+    if (match !== 'match') assert.deepEqual(await reply, later);
+  }
+});
+
+test('a missing command and inbox ACK share one budget without replaying the write', limit, async t => {
+  const {rpc, writes} = channel(t);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const reply = assert.rejects(rpc.command(command, {remainingMs:6000}), {code:'outcome_unknown'});
+  t.mock.timers.tick(4000);
+  assert.deepEqual(writes.map(line => nativeRead(line).method), ['v4/command','v4/commands/query']);
+  t.mock.timers.tick(2000);
+  await reply;
+  await assert.rejects(rpc.command(command, {remainingMs:0}), {code:'timeout'});
+  assert.equal(writes.length, 2);
+});
+
 test('the native chunk decoder receives exact Unicode commands and reply IDs', limit, async t => {
   const { rpc, stdout, writes } = channel(t);
   const params = {

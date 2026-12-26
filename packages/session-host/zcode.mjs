@@ -122,7 +122,7 @@ async function upload(rpc, workspace, connectionId, sessionId, image, index, sig
 }
 
 export async function connect(options) {
-  const coldDeadlineMs = performance.now() + hostRpcBudgetMs('session.create');
+  const coldDeadlineMs = options.deadlineMs ?? performance.now() + hostRpcBudgetMs('session.create');
   const { cwd, onEvent, request, signal } = options;
   const workspace = { workspaceKey: cwd, workspacePath: cwd };
   const clientId = randomUUID(), connectionId = randomUUID();
@@ -187,7 +187,7 @@ export async function connect(options) {
     await rpc.call('v4/conversation/unsubscribe', sub.target);
   }
 
-  async function command(type, payload, { id = sessionId, commandId = randomUUID(), base, onDispatch, signal:request } = {}) {
+  async function command(type, payload, { id = sessionId, commandId = randomUUID(), base, onDispatch, signal:request, deadlineMs } = {}) {
     // Expiry can prevent a write. After dispatch the native ACK or inbox
     // decides its outcome, even if the original caller has gone away.
     if (request?.aborted) throw failure('cancelled');
@@ -197,15 +197,12 @@ export async function connect(options) {
     };
     let ack;
     try {
-      ack = await rpc.call('v4/command', envelope, { timeoutMs: 60000, onDispatch });
+      const remainingMs = Number.isFinite(deadlineMs)
+        ? Math.floor(deadlineMs - performance.now() - receiptReserveMs) : undefined;
+      ack = await rpc.command(envelope, {remainingMs, onDispatch});
     } catch (error) {
       if (error.code === 'unavailable' && !signal?.aborted) throw failure('outcome_unknown');
-      if (error.code !== 'timeout') throw error;
-      // Never send a second input on an uncertain ACK. Inspect the inbox by
-      // the original command ID, which also survives transport retries.
-      const key = { sessionId: id, commandId };
-      const query = await rpc.call('v4/commands/query', { commands: [key] }).catch(() => null);
-      ack = query?.results?.find(v => v.key?.commandId === commandId && v.key.sessionId === id)?.result;
+      throw error;
     }
     if (ack?.commandId !== commandId || !Number.isSafeInteger(ack.revisionAtDecision)) {
       throw failure('outcome_unknown');
@@ -485,7 +482,7 @@ export async function connect(options) {
       }
       if (!id) {
         // Session scope leaves the project's permission preference untouched.
-        const ack = await command('createSession', { workspaceId: cwd, permissionScope: 'session' }, { id: null, onDispatch, signal });
+        const ack = await command('createSession', { workspaceId: cwd, permissionScope: 'session' }, { id: null, onDispatch, signal, deadlineMs });
         created = true;
         id = ack.result?.sessionId;
         if (!validId(id)) throw failure('outcome_unknown');
@@ -497,7 +494,7 @@ export async function connect(options) {
         if (!latest?.actions?.canFork || !latest.entityId || state.availability?.fork?.allowed === false) {
           throw failure('unsupported_capability');
         }
-        const ack = await command('forkAssistant', { target: targetOf(latest) }, { base: cas(state), onDispatch, signal });
+        const ack = await command('forkAssistant', { target: targetOf(latest) }, { base: cas(state), onDispatch, signal, deadlineMs });
         created = true;
         const child = ack.result?.sessionId;
         if (!validId(child) || child === id) throw failure('outcome_unknown');
