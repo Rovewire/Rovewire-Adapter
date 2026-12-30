@@ -16,8 +16,8 @@
           "format": "zip",
           "entry": "launch.mjs",
           "url": "https://github.com/Rovewire/Rovewire-Adapter/releases/download/v0.0.2.26.1230.1/codex-windows-x64-v0.0.2.26.1230.1.zip",
-          "size_bytes": 486785,
-          "sha256": "4cdfdbcfc1807842cffcf141eac97aacec9a3f5c7f41c7c041f75b2cd2b61460"
+          "size_bytes": 487574,
+          "sha256": "c9125e6a9a6076700004262d23eceea5e9d97e15cc6333420b4cc187b65d673b"
         }
       ]
     },

@@ -24,14 +24,6 @@ node scripts/build-catalog.mjs --arch arm64 --out dist/arm64
 node scripts/validate-contracts.mjs --arch arm64 --catalog dist/arm64/catalog.json
 ```
 
-Compare every generated `artifacts` entry with the corresponding source snapshot (`catalog.json` or `catalog-arm64.json`),
-including each digest and size. Review changed bytes and retain separately
-reviewed qualification records when refreshing the catalog. A shared module
-change can affect every ZIP that includes it. CI compares the frozen
-artifact entries with a fresh build. These snapshots describe the current
-source. For immutable download URLs and hashes use the catalogs attached to
-the actual release. The release job regenerates both for the new tag.
-
 The catalog builder checks each ZIP against its adjacent `.sha256`, package
 manifest and required files. The build accepts only its deterministic ZIP
 profile. It rejects alternate paths, link attributes and changed data before
@@ -53,6 +45,42 @@ record requires a nonempty `supported_installations` list.
   }
 }
 ```
+
+## Refresh the source catalogs
+
+After rebuilding, run both comparisons from the repository root. These are
+the checks used by [Common and integration archive](../.github/workflows/common.yml).
+
+```sh
+node scripts/validate-contracts.mjs --catalog dist/catalog.json --compare-frozen
+node scripts/validate-contracts.mjs --arch arm64 --catalog dist/arm64/catalog.json --compare-frozen
+```
+
+If both pass, the source catalogs already match. If CI reports
+`Rebuilt artifacts differ from catalog.json for codex`, check the command's
+`--arch` flag. The error text says `catalog.json` for both architectures.
+
+| Target | Generated catalog | Tracked snapshot |
+| --- | --- | --- |
+| Windows x64 | `dist/catalog.json` | `catalog.json` |
+| Windows ARM64 | `dist/arm64/catalog.json` | `catalog-arm64.json` |
+
+1. Compare each affected adapter's `artifacts` array with its tracked entry.
+   Inspect the changed ZIP contents before accepting a new digest. A Codex
+   lock probe fix should affect the Codex ZIPs on both architectures.
+   A shared launcher change can affect all adapters.
+2. Copy only the reviewed artifact changes into the matching snapshots.
+   For a runtime-only fix, update `size_bytes` and `sha256` from each target's
+   own build. Preserve `qualification` and `supported_installations`.
+   Replacing entire files with default builder output can erase those records.
+3. Run both comparisons again and inspect `git diff -- catalog.json catalog-arm64.json`.
+   Include the changed snapshots in the code PR and list the adapters and
+   architectures you verified.
+
+The snapshots track the current source tree. Leave versions, tags and
+published assets unchanged when refreshing them. To verify a published
+download, use the catalogs attached to that release. The release workflow
+regenerates both catalogs for each new tag.
 
 ## Archive layout
 
