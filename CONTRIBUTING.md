@@ -83,7 +83,10 @@ for package in claude-code antigravity; do
 done
 ```
 
-For archive changes, follow [release contracts](docs/release-contracts.md).
+Even a one-line runtime fix can change both Windows ZIPs. If you change
+packaged code, dependencies, manifests or the launcher, [rebuild both
+architectures](docs/release-contracts.md#rebuild-and-verify) before opening
+the PR. A source catalog refresh does not require a release.
 For native installations and paired Gateway runs, follow
 [local acceptance](docs/acceptance.md). Record simulated providers and
 real accounts separately.
@@ -94,6 +97,7 @@ real accounts separately.
 - [ ] New capabilities have manifest, schema, fixture and setup documentation coverage, including tests for unsupported operations, stale revisions and unauthorized writes.
 - [ ] Permission and interaction changes preserve native choices and send only the user's selected response.
 - [ ] No credentials, private paths, or fixed `sleep` synchronization were introduced.
+- [ ] For changed ZIPs, [refresh the source catalogs](docs/release-contracts.md#refresh-the-source-catalogs) in the same PR. Check `catalog.json` (x64) and `catalog-arm64.json` (ARM64) with `--compare-frozen` and preserve reviewed qualifications.
 - [ ] `git diff --check` passes cleanly and CI workflows (`.github/workflows/{common,pi,dsh,codex,cli-hosts,dependency-policy}.yml`) pass.
 - [ ] For new adapters, read and satisfy all requirements in [docs/adapter-authoring-guide.md](docs/adapter-authoring-guide.md).
 
