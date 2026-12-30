@@ -14,6 +14,7 @@ export type Occupancy='managed_active'|'managed_cooling'|'external_locked'|'deta
 const DIRECTORY='thread-writer-locks';
 const THREAD=/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const PROBE_TIMEOUT=8000;
+const STARTUP_TIMEOUT=30000;
 const IDLE_TIMEOUT=30000;
 const UNIX_CONCURRENCY=12;
 
@@ -41,8 +42,10 @@ export function probeLock(home:string,threadId:string):Promise<LockProbe>{
 
 // A single long-lived Windows PowerShell process compiles the P/Invoke probe
 // once and answers base64 path lines with free/locked/unknown. Every pending
-// request has a deadline; any timeout, crash or spawn failure fails closed
-// and the next probe starts a fresh helper. Only our own helper is closed.
+// request has a deadline; any timeout, crash or spawn failure fails closed.
+// A request that expires during startup leaves the helper starting, so a slow
+// first compile is not repeated by every later probe. Otherwise the next probe
+// starts a fresh helper. Only our own helper is closed.
 const WINDOWS_SCRIPT=[
   "$ErrorActionPreference='Stop'",
   "Add-Type -TypeDefinition @'",
@@ -92,7 +95,7 @@ const WINDOWS_SCRIPT=[
 ].join('\n');
 
 type Pending={resolve:(probe:LockProbe)=>void;timer:NodeJS.Timeout|undefined};
-type Helper={child:ChildProcessByStdio<Writable,Readable,null>;queue:Pending[];buffer:string;ready:boolean;closing:boolean;idle:NodeJS.Timeout|undefined};
+type Helper={child:ChildProcessByStdio<Writable,Readable,null>;queue:Pending[];buffer:string;ready:boolean;closing:boolean;startup:NodeJS.Timeout|undefined;idle:NodeJS.Timeout|undefined};
 let helper:Helper|undefined;
 
 function refs(h:Helper,on:boolean){
@@ -104,11 +107,19 @@ function stopHelper(h:Helper){
   if(h.closing)return;
   h.closing=true;
   if(helper===h)helper=undefined;
+  if(h.startup){clearTimeout(h.startup);h.startup=undefined}
   if(h.idle){clearTimeout(h.idle);h.idle=undefined}
   for(const item of h.queue.splice(0)){if(item.timer)clearTimeout(item.timer);item.resolve('unknown')}
   try{h.child.stdin.destroy()}catch{}
   try{if(h.child.exitCode===null&&!h.child.killed)h.child.kill()}catch{}
   refs(h,false);
+}
+// The expired request stays queued because the helper still answers its line.
+function expire(h:Helper,item:Pending){
+  if(h.ready){stopHelper(h);return}
+  item.timer=undefined;
+  item.resolve('unknown');
+  if(!h.queue.some(x=>x.timer))refs(h,false);
 }
 function idleHelper(h:Helper){
   if(helper!==h||h.queue.length)return;
@@ -118,7 +129,11 @@ function idleHelper(h:Helper){
   h.idle.unref?.();
 }
 function receive(h:Helper,line:string){
-  if(line==='ready'){h.ready=true;return}
+  if(line==='ready'){
+    h.ready=true;
+    if(h.startup){clearTimeout(h.startup);h.startup=undefined}
+    return;
+  }
   if(line!=='free'&&line!=='locked'&&line!=='unknown')return;
   const item=h.queue.shift();
   if(!item)return;
@@ -134,8 +149,10 @@ function windowsProbe(path:string):Promise<LockProbe>{
       const exe=join(process.env.SystemRoot??'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
       const child=spawn(exe,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',encoded],
         {windowsHide:true,stdio:['pipe','pipe','ignore']});
-      h={child,queue:[],buffer:'',ready:false,closing:false,idle:undefined};
+      h={child,queue:[],buffer:'',ready:false,closing:false,startup:undefined,idle:undefined};
       helper=h;
+      h.startup=setTimeout(()=>stopHelper(h!),STARTUP_TIMEOUT);
+      h.startup.unref?.();
       refs(h,false);
       child.stdout.setEncoding('utf8');
       child.stdout.on('data',(chunk:string)=>{
@@ -160,7 +177,7 @@ function windowsProbe(path:string):Promise<LockProbe>{
     refs(current,true);
     const item:Pending={resolve,timer:undefined};
     current.queue.push(item);
-    item.timer=setTimeout(()=>stopHelper(current),PROBE_TIMEOUT);
+    item.timer=setTimeout(()=>expire(current,item),PROBE_TIMEOUT);
     item.timer.unref?.();
     try{current.child.stdin.write(Buffer.from(path,'utf8').toString('base64')+'\n')}
     catch{stopHelper(current)}
