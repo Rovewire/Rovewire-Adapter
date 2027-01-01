@@ -4,7 +4,32 @@ Run `node ../../scripts/build-common.mjs` from this directory before installing 
 
 Run `node dist/cli.js /absolute/path/to/installation.json` on the same operating system as the native executable. Keep this private file and its random 64-hex token file outside the repository and outside CODEX_HOME. The installation object needs host, port, token_file, state (private directory), home (explicit existing directory), and workspaces. Each workspace key maps to root, read, write and create. The three grants are arrays of authenticated Gateway peer identities. The Gateway must use the identical host reference and workspace keys. The optional exe override must identify the native executable. A broken override stops discovery.
 
-Use a new empty test home for qualification. For a populated home require independent proof of the last writer and stored generation before supplying verified_writer. Supply known visible thread IDs in known to detect an inconsistent catalog. Unsupported stores and old binaries fail closed. Never patch the native store. The app-server itself maintains native indexes. Production use with an existing desktop still requires independent qualification.
+Use an isolated test home for qualification. The reported release identifies the binary for diagnostics. Each executable must expose the required stable and experimental app-server methods, initialize in an isolated directory and report the expected profile. Replacing the executable during a session requires a new check.
+
+For existing profiles the connector verifies native file identities and checks the schema and migrations using a temporary database copy. After an upgrade the original profile and database identities must still match. A different source or an unknown store format stops startup. Omit `verified_writer` from the configuration. Only the native service maintains its indexes. Supply visible thread IDs in `known` to detect an inconsistent catalog.
+
+## Windows and Windows Subsystem for Linux
+
+A Windows workspace can use an existing Windows Codex profile. A project
+folder in a WSL distribution can also use the Windows profile. Select the
+project through the local workspace picker and keep the adapter state on
+a local Windows drive.
+
+For a native Linux profile, select its existing directory as the home.
+For example, set `CODEX_HOME` in the workbench process to
+`\\wsl.localhost\Ubuntu\home\user\.codex`. Set `ROVEWIRE_WSL_CODEX` to
+the absolute Linux path of the native executable in that distribution,
+for example `/opt/codex/bin/codex`. Use the actual executable file named
+`codex`. A package launcher, a symlink or a Windows-mounted binary cannot
+serve as this executable. Keep the Windows installation selected and keep
+the connector state on Windows. The workbench installs nothing in WSL.
+
+The connector uses the selected distribution for qualification, stdio
+and writer-lock observation. A missing executable setting reports
+`wsl_codex_required`. A workspace in a different distribution is rejected.
+The local Linux process needs its own provider access. Sharing an existing
+Windows desktop stdio server with a Linux profile is unsupported. Windows
+and Linux profiles remain separate unless their native source is identical.
 
 ## Sending during a turn
 

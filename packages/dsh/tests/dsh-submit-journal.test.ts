@@ -1,7 +1,7 @@
 import {capabilities} from '../src/dsh-host.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +19,10 @@ test('a lost reply and adapter restart do not re-admit the same DSH turn', async
   let admitted = 0;
   const admit = async () => ({ accepted: ++admitted > 0 });
   await first.submit('device', 'request-1', 'session', 'same text', admit); // Caller loses the reply.
+  const proofs=await readdir(dir);
+  assert.equal(proofs.length,1);
+  assert.match(proofs[0]!,/^[a-f0-9]{64}$/);
+  assert.match(await readFile(join(dir,proofs[0]!),'utf8'),/^[a-f0-9]{64}\naccepted\n$/);
   const restarted = new DshSubmitJournal(dir);
   await restarted.init();
   assert.deepEqual(await restarted.lookup('device', 'request-1', 'session', 'same text'), { accepted: true });

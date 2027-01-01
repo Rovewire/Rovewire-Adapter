@@ -54,6 +54,12 @@ test('Pi checks an explicitly selected share package without scanning network di
     await assert.rejects(packageIdentity(entry), { code: 'invalid_host_binary' });
     assert.ok(!visits.some(file => file.startsWith('\\\\other\\')));
     redirect = false;
+    for(const version of ['1.10.0','0.45.3','9.11.2-rc.1+local']) {
+      pkg.version=version;
+      assert.equal((await packageIdentity(entry,cli)).version,version);
+    }
+    pkg.version='not a release';
+    await assert.rejects(packageIdentity(entry), { code: 'invalid_host_binary' });
     pkg.version = '0.0.0';
     await assert.rejects(packageIdentity(entry), { code: 'invalid_host_binary' });
   } finally {

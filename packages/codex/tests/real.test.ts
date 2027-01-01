@@ -17,15 +17,19 @@ import {Rpc,type Native} from '../src/rpc.js';
 const root=process.env.ROVEWIRE_CODEX_TEST_ROOT;
 test('isolated native stdio, two writer generations on a loopback Responses fixture',{skip:!root,timeout:120000},async t=>{
   const dir=mkdtempSync(join(root!,'rovewire-'));
-  const home=join(dir,'empty'),workspace=join(dir,'workspace');
-  mkdirSync(home);mkdirSync(workspace);
-  const address=await responses(t);
+  const wslRoot=process.env.ROVEWIRE_WSL_TEST_ROOT;
+  const profile=wslRoot?mkdtempSync(join(wslRoot,'cross-')):dir;
+  const home=join(profile,'empty'),workspace=process.env.ROVEWIRE_CODEX_TEST_WORKSPACE?
+    mkdtempSync(join(process.env.ROVEWIRE_CODEX_TEST_WORKSPACE,'project-')):join(profile,'workspace');
+  mkdirSync(home);mkdirSync(workspace,{recursive:true});
   const install=await qualify(discover(process.env.ROVEWIRE_CODEX_TEST_EXE),home,dir);
+  const address=install.wsl?await linuxResponses(t,install.wsl,home):await responses(t);
   // Only this fresh HOME can use the loopback transport, without API keys or configuration files.
   const peer='1'.repeat(64);
   const spawn=cp.spawn;
   const mockSpawn=t.mock.method(cp,'spawn',(cmd:string,args:string[],options:Native)=>{
-    if(cmd!==install.exe)return spawn(cmd,args,options);assert.equal(options.env.CODEX_HOME,home);
+    if(cmd!==(install.wsl?.file??install.exe)||!args.includes('app-server'))return spawn(cmd,args,options);
+    assert.equal(options.env.CODEX_HOME,home);
     return spawn(cmd,[...args,'-c','model_providers.loop.name="Loop"','-c',
       'model_providers.loop.base_url="http://127.0.0.1:'+address.port+'/v1"','-c',
       'model_providers.loop.wire_api="responses"','-c','model_provider="loop"'],options);
@@ -63,6 +67,14 @@ test('isolated native stdio, two writer generations on a loopback Responses fixt
     assert.equal(host.domain.pool.size,0);
     route.import=true;
     const page=await call('history.page');
+    route.native_window=4;
+    const direct=await call('history.page',{limit:50});
+    assert.deepEqual(direct.records,page.records);
+    route.checkpoint=direct.checkpoint;
+    const delta=await call('sync.pull',{view_id:route.view_id,after:direct.checkpoint.head,limit:8});
+    assert.deepEqual(delta.records,[]);
+    delete route.checkpoint;
+    delete route.native_window;
     delete route.import;
     assert.equal(host.domain.pool.size,0);
     assert.equal(page.records.filter((r:Native)=>r.payload.role==='assistant').length,i===0?1:3);
@@ -372,6 +384,30 @@ async function gateway(host:Host,base:string,shared=false){
 }
 const tally=new Set<string>();
 
+// Under WSL NAT the Windows loopback is a different host. Bind the
+// simulated provider inside the selected distribution and close with stdin.
+async function linuxResponses(t:import("node:test").TestContext,wsl:import('../src/wsl.js').Wsl,home:string){
+  const fixture=wsl.toLinux(fileURLToPath(new URL('./loopback-responses.js',import.meta.url)));
+  const code=[
+    "import {createServer} from 'node:http'",
+    "import {pathToFileURL} from 'node:url'",
+    "const {respond}=await import(pathToFileURL(process.argv[1]).href)",
+    "const s=createServer((req,res)=>{req.resume();req.on('end',()=>respond(res,'isolated response'))})",
+    "s.listen(0,'127.0.0.1',()=>console.log(s.address().port))",
+    "process.stdin.on('end',()=>{s.closeAllConnections();s.close()}).resume()",
+  ].join(';');
+  const child=cp.spawn(wsl.file,[...wsl.launch(home,[]).slice(0,-1),'/usr/bin/node','--input-type=module','-e',code,fixture],
+    {windowsHide:true,stdio:['pipe','pipe','inherit']});
+  t.after(()=>{child.stdin.end()});
+  const port=await new Promise<number>((resolve,reject)=>{
+    child.stdout.once('data',data=>resolve(Number(data.toString().trim())));
+    child.once('error',reject);
+    child.once('exit',()=>reject(Error('loopback provider stopped')));
+  });
+  assert.ok(port>0&&port<65536);
+  return {port};
+}
+
 async function responses(t:import("node:test").TestContext, before?:(payload:string)=>Promise<void>){
   const mock=createServer(async(request,response)=>{
     let payload='';
@@ -634,3 +670,52 @@ test('adopt an independently initialized native store, restart, and reject a dif
     assert.deepEqual(fs.readdirSync(other),[]);
     await assert.rejects(qualify(exe,home,state,version),/incompatible_store/);
 });
+
+const secondExe=process.env.ROVEWIRE_CODEX_SECOND_EXE;
+test('requalify two native executables against the same profile and switch back',
+  {skip:!root||!secondExe,timeout:180000},async t=>{
+    const dir=mkdtempSync(join(root!,'upgrade-'));
+    const home=join(dir,'empty'),state=join(dir,'state');
+    mkdirSync(home);mkdirSync(state);
+    const workspace=join(dir,'project');
+    mkdirSync(workspace);
+    const firstExe=discover(process.env.ROVEWIRE_CODEX_TEST_EXE);
+    const sequence=[firstExe,discover(secondExe!),firstExe];
+    const address=await responses(t);
+    const spawn=cp.spawn;
+    const mock=t.mock.method(cp,'spawn',(cmd:string,args:string[],options:Native)=>{
+      if(!sequence.includes(cmd)||options.env.CODEX_HOME!==home)return spawn(cmd,args,options);
+      return spawn(cmd,[...args,'-c','model_providers.loop.name="Loop"','-c',
+        'model_providers.loop.base_url="http://127.0.0.1:'+address.port+'/v1"','-c',
+        'model_providers.loop.wire_api="responses"','-c','model_provider="loop"'],options);
+    });
+    syncBuiltinESMExports();
+    t.after(()=>{mock.mock.restore();syncBuiltinESMExports()});
+    let original:bigint|undefined,threadId:string|undefined;
+    for(const [index,exe] of sequence.entries()){
+      const install=await qualify(exe,home,state);
+      let finish!:(turn:Native)=>void;
+      const done=new Promise<Native>(resolve=>finish=resolve);
+      const rpc=new Rpc(install,(method,p)=>{if(method==='turn/completed')finish(p.turn)});
+      try{
+        await rpc.initialize(true);
+        const file=statSync(join(home,'state_5.sqlite'),{bigint:true});
+        original??=file.ino;
+        assert.equal(file.ino,original);
+        const opened:Native=threadId ? await rpc.call('thread/resume',{threadId}) :
+          await rpc.call('thread/start',{projectId:await ensureProject(rpc,workspace),
+            cwd:workspace,threadSource:'user',model:'gpt-5-codex'});
+        threadId??=opened.thread.id;
+        assert.equal(opened.thread.id,threadId);
+        await rpc.call('turn/start',{threadId,input:[{type:'text',text:'switch-step-'+index}]});
+        assert.equal((await done).status,'completed');
+        const {thread}=await rpc.call('thread/read',{threadId,includeTurns:true});
+        assert.equal(thread.turns.length,index+1);
+        for(const [position,turn] of thread.turns.entries()){
+          const users=turn.items.filter((item:Native)=>item.type==='userMessage');
+          assert.equal(users.length,1);
+          assert.equal(JSON.stringify(users).split('switch-step-'+position).length,2);
+        }
+      }finally{await rpc.close()}
+    }
+  });

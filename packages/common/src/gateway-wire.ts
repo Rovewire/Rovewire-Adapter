@@ -627,8 +627,13 @@ function matchesHistory(request: HostRequest, result: WireObject): boolean {
     if (body.through !== undefined && result.cut !== body.through) return false;
     const last = body.before === undefined ? BigInt(String(result.cut)) : BigInt(String(body.before)) - 1n;
     cursor = last - BigInt(rows.length);
-    if (cursor < 0n || result.has_more !== (cursor > 0n) ||
-        result.next !== (cursor > 0n ? String(cursor + 1n) : undefined)) return false;
+    // A tail-anchored view can discover its oldest row above one.
+    const cut = BigInt(String(result.cut));
+    if (last > cut) return false;
+    const anchored = cut < 2n**49n && cursor + 1n >= 2n**47n;
+    if (cursor < 0n || (!rows.length && cursor !== 0n) ||
+        (result.has_more ? cursor === 0n : cursor > 0n && !anchored) ||
+        result.next !== (result.has_more ? String(cursor + 1n) : undefined)) return false;
   } else {
     cursor = BigInt(String(body.after));
   }

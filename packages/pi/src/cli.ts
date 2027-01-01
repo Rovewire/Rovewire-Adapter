@@ -245,9 +245,10 @@ function defaultPiCli(options: ServeOptions): string {
 }
 
 export async function startServe(options: ServeOptions): Promise<RunningServe> {
-  await packageIdentity(options.piPackage??resolvePiPackageEntry(),defaultPiCli(options));
+  const {version}=await packageIdentity(options.piPackage??resolvePiPackageEntry(),defaultPiCli(options));
   const token = await readToken(options.tokenFile);
   const config: PiHostConfig = {
+    piVersion:version,
     workspaces: options.workspaces.map((workspace) => ({
       ...workspace,
       read_peers: Array.isArray(workspace.read_peers) ? [...workspace.read_peers] : workspace.read_peers,

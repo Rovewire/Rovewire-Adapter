@@ -1,3 +1,4 @@
+export {recentWindow,type RecentPage,type RecentSource} from './recent-history.js';
 import { registry } from './contract-data.js';
 import { validRequest, summary, type Manifest } from './manifest.js';
 import { createHash } from 'node:crypto';
@@ -157,7 +158,7 @@ export function nativeWindow(route: Row, op: string, body: Row, extent: number,
     extent: String(extent), source: windowSource(route, current) }, has_more: records.length < until - after };
 }
 
-function windowRange(route: Row, op: string, body: Row, head: number) {
+export function windowRange(route: Row, op: string, body: Row, head: number) {
   const reverse = op === 'history.page';
   const limit = body.limit ?? (reverse ? 50 : 64);
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 256)

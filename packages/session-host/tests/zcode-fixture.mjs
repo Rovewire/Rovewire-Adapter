@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { crc32 } from 'node:zlib';
 
 const scenario = process.argv[2];
-const historyOnly = ['history', 'foreign'].includes(scenario);
+const historyOnly = ['history', 'foreign', 'large-history'].includes(scenario);
 const livePicker = ['catalog', 'image-updates'].includes(scenario);
 const cwd = process.cwd();
 const workspace = { workspacePath: cwd, workspaceKey: cwd };
@@ -13,6 +13,7 @@ const send = message => process.stdout.write(JSON.stringify(message) + '\r\n');
 const reply = (id, result) => send({ id, result });
 const feeds = new Map();
 const commands = new Set();
+const residentRow = rowId => ({kind:'assistantText',rowId,text:rowId+' '+'a'.repeat(8192)});
 const history = [
   { kind: 'userInput', turnId: 'previous', rowId: 1, origin: 'realUser', text: 'Previous' },
   { kind: 'reasoning', turnId: 'previous', rowId: 2, text: 'hidden reasoning' },
@@ -356,6 +357,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         meta: { title: 'Older session', titleSource: 'generated' },
         inputRouting: { mode: 'startNow' }, pendingInteractions: [], queue: { items: [] },
         rows: sessionId === 'sess_new' ? { window: [], totalCount: 0 } : { window: history.slice(-1), totalCount: 3 } };
+      if (scenario==='large-history') {
+        const totalCount=Number(process.env.FIXTURE_ROWS ?? 131072);
+        state.rows={window:Array.from({length:8},(_,i)=>residentRow(totalCount-7+i)),totalCount};
+      }
       if (historyOnly) {
         state.runtimeInitialization = { status: 'initializing', attemptId: 'background' };
         state.pendingInteractions = [{ interactionId: 'old', kind: 'permission',
@@ -370,6 +375,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(params.beforeRowId, 13);
       reply(id, { rows: state.rows.window.slice(0, -1), atLogEpoch: 'log',
         atRevision: state.revision, hasMore: false });
+      continue;
+    }
+    if(scenario==='large-history') {
+      assert.equal(params.residency,'resident-only');
+      assert.equal(params.limit,64);
+      assert.ok(params.beforeRowId>=131001 && params.beforeRowId<=131067);
+      reply(id,{rows:Array.from({length:64},(_,i)=>residentRow(params.beforeRowId-64+i)),
+        atLogEpoch:'log',atRevision:1,hasMore:true});
       continue;
     }
     assert.equal(params.beforeRowId, 3);

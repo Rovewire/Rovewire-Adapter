@@ -8,6 +8,8 @@ The public [Rovewire](https://github.com/Rovewire/Rovewire) repository defines t
 
 ## 1. Responsibility boundary
 
+Apply the [native history window standard](native-history-windows.md) to discovery, read bindings, cold opens, restarts, pulls and earlier pages. Register each source and its measurement boundary before qualifying the adapter.
+
 - The **native host** owns its sessions, execution, tool runs, approvals, native files and durable history.
 - The **adapter** supplies discovery rules, validates the selected installation, translates between R3 and native protocols, manages its own processes and reports bounded live events and receipts.
 - **Core and Gateway** handle peer authentication, capability intersection, grants, durable request ledgers, idempotency, view cursors and resource transfer.

@@ -18,7 +18,7 @@ A standalone Linux CLI with a loopback provider exercises a separate environment
 ## Turn driver
 
 This module runs one text turn with the official Google Antigravity CLI
-(`agy` 1.x, minimum 1.6.1). Use Node 22.19+ on the same system as the CLI.
+(`agy`) with streaming JSON input and output and conversation resume. Use Node 22.19+ on the same system as the CLI.
 The IDE launcher is a separate program. The caller supplies a qualified
 executable, an authorized working directory and an environment for the
 intended native profile. Sign in locally before sending a turn.

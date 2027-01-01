@@ -3,6 +3,7 @@
 // file means the thread is occupied. Probes open an existing file, try an
 // exclusive non-blocking lock, release it and close without creating,
 // deleting, writing or touching timestamps. Any probe failure is unknown.
+import {linuxLock,wslPath} from './wsl.js';
 import {spawn,type ChildProcess,type ChildProcessByStdio} from 'node:child_process';
 import type {Readable,Writable} from 'node:stream';
 import {closeSync,openSync} from 'node:fs';
@@ -35,7 +36,8 @@ export function probeLock(home:string,threadId:string):Promise<LockProbe>{
   const prior=inflight.get(path);
   if(prior)return prior;
   let work:Promise<LockProbe>;
-  work=(process.platform==='win32'?windowsProbe(path):unixProbe(path)).finally(()=>{if(inflight.get(path)===work)inflight.delete(path)});
+  const source=wslPath(path);
+  work=(source?limitUnix(()=>linuxLock(source)):process.platform==='win32'?windowsProbe(path):unixProbe(path)).finally(()=>{if(inflight.get(path)===work)inflight.delete(path)});
   inflight.set(path,work);
   return work;
 }

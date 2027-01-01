@@ -11,6 +11,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { readQueue, updateQueue, type PassiveState, type QueueController } from './dsh-queue.js';
 import { DshInteractions } from './dsh-interactions.js';
 import { control, controlState, observedTurn, type Services } from './dsh-controls.js';
+import { recentDsh } from './dsh-window.js';
 import { DshWindow } from './dsh-live.js';
 import { countDsh, dshIdentity, projectDsh } from './dsh-exchange.js';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
@@ -689,7 +690,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               config.grants?.includes(grant) === true && (!grant.valid || grant.valid()));
             const scope = x.target.binding_id;
             const events = observation.events;
-            const window = await readHistoryPage(x, events, event => {
+            const project = (event:Event) => {
               const rows = projectDsh(scope, event, details, events);
               if (event.type !== 'turn/end') return rows;
               const reason = isRecord(event.data) && event.data.reason;
@@ -701,7 +702,15 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
                 }, event.time);
               });
               return closed.concat(rows);
-            }, windowCounter(events), {identity:dshIdentity, signal});
+            };
+            const window = events.length >= 512 && x.route.native_window === 4
+              ? await recentDsh(x, events, project, resolve(config.tokenFile + '.history'),
+                  alias(peer, sessionId, details), () => {
+                    check();
+                    if (controls.stop.signal.aborted || (grant?.valid && !grant.valid()))
+                      throw new Rejection('grant_denied');
+                  })
+              : await readHistoryPage(x, events, project, windowCounter(events), {identity:dshIdentity, signal});
             check();
             if (controls.stop.signal.aborted || (grant?.valid && !grant.valid())) throw new Rejection('grant_denied');
             return window;

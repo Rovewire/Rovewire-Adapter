@@ -104,6 +104,38 @@ test('installed Claude Code streams, resumes, handles 401 and closes on cancella
   for (const [i, text] of ['first test', first.text, 'second test'].entries()) {
     assert.ok(JSON.stringify(history[i].content).includes(text))
   }
+  // Both writers have exited. A new connector must be able to recover
+  // the four native messages offline without invoking the turn driver.
+  const { Host } = await import('../dist/host.js')
+  const { randomUUID } = await import('node:crypto')
+  const state = join(home, 'adapter-state')
+  mkdirSync(state)
+  const peer = 'a'.repeat(64)
+  const host_ref = 'claude-code:test'
+  const install = { name:'claude-code', exe:executable, home, state, env, host:host_ref,
+    version:version.split(' ')[0], workspaces:{ project:{root:cwd,read:[peer],write:[],create:[]} } }
+  for (let pass=0; pass<2; pass++) {
+    const host = new Host(install, () => assert.fail('reading must not start a writer'))
+    const send = async (op, target, body, extra={}) => {
+      const reply = await host.exchange(peer,{method:'host_exchange',revision:3,op,
+        request_id:randomUUID(),target,body,...extra})
+      assert.ok(reply.result,reply.error?.code)
+      return reply.result
+    }
+    try {
+      await host.discoverHistory()
+      const list = await send('catalog.list',{host_ref},{})
+      assert.equal(list.sessions.length,1)
+      const mode = 'read'
+      const {binding_id,session_id,view_id} = await send('session.bind',{host_ref,workspace_id:'project'},
+        {native_handle:list.sessions[0].native_handle,mode},{if_match:{profile_epoch:host.capabilities.profile_epoch}})
+      const route = {session:binding_id,workspace_id:'project',mode,view_id,import:true,native_window:4}
+      const page = await send('history.page',{session_id,binding_id},{limit:8},{route})
+      assert.deepEqual(page.records.map(r=>r.payload.blocks[0].text),
+        ['first test',first.text,'second test',second.text])
+      assert.equal(requests.length,2)
+    } finally { await host.close() }
+  }
   await assert.rejects(runTurn({
     ...options, prompt: 'missing session', conversationId: 'ca5b5bba-b282-4975-8928-735acf750a85',
   }), { code: 'execution_failed' })

@@ -62,7 +62,7 @@ and when changing grants. Use the actual user environment for native history.
 | antigravity | agy.exe | Signed Windows executable for the current architecture, 1.x from 1.6.1 |
 | claude-code | claude.exe | 2.x from 2.1.220, normal user configuration. Explicit API key mode requires ROVEWIRE_CLAUDE_API_KEY_MODE=1 and an API key in the inherited environment |
 | dsh | @deepseek-ai/dsh/lib/bin.js | Windows x64, 0.2.2-rc.5 with Node 24.17.0 or 24.22.1 and a routable provider |
-| pi | @earendil-works/pi-coding-agent/dist/index.js | Verified 1.8.0 package, matching bundled CLI and session manager |
+| pi | @earendil-works/pi-coding-agent/dist/index.js | Verified package identity, matching bundled CLI and session manager |
 | codex | codex.exe or a verified portable executable | Verify the kernel and database families. A running desktop is not by itself a blocker for qualification, registration or catalog reads; continuation is decided per thread by its native writer lock |
 | zcode | Native CLI or bundled `zcode.cjs` | Verify the selected executable or desktop bundle. Use the ZCode app-server over stdio |
 | Other [session-host candidates](../packages/session-host/) | Resolved CLI executable or package entry from the agent's discovery rule | Verify the entry, package identity and platform where applicable. The selected agent must provide the Agent Client Protocol (ACP) over stdio |
@@ -186,6 +186,8 @@ diagnostics, user paths, native messages or credentials in the reply.
 
 ## Managed Pi
 
+The managed bridge can request `window_only` on its private open request. Pi verifies the session header and workspace and defers history to the first [native history window](native-history-windows.md). An explicit legacy import retains its original cursor semantics. A zero entry limit alone never opts into deferred loading.
+
 A direct Pi manifest disables Gateway-owned operations. The Gateway sets
 `gateway_composed` on the private host exchange envelope to include binding,
 creation, resource transfer, durable synchronization, lookup and starting a
@@ -246,9 +248,11 @@ initialize response in a private qualification directory. A pre-existing
 store also requires stable file identities, a consistent database and WAL
 copy, SQLite checks, and an isolated kernel handshake with unchanged schema.
 Only the selected native home serves sessions. The private state directory
-must persist across restarts. Its source record binds the home, kernel and
-database identities and is updated after controlled initialization or
-recognized lazy creation. A source record alone cannot authorize a store.
+must persist across restarts. Its source record binds the home and database identities. Each launch
+checks the selected executable's actual capabilities. An upgrade can retain
+the same native store after a successful schema check. Changes to a running
+executable require a new check. The source record is updated after controlled
+initialization or recognized lazy creation. A source record alone cannot authorize a store.
 Keep the directory private and protect it from replacement.
 
 Stop on `store_busy` or `store_changed` and check for another writer. On

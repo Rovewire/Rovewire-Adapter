@@ -1,9 +1,43 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {TurnHistory} from '../src/turn-history.js';
 import { countPi, LiveWindow, projectPi } from '../src/pi-exchange.js';
 
 import { historyPage, page, type LocalExchange, type Row } from '@rovewire-labs/common/session-exchange';
 import type { PiSessionEntry } from '../src/types.js';
+
+test('a Pi restart reprojects native text and stores only the confirmed turn proof',async t=>{
+  const state=await mkdtemp(join(tmpdir(),'rw-pi-history-'));
+  t.after(()=>rm(state,{recursive:true,force:true}));
+  const branch:PiSessionEntry[]=[
+    {id:'question',type:'message',message:{role:'user',content:'private question'}},
+    {id:'answer',type:'message',message:{role:'assistant',content:'private reply',stopReason:'stop'}},
+  ];
+  const first=new TurnHistory(state);
+  first.begin('session','attempt',null);
+  await first.confirm('writer','session','attempt',branch,branch[1]!,'completed');
+  first.release('session','attempt');
+  const proof=join(state,'turn-ends');
+  const files=await readdir(proof);
+  assert.equal(files.length,1);
+  assert.deepEqual(JSON.parse(await readFile(join(proof,files[0]!),'utf8')),{attempt:'attempt',status:'completed'});
+  const x:LocalExchange={method:'host_exchange',revision:3,op:'history.page',request_id:'page',
+    target:{session_id:'session',workspace_id:'w',binding_id:'scope'},
+    route:{import:true,view_id:'view',native_window:4},body:{limit:50}};
+  const page=await new TurnHistory(state).read(x,branch,false,false,'writer');
+  const result=page.records as Row[];
+  assert.match(JSON.stringify(result),/private question.*private reply/);
+  assert.equal(result.at(-1)?.attempt_id,'attempt');
+  const edited=structuredClone(branch);
+  edited[1]!.message!.content='updated answer';
+  const next=await new TurnHistory(state).read(x,edited,false,false,'writer');
+  assert.match(JSON.stringify(next.records),/updated answer/);
+  assert.doesNotMatch(JSON.stringify(next.records),/private reply/);
+  assert.deepEqual(await readdir(state),['turn-ends']);
+});
 
 test('indexed history preserves every record across standalone usage, hidden messages and tool boundaries',async()=>{
   const source: PiSessionEntry[] = [

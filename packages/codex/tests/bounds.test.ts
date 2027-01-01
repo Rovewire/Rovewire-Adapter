@@ -86,22 +86,21 @@ test('pending overflow declines instead of truncating approval data',()=>{
   }
   groups.forEach(v=>v.close());
 });
-test('version and storage gates and reader method denial before process launch',async()=>{
+test('executable identity and storage gates and reader method denial before process launch',async()=>{
   assert.throws(()=>discover('relative'),/invalid_host_binary/);
-  assert.throws(()=>versionOf('codex-cli 0.141.0'),/incompatible_kernel/);
+  assert.throws(()=>versionOf('other-cli 0.180.0'),/incompatible_kernel/);
   const version='0.179.0-alpha.5.1';
-  assert.throws(()=>checkStore(['state_5.sqlite'],version));
-  assert.throws(()=>checkStore(['state_6.sqlite'],version,version));
-  checkStore(['state_5.sqlite'],version,version);
+  assert.throws(()=>checkStore(['state_6.sqlite']));
+  checkStore(['state_5.sqlite']);
   for(const f of ['state_6.SQLITE','state_5.sqlite-wal','state_5.sqlite-SHM','x.DB-journal'])
-    assert.throws(()=>checkStore([f],version,version),/incompatible_store/);
-  checkStore(['state_5.sqlite','state_5.sqlite-wal'],version,version);
-  for(const v of ['0.177.0','0.177.2','0.177.3-beta','0.179.0-alpha.5.2','00.180.0'])
-    assert.throws(()=>versionOf('codex-cli '+v),/incompatible_kernel/);
+    assert.throws(()=>checkStore([f]),/incompatible_store/);
+  checkStore(['state_5.sqlite','state_5.sqlite-wal']);
+  for(const v of ['0.141.0','0.177.3-beta','0.179.0-alpha.5.2','0.180.0','1.0.0+vendor.3','nightly'])
+    assert.equal(versionOf('codex-cli '+v),v);
   assert.equal(versionOf('codex-cli 0.177.3'),'0.177.3');
   assert.equal(versionOf('codex-cli '+version),version);
-  checkStore(['state_5.sqlite','memories_v2_1.sqlite','.opencodex-native-main.claim.sqlite','.opencodex-native-main.owner.sqlite','.opencodex-native-profile.lock.sqlite'],version,version);
-  assert.throws(()=>checkStore(['memories_v2_2.sqlite'],version,version));
+  checkStore(['state_5.sqlite','memories_v2_1.sqlite','.opencodex-native-main.claim.sqlite','.opencodex-native-main.owner.sqlite','.opencodex-native-profile.lock.sqlite']);
+  assert.throws(()=>checkStore(['memories_v2_2.sqlite']));
   const reader=new Reader({exe:'',home:'',version,verify:()=>assert.fail()});
   for(const op of ['thread/resume','thread/start','turn/start','turn/interrupt','turn/steer','thread/settings/update','unknown'])
     await assert.rejects(reader.call(op),/grant_denied/);
@@ -325,13 +324,12 @@ test('thread settings updates keep permission profile and sandbox snapshot consi
   feed.close();
 });
 
-test('the qualified Windows preview only admits its exact writer and known store generations',()=>{
+test('release labels do not override the store format check',()=>{
   const version='0.180.0-alpha.5.1';
   assert.equal(versionOf('codex-cli '+version),version);
   const files=['state_5.sqlite','thread_history_1.sqlite','turn_metadata_1.sqlite','logs_2.sqlite',
     'goals_1.sqlite','memories_1.sqlite','queue_1.sqlite'];
-  checkStore(files,version,version);
-  assert.throws(()=>checkStore(files,version,'0.179.0'),/incompatible_store/);
-  assert.throws(()=>checkStore([...files,'state_6.sqlite'],version,version),/incompatible_store/);
-  assert.throws(()=>versionOf('codex-cli 0.180.0-alpha.5.2'),/incompatible_kernel/);
+  checkStore(files);
+  assert.throws(()=>checkStore([...files,'state_6.sqlite']),/incompatible_store/);
+  assert.equal(versionOf('codex-cli 0.180.0-alpha.5.2'),'0.180.0-alpha.5.2');
 });

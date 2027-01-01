@@ -2,6 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {closeSync,copyFileSync,existsSync,lstatSync,openSync,readFileSync,readSync,readdirSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {privateTempDirectory} from '@rovewire-labs/common/workspace';
 import {join} from 'node:path';
+import {wslPath} from './wsl.js';
 import {DatabaseSync} from 'node:sqlite';
 import {sqlitePath} from '@rovewire-labs/common/journal';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
@@ -17,7 +18,7 @@ function digest(path:string){
   }finally{closeSync(file)}
 }
 
-export function inventory(home:string,allowed:readonly string[]){
+export function inventory(home:string,allowed:readonly string[],identityOnly=false){
   const ids=new Map<string,string>(),files:string[]=[];
   const root=lstatSync(home,{bigint:true});
   for(const name of readdirSync(home).sort()){
@@ -27,11 +28,21 @@ export function inventory(home:string,allowed:readonly string[]){
     if(!/^(?:state_|thread_history_|logs_|goals_|memories_|queue_|turn_metadata_|\.codex-)/i.test(name))continue;
     const base=name.replace(/-(wal|shm|journal)$/i,'');
     if(name!==name.toLowerCase()||!allowed.includes(base)||!existsSync(join(home,base)))throw new Rejection('incompatible_store');
+    // A native writer may be committing a turn when it emits the
+    // completion event. Identity tracking reads only primary file metadata.
+    // A cold consistency check still requires every sidecar and a stable cut.
+    if(identityOnly && !primary.test(name))continue;
     const path=join(home,name);
     const s=lstatSync(path,{bigint:true});
     if(!s.isFile()||s.dev!==root.dev||s.nlink!==1n||realpathSync(path)!==path)throw new Rejection('store_changed');
     if(name.endsWith('-journal')&&s.size>0n)throw new Rejection('store_busy');
-    if(primary.test(name))ids.set(name,[s.dev,s.ino,s.birthtimeNs].join('/'));
+    if(primary.test(name)){
+      // The Windows WSL file provider reports mtime as birthtime. Reads
+      // must bind to the nonzero inode inside this exact distro instead.
+      const source=wslPath(path);
+      if(source&&!s.ino)throw new Rejection('store_changed');
+      ids.set(name,[s.dev,s.ino,source?source.distro+source.path:s.birthtimeNs].join('/'));
+    }
     if(!name.endsWith('-shm'))files.push(name);
   }
   return {ids,files};
@@ -84,18 +95,26 @@ export async function evaluate(home:string,scratch:string,allowed:readonly strin
     verify();
     return verify;
   }catch(e){if(e instanceof Rejection)throw e;throw new Rejection('store_copy_failed')}
-  finally{rmSync(copy,{recursive:true,force:true})}
+  finally{rmSync(copy,{recursive:true,force:true,maxRetries:6})}
 }
 
-export function provenance(scratch:string,root:string,kernel:string,version:string){
+export function provenance(scratch:string,root:string){
   const path=join(scratch,'codex-source.json');
-  const encode=(ids:Map<string,string>)=>JSON.stringify({format:1,root,kernel,version,files:[...ids]});
+  const encode=(ids:Map<string,string>)=>JSON.stringify({format:2,root,files:[...ids]});
   return {
     check(ids:Map<string,string>){
       if(!existsSync(path))return;
       const s=lstatSync(path);
-      if(!s.isFile()||s.nlink!==1||s.size>16384||readFileSync(path,'utf8')!==encode(ids))
-        throw new Rejection('source_mismatch');
+      if(!s.isFile()||s.nlink!==1||s.size>16384)throw new Rejection('source_mismatch');
+      // Legacy records also pinned the executable and its release. A new
+      // process has already passed a fresh capability probe. Retain the
+      // binding to the native directory and files across binary upgrades.
+      try{
+        const saved=JSON.parse(readFileSync(path,'utf8'));
+        if((saved.format===1||saved.format===2)&&saved.root===root&&
+          JSON.stringify(saved.files)===JSON.stringify([...ids]))return;
+      }catch{ /* A malformed record cannot establish store identity. */ }
+      throw new Rejection('source_mismatch');
     },
     record(ids:Map<string,string>){
       const tmp=path+'.'+randomUUID();

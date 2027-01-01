@@ -1,18 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
-import { Journal } from '@rovewire-labs/common/journal';
+import { Journal, textBlocks } from '@rovewire-labs/common/journal';
 import { idle } from '@rovewire-labs/common/live-window';
 import { Inventory, title, appendNativeHistory, recordCompression } from './inventory.mjs';
 import {
-  alias, entry, exchange, isWrite, receipt, Rejection, respond, status, toolView,
+  alias, entry, exchange, isWrite, receipt, record, recentWindow, Rejection, respond, status, toolView,
 } from '@rovewire-labs/common/session-exchange';
 import { changedSettings, choices, compactCommand, directory, identifier, kimiBuiltin, normalize, page, profile, selection, selectable } from './controls.mjs';
 import { readChanges } from './changes.mjs';
 import { SessionPool } from './pool.mjs';
 import { prompt, Turn } from './turn.mjs';
 
-const head = s => alias(s.id, s.sequence);
+const head = s => alias(s.id, s.nativeRange ?? s.sequence);
 const validTitle = value => typeof value === 'string' && !!value.trim() && value.length <= 256 &&
   !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
 const fault = (code, extra) => { throw new Rejection(code, extra); };
@@ -38,6 +38,32 @@ export class Host {
   #closing = false;
   #scanning;
   #inventory = new Inventory();
+  #sources = new Map();
+
+  #source(s) {
+    const current=this.#sources.get(s.id);
+    if (!current || current.root!==s.root || current.native!==s.native ||
+        current.workspace!==s.workspace || !s.nativeTail) return;
+    this.#sources.delete(s.id);
+    this.#sources.set(s.id,current);
+    return current.source;
+  }
+
+  #cache(s,source) {
+    if (!source) return;
+    this.#sources.delete(s.id);
+    this.#sources.set(s.id,{workspace:s.workspace,root:s.root,native:s.native,source});
+    let bytes=0;
+    for (const item of this.#sources.values()) bytes+=item.source.bytes;
+    for (const [id,item] of this.#sources) {
+      if (bytes<=32*1024*1024 && this.#sources.size<=8) break;
+      // Active processes have a separate hard pool limit. Never displace
+      // text needed for an active operation or a pending compaction.
+      if (id===s.id || this.#pool.owns(id) || this.#locks.has(id) || this.#active.has(id)) continue;
+      this.#sources.delete(id);
+      bytes-=item.source.bytes;
+    }
+  }
 
   constructor(install, connect, {idleMs} = {}) {
     this.install = install;
@@ -255,6 +281,7 @@ export class Host {
       // An unrelated mount disappearing must not withdraw a native question
       // that is still live on an unchanged grant.
       await this.#pool.prune(slot => slot.session && !revoked.has(slot.session.workspace));
+      for (const [id,item] of this.#sources) if (revoked.has(item.workspace)) this.#sources.delete(id);
     }
     if (this.#creatingNative) fault('session_busy');
     this.#inventory.reconcile(this.#journal, workspaces);
@@ -388,11 +415,11 @@ export class Host {
   }
 
   #refresh(s) {
-    if (s.nativeHistory && !s.active && !s.uncertain && !this.#pool.get(s.id)?.session)
-      return this.#inventory.replayVersion(this.#journal, s.id);
+    if ((s.nativeHistory || s.nativeTail) && !s.active && !s.uncertain && !this.#pool.get(s.id)?.session)
+      return this.#inventory.replayVersion(this.#journal, s.id) ?? (s.nativeTail && !this.#sources.has(s.id) ? 'restore' : undefined);
   }
 
-  async #attach(s, {fork, initial, requireModels, readOnly = false, signal, deadlineMs} = {}) {
+  async #attach(s, {fork, initial, requireModels, allowRange=true, readOnly = false, signal, deadlineMs} = {}) {
     // A Hermes listing imports the same Python runtime as an interactive
     // start. Stop that work before another cold launch. The pool still
     // owns the process and its slot until the actual exit is observed.
@@ -425,13 +452,15 @@ export class Host {
       const {driver} = slot;
       const caps = driver.capabilities;
       const refresh = this.#refresh(s);
-      const replay = !!(s.imported || fork || refresh);
+      const replay = !!(s.imported || s.nativeRange || fork || refresh);
+      const windowOnly=allowRange && readOnly && this.install.agent==='zcode' &&
+        !s.sequence && !!(s.imported || s.nativeRange);
       if (fork && !caps.fork || replay && !fork && !caps.load ||
           s.native && !caps.load && !caps.resume) fault('unsupported_capability');
       if (readOnly && !caps.readOnlyReplay) fault('history_unavailable');
       const creating = !!fork || !s.native;
       const opened = await driver.open({id:fork ?? s.native, replay, fork:!!fork, readOnly,
-        ...((initial || requireModels) && {requireModels:true}), ...(creating && {onDispatch}), signal, deadlineMs});
+        ...(windowOnly && {windowOnly}), ...((initial || requireModels) && {requireModels:true}), ...(creating && {onDispatch}), signal, deadlineMs});
       created = creating;
       if (!creating && signal?.aborted) fault('cancelled');
       if (!identifier(opened.id) || s.native && opened.id !== s.native || opened.id === fork)
@@ -469,9 +498,17 @@ export class Host {
       }
       if (!refresh || !readOnly) s.config = slot.config;
       this.#observe(caps, s.config);
+      let source;
       this.#journal.atomic(() => {
         if (replay) {
-          appendNativeHistory(this.#journal, s, fork ? opened.history ?? [] : opened.history, this.install.agent);
+          if (windowOnly && opened.range) {
+            slot.range=opened.range;
+            s.nativeRange=opened.range.head;
+          } else {
+            source=appendNativeHistory(this.#journal, s, fork ? opened.history ?? [] : opened.history,
+              this.install.agent, caps.readOnlyReplay && caps.load);
+            delete s.nativeRange;
+          }
           if (refresh) this.#inventory.replayed(this.#journal, s.id);
           if (s.imported) s.nativeHistory = true;
           delete s.imported;
@@ -481,6 +518,7 @@ export class Host {
         if (caps.list && caps.load && caps.readOnlyReplay) s.nativeHistory = true;
         this.#journal.save(s);
       });
+      this.#cache(s,source);
       slot.session = s;
       return slot;
     } catch (err) {
@@ -516,7 +554,10 @@ export class Host {
     // capability cache on the first direct continuation after an upgrade.
     const probe = mode === 'continue' && s.native && !this.#pool.owns(s.id) &&
       !Object.keys(this.#flags).length;
-    if (!bind || s.imported || probe || this.#refresh(s)) {
+    // A metadata-only read binding needs no process. Restore an evicted
+    // replay on its first page unless a real listing requires a refresh.
+    const refresh=this.#refresh(s);
+    if (!bind || s.imported || (s.nativeRange && mode!=='read') || probe || refresh && (refresh!=='restore' || mode!=='read')) {
       slot = await this.#attach(s, {...context, fork:source?.native, readOnly:mode === 'read',
         initial:body.model_id ? body : undefined});
       if (mode === 'read') await this.#pool.discard(slot);
@@ -610,6 +651,7 @@ export class Host {
     return {
       commit:() => {
         if (!compact && !s.sequence && !s.origin && !s.nativeTitle) s.title = title(input.text || 'Image');
+        s.referenceFrom ??= s.sequence+1;
         s.active = turn;
         this.#journal.event(s, 'turn.changed', turn, { turn_id:turn, status:'running' });
         if (!compact) this.#journal.message(s, 'user', input.text, x.body.client_message_id);
@@ -704,6 +746,10 @@ export class Host {
       const changed = this.#journal.atomic(() => {
         // Local replies stay visible even when the agent stores no messages.
         const rejected = !dispatched && (outcome === 'failed' || outcome === 'interrupted');
+        if (s.nativeTail && outcome==='completed' && (compressed || replay==='compacted')) {
+          this.#journal.retainBeforeCompaction(s,this.#source(s));
+          this.#sources.delete(s.id);
+        }
         if (s.nativeHistory && replay === 'compacted' && outcome === 'completed') s.compactedThrough = s.sequence;
         const changed = run.settle(this.#journal, s, outcome, gap, rejected || replay === 'local' || replay === 'compacted');
         if (compressed && outcome === 'completed') recordCompression(this.#journal, s, compressed);
@@ -866,8 +912,69 @@ export class Host {
       });
     }
     available();
-    if (x.route?.import === true && ['history.page','sync.snapshot','sync.pull'].includes(op))
-      return toolView(this.#journal.history(s, x.route, op, body), writable);
+    if (x.route?.import === true && ['history.page','sync.snapshot','sync.pull'].includes(op)) {
+      if (s.nativeRange) {
+        if (s.inventoryMissing || s.uncertain || s.active) fault('history_unavailable');
+        if (this.#locks.has(s.id)) fault('session_busy');
+        this.#locks.add(s.id);
+        let slot;
+        try {
+          const verify=()=>{
+            checkDeadline(signal);
+            if(this.#closing || this.#workspace(peer,target.workspace_id,false,false).root!==s.root)
+              fault('grant_denied');
+            slot?.range?.check();
+          };
+          slot=await this.#attach(s,{...context,readOnly:true,allowRange:x.route.native_window===4});
+          verify();
+          if (slot.range) {
+            const scope=alias(s.id,peer,s.workspace,x.route.view_id,slot.range.epoch);
+            const range=slot.range;
+            const page=await recentWindow(x,{
+              scope,check:verify,
+              load:()=>this.#journal.find('zcode-window',scope),
+              save:data=>this.#journal.remember(data,'zcode-window',scope),
+              read:async cursor=>{
+                const {messages,next}=await range.read(cursor);
+                const records=messages.flatMap(({rowId,role,text,guide})=>{
+                  if (identifier(guide) && this.#journal.find('zcode-guide',s.id,guide)?.guided) return [];
+                  if (Buffer.byteLength(text)>384*1024) fault('payload_too_large');
+                  const id=alias(s.id,'resident',rowId);
+                  return [record(id,'message.committed',id,{message_id:id,role,blocks:textBlocks(id,text)})];
+                });
+                return {records,next};
+              },
+            });
+            verify();
+            return toolView(page,writable);
+          }
+        } finally {
+          try {
+            if(slot) await this.#pool.discard(slot);
+            checkDeadline(signal);
+            if(this.#closing || this.#workspace(peer,target.workspace_id,false,false).root!==s.root)
+              fault('grant_denied');
+          }
+          finally {this.#locks.delete(s.id);this.#notify(s.id)}
+        }
+      }
+      if (s.nativeTail && !this.#source(s)) {
+        if (s.inventoryMissing || s.uncertain || s.active) fault('history_unavailable');
+        if (this.#locks.has(s.id)) fault('session_busy');
+        this.#locks.add(s.id);
+        try {
+          const slot=await this.#attach(s,{...context,readOnly:true});
+          await this.#pool.discard(slot);
+          checkDeadline(signal);
+          const current=this.#workspace(peer,target.workspace_id,false,false);
+          if(current.root!==s.root || this.#closing) fault('grant_denied');
+        } finally {
+          this.#locks.delete(s.id);
+          this.#notify(s.id);
+        }
+      }
+      return toolView(this.#journal.history(s, x.route, op, body, this.#source(s)), writable);
+    }
     const run = this.#active.get(s.id);
     if (op === 'live.baseline') return run
       ? toolView(run.window.baseline(run.interactions.summary, writable && run.peer === peer ? run.interactions.ids : []), writable)
@@ -935,6 +1042,6 @@ export class Host {
     await Promise.allSettled([...this.#operations, this.#scanning]);
     await Promise.allSettled([...this.#active.values()].map(run => run.done));
     try { await this.#pool.close(); }
-    finally { this.#journal.close(); }
+    finally { this.#sources.clear(); this.#journal.close(); }
   }
 }

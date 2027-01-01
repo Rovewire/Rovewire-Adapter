@@ -237,6 +237,7 @@ export class LocalHostServer {
       native_session_id: request.native_session_id,
       ...(request.mode ? { mode: request.mode } : {}),
       ...(request.import_after ? { import_after: request.import_after } : {}),
+      ...(request.window_only===true ? {window_only:true} : {}),
       ...(request.max_entries !== undefined ? { max_entries: request.max_entries } : {})
     });
     return {

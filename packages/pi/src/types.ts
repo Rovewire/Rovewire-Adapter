@@ -40,7 +40,7 @@ export interface PiSessionSummary {
   busy: boolean;
   created_at: string;
   modified_at: string;
-  message_count: number;
+  message_count?: number;
 }
 
 export interface PiWorkspaceSummary {

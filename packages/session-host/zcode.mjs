@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
+import { alias, Rejection } from '@rovewire-labs/common/session-exchange';
 import { selectable } from './controls.mjs';
 import { ZCodeRpc, Subscription, failure, nativeFailure } from './zcode-rpc.mjs';
 import {
@@ -426,6 +427,44 @@ export async function connect(options) {
     if (!passive && state.runtimeInitialization?.status === 'failed') throw nativeFailure(state.runtimeInitialization);
   }
 
+  // A history-first snapshot already owns the newest rows. Pin the
+  // exact revision while walking resident pages, never resume a runtime.
+  function residentHistory() {
+    const view=state, {revision,logEpoch,total}=view;
+    const tail=[...view.rows.values()];
+    const check=()=>{
+      if (state!==view || state.logEpoch!==logEpoch || state.revision!==revision)
+        throw new Rejection('stale_cursor');
+    };
+    return {
+      head:alias(logEpoch,total,tail), epoch:logEpoch, check,
+      async read(token) {
+        check();
+        const before=token===undefined?undefined:Number(token);
+        let rows=tail, more=total>rows.length;
+        if (before!==undefined) {
+          if (!Number.isSafeInteger(before)) throw new Rejection('stale_cursor');
+          const page=await rpc.call('v4/conversation/rowsRange',{
+            workspace,sessionId,clientMode,limit:64,beforeRowId:before,residency:'resident-only',
+          });
+          check();
+          if (page?.atLogEpoch!==logEpoch || page.atRevision!==revision)
+            throw new Rejection('stale_cursor');
+          rows=page.rows;
+          more=page.hasMore;
+          if(!Array.isArray(rows)||rows.length>64||typeof more!=='boolean')throw failure('invalid_response');
+        }
+        if ((more && !rows.length) || rows.some((r,i)=>!Number.isSafeInteger(r?.rowId) ||
+            (before!==undefined && r.rowId>=before) || (i && r.rowId<=rows[i-1].rowId)))
+          throw failure('invalid_response');
+        return {
+          messages:rows.flatMap(row=>historyOf([row]).map(message=>({...message,rowId:row.rowId}))),
+          ...(more && {next:String(rows[0].rowId)}),
+        };
+      },
+    };
+  }
+
   async function replayRows(turn) {
     const view = state;
     const revision = view.revision;
@@ -458,7 +497,7 @@ export async function connect(options) {
   }
 
   // An absolute performance.now() deadline also accounts for waits before spawn.
-  async function open({ id, replay = false, fork = false, readOnly, requireModels = false,
+  async function open({ id, replay = false, fork = false, readOnly, windowOnly = false, requireModels = false,
     signal, onDispatch, deadlineMs = coldDeadlineMs } = {}) {
     if (signal?.aborted) throw failure('cancelled');
     if (closed) throw failure('unavailable');
@@ -483,6 +522,8 @@ export async function connect(options) {
         passive = true;
         readLocked = readOnly === true;
         await attach(id);
+        if (windowOnly && readLocked && Number.isSafeInteger(state.total) && state.total>=512)
+          return {id:sessionId, config:current, range:residentHistory()};
         const history = historyOf(await replayRows());
         return { id: sessionId, config: current, history };
       }

@@ -1,3 +1,5 @@
+import type {Journal} from './journal.js';
+import {recentWindow} from '@rovewire-labs/common/session-exchange';
 import {createHash} from 'node:crypto';
 import {pages,type ReadApi} from './catalog.js';
 import {alias,historyPage,providerFailure,record,Rejection,streamHistoryPage,type LocalExchange} from '@rovewire-labs/common/session-exchange';
@@ -83,6 +85,69 @@ export async function readWindow(x:LocalExchange,reader:ReadApi,threadId:string,
     throw error;
   }
 }
+
+// Turn cursors belong to the native reader. Request summaries first so a
+// single long-running turn cannot force every item through one RPC.
+function descending(reader:ReadApi,threadId:string,signal?:AbortSignal) {
+  const checked=async(method:string,params:Native)=>{
+    if(signal?.aborted)throw new Rejection('timeout');
+    const result=await reader.call(method,{threadId,sortDirection:'desc',...params});
+    if(signal?.aborted)throw new Rejection('timeout');
+    if(!Array.isArray(result.data)||(result.nextCursor!=null &&
+        (typeof result.nextCursor!=='string'||!result.nextCursor||result.nextCursor===params.cursor)))
+      throw new Rejection('catalog_inconsistent');
+    return result;
+  };
+  let cached:{cursor:string|null;page:Native}|undefined;
+  return async(token?:string)=>{
+    const [cursor,index,itemCursor,expect]=token?JSON.parse(token):[null,0,null,null];
+    const page=cached?.cursor===cursor && cached?cached.page:
+      await checked('thread/turns/list',{cursor:cursor??undefined,limit:8,itemsView:'summary'});
+    cached={cursor,page};
+    const turns=page.data as Native[];
+    const items:Native[]=[];
+    const nextPage=()=>page.nextCursor ? JSON.stringify([page.nextCursor,0]):undefined;
+    if(!turns.length)return {items,next:nextPage()};
+    const turn=turns[index];
+    if(!turn || typeof turn.id!=='string' || (expect&&expect!==alias(turn.id)))throw new Rejection('stale_cursor');
+    const wrap=(v:Native)=>({turn:turn.id,item:v.item??v});
+    const end=terminal(turn);
+    let next:string|undefined;
+    if(turn.itemsView==='full' && Array.isArray(turn.items)){
+      for(const item of turn.items)items.push(wrap(item));
+    }else{
+      const result=await checked('thread/items/list',{turnId:turn.id,cursor:itemCursor??undefined,limit:32});
+      for(const item of result.data.toReversed())items.push(wrap(item));
+      if(result.nextCursor)next=JSON.stringify([cursor,index,result.nextCursor,alias(turn.id)]);
+    }
+    if(!itemCursor && end)items.push(end);
+    next??=index+1<turns.length ? JSON.stringify([cursor,index+1,null,alias(turns[index+1]!.id)]) : nextPage();
+    // An index into the newest turn batch moves on append. Persist only
+    // native page cursors with a stable older boundary.
+    return {items,next,transient:cursor===null && next!==nextPage()};
+  };
+}
+
+// Binding, state reads and optimistic preconditions use the same bounded
+// revision. Only legacy forward import needs the old full-prefix digest.
+export async function recentHead(reader:ReadApi,id:string,signal?:AbortSignal){
+  const {items}=await descending(reader,id,signal)();
+  return {length:items.length,head:head(items)};
+}
+
+export async function recentCodex(x:LocalExchange,reader:ReadApi,id:string,journal:Journal,
+    check:()=>void,signal?:AbortSignal) {
+  const backwards=descending(reader,id,signal);
+  const key=['recent-codex',id,x.target.workspace_id,x.target.binding_id,String(x.route?.view_id)];
+  return recentWindow(x,{
+    scope:alias(...key),load:()=>journal.get(...key),save:value=>journal.put(value,...key),check,
+    async read(cursor){
+      const {items,next,transient}=await backwards(cursor);
+      return {records:items.flatMap(records),...(next?{next}:{}),...(transient?{transient}:{})};
+    },
+  });
+}
+
 export async function importPage(x:LocalExchange,items:Native[],signal?:AbortSignal){
   const direct=x.route?.import===true && x.route.native_window===4;
   const prev=direct ? null : x.route?.checkpoint as Native|null;

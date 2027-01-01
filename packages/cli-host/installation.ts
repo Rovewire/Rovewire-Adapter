@@ -147,25 +147,30 @@ function binary(value: unknown, name: string, state: string) {
       verify();
     }
     const scratch = mkdtempSync(join(state, 'qualification-'));
-    let output: string;
-    try {
-      output = childProcess.execFileSync(exe, ['--version'], {
-        cwd: scratch, env: environment(scratch), timeout: 15000, killSignal: 'SIGKILL',
-        maxBuffer: 4096, encoding: 'utf8', windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
-    }
     const claude = name === 'claude-code';
-    const version = (claude ? /^(\d+\.\d+\.\d+) \(Claude Code\)$/ : /^(\d+\.\d+\.\d+)$/).exec(output)?.[1];
-    if (!version || version.split('.').some(part => !/^(0|[1-9]\d{0,5})$/.test(part))) throw binaryError();
-    const [major, minor, patch] = version.split('.').map(Number);
-    const minMinor = claude ? 1 : 6;
-    if (major !== (claude ? 2 : 1) || minor! < minMinor || (minor === minMinor && patch! < (claude ? 220 : 1))) {
-      throw new Rejection('incompatible_kernel', { required_version: claude ? '2.1.220' : '1.6.1' });
+    const probe = (flag:string,maxBuffer:number) => {
+      verify();
+      return childProcess.execFileSync(exe,[flag],{
+        cwd:scratch,env:environment(scratch),timeout:15000,killSignal:'SIGKILL',
+        maxBuffer,encoding:'utf8',windowsHide:true,shell:false,stdio:['ignore','pipe','ignore'],
+      }).trim();
+    };
+    try {
+      const output=probe('--version',4096);
+      const match=/^(\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?)( \(Claude Code\))?$/.exec(output);
+      if(!match || Boolean(match[2])!==claude || match[1]!.length>96)throw binaryError();
+      const version=match[1]!;
+      const required=['--input-format','--output-format',...(claude
+        ? ['--print','--resume','--include-partial-messages','--strict-mcp-config','--setting-sources']
+        : ['--conversation'])];
+      const flags=new Set(probe('--help',512*1024).match(/--[a-z][a-z0-9-]*/g));
+      const missing=required.filter(key=>!flags.has(key));
+      if(missing.length)throw new Rejection('incompatible_kernel',{missing});
+      verify();
+      return {verify,version};
+    } finally {
+      rmSync(scratch,{recursive:true,force:true});
     }
-    verify();
-    return { verify, version };
   } catch (error) {
     if (error instanceof Rejection && error.message === 'incompatible_kernel') throw error;
     throw binaryError();

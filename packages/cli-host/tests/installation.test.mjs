@@ -15,6 +15,7 @@ const { qualify, readToken } = await load('installation.js');
 const { driverName } = await load('driver.js');
 const claude = driverName === 'claude-code';
 const version = claude ? '2.1.220' : '1.6.1';
+const help = '--print --input-format --output-format --resume --conversation --include-partial-messages --strict-mcp-config --setting-sources';
 const nativeVersion = claude ? version + ' (Claude Code)' : version;
 const token = randomBytes(32).toString('hex');
 const peer = randomBytes(32).toString('hex');
@@ -54,6 +55,7 @@ test('qualification uses a private probe cwd and the real user environment witho
       return '';
     }
     assert.equal(exe, config.exe);
+    if(args[0]==='--help')return help;
     assert.deepEqual(args, ['--version']);
     assert.equal(options.shell, false);
     assert.equal(options.windowsHide, true);
@@ -80,7 +82,7 @@ test('qualification uses a private probe cwd and the real user environment witho
   assert.throws(() => result.exe, /invalid_host_binary/);
 });
 
-test('unexpected binary names, launchers, driver labels and versions fail closed', t => {
+test('check executable identity and required flags independently of release numbers', t => {
   const config = installation(t);
   const run = t.mock.method(childProcess, 'execFileSync', () => claude ? '2.1.219 (Claude Code)' : '1.6.0');
   for (const exe of ['agy', 'claude', process.execPath, config.exe + '.absent']) {
@@ -88,13 +90,16 @@ test('unexpected binary names, launchers, driver labels and versions fail closed
   }
   assert.equal(run.mock.callCount(), 0);
   assert.throws(() => qualify(config, driverName), /incompatible_kernel/);
+  run.mock.mockImplementation((_,args)=>args[0]==='--help' ? help : claude ? '2.1.219 (Claude Code)' : '1.6.0');
+  assert.equal(qualify(config,driverName).version,claude?'2.1.219':'1.6.0');
   run.mock.mockImplementation(() => claude ? '2.1.220' : '1.6.1 (IDE)');
   assert.throws(() => qualify(config, driverName), /invalid_host_binary/);
-  run.mock.mockImplementation(() => claude ? '3.0.0 (Claude Code)' : '2.0.0');
-  assert.throws(() => qualify(config, driverName), /incompatible_kernel/);
+  run.mock.mockImplementation((_,args)=>args[0]==='--help' ? help : claude ? '3.0.0-alpha.1 (Claude Code)' : '2.0.0');
+  assert.equal(qualify(config,driverName).version,claude?'3.0.0-alpha.1':'2.0.0');
+  const count=run.mock.callCount();
   writeFileSync(config.exe, '#!script');
   assert.throws(() => qualify(config, driverName), /invalid_host_binary/);
-  assert.equal(run.mock.callCount(), process.platform === 'win32' && !claude ? 6 : 3);
+  assert.equal(run.mock.callCount(), count);
 });
 
 test('invalid grants, nested data directories and untrusted config keys fail before launch', t => {

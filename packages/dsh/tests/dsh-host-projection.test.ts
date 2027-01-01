@@ -175,8 +175,8 @@ test('R3 history import keeps page cuts and never asks the native host for proje
     method:'host_exchange',revision:3,request_id:'8cc5afc1-2244-4fe8-b33f-200eb4071da2',
     op:'history.page',target:{session_id:'test',binding_id:'bound'},
     route:{workspace_id:'ws',session:'test',mode:'read',view_id:'v',import:true,native_window:4},body:{limit:1}
-  }}) as unknown as {body:{result:{records:{key:string}[];checkpoint:{first:string}}}};
-  equal(direct.body.result.checkpoint.first,'513');
+  }}) as unknown as {body:{result:{records:{key:string}[];checkpoint:{first:string;head:string}}}};
+  equal(direct.body.result.checkpoint.first,direct.body.result.checkpoint.head);
   equal(direct.body.result.records[0]?.key,[...keys].at(-1));
 });
 
@@ -747,8 +747,7 @@ test('paging a frozen DSH observation does not scan distant events again', async
   };
   const tail = await read();
   equal(tail.records.length, 50);
-  equal(visits > 0, true);
-  visits = 0;
+  equal(visits, 0);
   const older = await read(tail.checkpoint);
   equal(older.records.length, 50);
   equal(Number(older.checkpoint.first) + 50, Number(tail.checkpoint.first));

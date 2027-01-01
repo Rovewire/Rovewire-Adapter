@@ -6,7 +6,7 @@ import {realpathSync} from 'node:fs';
 import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
 import {TurnWindow,Windows,idle} from '@rovewire-labs/common/live-window';
 import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,toolView,type LocalExchange} from '@rovewire-labs/common/session-exchange';
-import {head,history,importPage,observeHead,readWindow} from './history.js';
+import {head,history,importPage,recentHead,recentCodex} from './history.js';
 import {model,models} from './models.js';
 import {namedProfile,policy,profiles} from './permissions.js';
 import {active} from './controls.js';
@@ -283,7 +283,7 @@ export class Host{
       if(!thread)throw new Rejection('not_found');
       const id=thread.id, native=handle(this.config.host,ws,id);
       const binding_id=alias(peer,native,mode);
-      const current=create?head([]):(await observeHead(scopedReader,id,signal)).head;
+      const current=create?head([]):(await recentHead(scopedReader,id,signal)).head;
       if(!create)checkRead();
       this.journal.put({id,ws,mode,provider:thread.modelProvider},'binding',peer,binding_id);
       const [where,from]=await Promise.all([this.presence(thread,pool.members.get(id)),this.forkedFrom(thread)]);
@@ -361,7 +361,7 @@ export class Host{
         this.journal.put({saved:true},'persisted',newId);
         const from=await this.forkedFrom(fresh);
         const where=await this.presence(fresh,writer);
-        const current=await observeHead(this.domain.reader,newId);
+        const current=await recentHead(this.domain.reader,newId);
         return {receipt:receipt(x),session_id:newId,binding_id:newBinding,mode:'continue',
           session:{...entry(native,ws,sourceTitle(fresh)||inherited||DEFAULT_FORK_TITLE,false,where),
             ...(from?{forked_from:from}:{})},
@@ -426,22 +426,23 @@ export class Host{
       return toolView(result,writable&&space.write.includes(peer));
     }
     if(op.startsWith('changes.'))return (feed?.changes??new Changes()).read(x);
-    const fresh=w&&!this.journal.get('persisted',id)&&!w.info.thread?.turns?.length&&!w.attempt;
+    const persisted=this.journal.get('persisted',id);
+    const fresh=w&&!persisted&&!w.info.thread?.turns?.length&&!w.attempt;
     const t=fresh?w.info.thread:(await reader.call('thread/read',{threadId:id,includeTurns:false})).thread;
     if(t.id!==id||!samePath(t.cwd,space.root)||binding.provider!==t.modelProvider)throw new Rejection('stale_binding');
     if(x.route?.import){
       const result:Native=!fresh&&x.route.native_window===4
-        ?await readWindow(x,scopedReader,id,signal)
+        ?await recentCodex(x,scopedReader,id,this.journal,checkRead,signal)
         :await importPage(x,fresh?[]:await history(scopedReader,id,signal),signal);
       checkRead();
-      if(result.records?.length||Number(result.checkpoint?.extent)>0)this.journal.put({saved:true},'persisted',id);
+      if(!persisted&&(result.records?.length||Number(result.checkpoint?.extent)>0))this.journal.put({saved:true},'persisted',id);
       return toolView(result,writable&&space.write.includes(peer));
     }
     const revision=async()=>{
       if(fresh)return head([]);
-      const observed=await observeHead(scopedReader,id,signal);
+      const observed=await recentHead(scopedReader,id,signal);
       checkRead();
-      if(observed.length)this.journal.put({saved:true},'persisted',id);
+      if(!persisted&&observed.length)this.journal.put({saved:true},'persisted',id);
       return observed.head;
     };
     // Listing options depends on the bound provider, not on every turn.
@@ -458,7 +459,7 @@ export class Host{
       ?await nativeTurn(reader,id):undefined;
     const duringTurn=op==='message.submit'&&(body.mode==='steer'||body.mode==='queue');
     // A stream can advance between keystrokes. Pin both operations to the
-    // active attempt. Starting a new turn still requires the exact history.
+    // active attempt. Starting a new turn still requires the current native tail.
     if(!duringTurn&&x.if_match?.head&&current!==x.if_match.head)throw new Rejection('stale_revision');
     checkDeadline(signal);
     const settings=this.journal.get(...key);
@@ -562,7 +563,7 @@ export class Host{
     if(this.install.sharedEndpoint&&t.status?.type==='active'&&!w?.active)throw new Rejection('external_locked');
     const writer=await this.open(peer,id,space.root,x,signal,t);
     return writer.write(async()=>{
-      if(writer.active||!fresh&&(await observeHead(reader,id,signal)).head!==current)throw new Rejection('stale_revision');
+      if(writer.active||!fresh&&(await recentHead(reader,id,signal)).head!==current)throw new Rejection('stale_revision');
       if(!fresh){
         const queue=await readQueue(preflight(writer.rpc,signal),id);
         if(queue.items.length&&body.acknowledged_queue_revision!==queue.queue_revision)

@@ -18,7 +18,7 @@ loopback protocol:
 | Operation | Behaviour |
 | --- | --- |
 | `catalog` | Lists configured workspaces and Pi sessions discovered through Pi's `SessionManager`. Requires the Pi package (see Requirements). |
-| `open` | Resolves a Pi session file by native ID, verifies its `cwd` against the workspace, projects history, and (in `continue` mode) acquires an exclusive session lease. A read grant can open history but cannot submit; `continue` mode requires the workspace continue grant. A requester cannot assert ownership; the adapter records adoption locally. Only the peer recorded by that continue open may submit. |
+| `open` | The fallback directory lookup and workspace selection read only the session header. Open verifies the native ID and workspace, reads the file to reconstruct the active branch, projects history and acquires an exclusive session lease in `continue` mode. A read grant can open history but cannot submit; `continue` mode requires the workspace continue grant. A requester cannot assert ownership; the adapter records adoption locally. Only the peer recorded by that continue open may submit. |
 | `create` | Spawns Pi with a deterministic session ID, verifies the created ID, writes a binding, and acquires the lease. Requires the workspace create grant; it does not imply a continue grant. |
 | `read` | Re-projects the session file, pages by native entry position at 64 entries / 1 MiB, and returns `next_native_position`, `has_more`, `adaptation_complete`, and gaps. Never drains live frames. |
 | `submit` | Checks the journal before the lease so a lost receipt returns the original state. Requires an existing continue open by the same peer and the workspace continue grant. Single-flights runtime creation, rejects while Pi is streaming or compacting (`session_busy`), waits for `agent_settled`, diffs projected events by native entry identity, stages and acknowledges outbox entries, and reports the resulting state. |
@@ -88,8 +88,8 @@ repository in the Rovewire `dsh2pi` design workspace
 | --- | --- |
 | Node.js | `>=22.19.0` (`package.json` engines). Verified locally on Node `24.17.0`; CI covers Node `22.19.0` and `24` on Linux. |
 | npm | Any npm that supports lockfile v3; verified with npm `11.13.0`. |
-| Pi CLI | `1.8.0`, invoked as `pi --mode rpc`. Pass the JS bundle path (`dist/bundle/cli.js`), not the Windows `.cmd` shim. |
-| Pi package | `@earendil-works/pi-coding-agent@1.8.0` (optional peer). Needed for session discovery. Install it or point `piPackageEntry` at its `dist/index.js`. |
+| Pi CLI | A matching installation, invoked as `pi --mode rpc`. Pass the JS bundle path (`dist/bundle/cli.js`), not the Windows `.cmd` shim. |
+| Pi package | `@earendil-works/pi-coding-agent` (optional peer). Needed for session discovery. Install it or point `piPackageEntry` at its `dist/index.js`. |
 | CLI | `pi-rovewire serve` from `dist/cli.js` after `npm run build`. |
 
 CI covers the Linux package and installed Pi CLI with a local provider.
@@ -114,7 +114,7 @@ The opt-in real Pi integration test:
 npm run test:real
 ```
 
-It expects Pi 1.8.0 to be installed. By default the test resolves the package
+It expects a compatible Pi installation. The development fixture uses 1.8.0. By default the test resolves the package
 through the local install; set the CLI and package explicitly if it is installed
 somewhere Node cannot resolve:
 
@@ -361,4 +361,4 @@ Use a matching Gateway. The authenticated connector imports the active branch, s
 
 Use a discovered command ID and text arguments for explicit command invocation. Streaming text guidance and follow-up requests require the current attempt ID. A queued acknowledgment does not establish delivery. Manual compaction reads back the native boundary and returns scoped identifiers. Unsupported ranges and busy sessions are refused. A provider timeout can leave the result unknown.
 
-Run `npm run typecheck`, `npm test` and `npm run build`. Run `npm run test:real` to enable the isolated provider automatically. To test another compatible installation, set both `PI_ROVEWIRE_CLI` and `PI_ROVEWIRE_PACKAGE`. Discovery can resolve the original SessionManager module directly for the checked 1.8.0 and 1.10.0 package layouts. Other distributions retain their public entry.
+Run `npm run typecheck`, `npm test` and `npm run build`. Run `npm run test:real` to enable the isolated provider automatically. To test another compatible installation, set both `PI_ROVEWIRE_CLI` and `PI_ROVEWIRE_PACKAGE`. Discovery checks the selected package, bundled CLI and session manager paths. The reported version comes from that installation. A new version still needs the expected file layout and compatible runtime interfaces. See the [history window standard](../../docs/native-history-windows.md).

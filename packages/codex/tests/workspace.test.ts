@@ -4,9 +4,19 @@ import {mkdtempSync,mkdirSync,symlinkSync,rmSync,writeFileSync,readFileSync,read
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {localPath} from '@rovewire-labs/common/workspace';
-import {inventory} from '../src/store.js';
+import {inventory,provenance} from '../src/store.js';
 import {samePath} from '../src/catalog.js';
+import {location} from '../src/wsl.js';
 import {qualify} from '../src/compatibility.js';
+
+test('only explicit WSL shares select a distro and Linux path',()=>{
+  for(const server of ['wsl.localhost','wsl$']){
+    assert.deepEqual(location('\\\\'+server+'\\Ubuntu-24.04\\home\\User A\\.codex'),
+      {distro:'Ubuntu-24.04',path:'/home/User A/.codex'});
+  }
+  for(const path of ['C:\\work','\\\\server\\share\\home','\\\\wsl$\\-flag\\home',
+    '\\\\wsl.localhost\\Ubuntu\\home\\..\\windows','/home/example'])assert.equal(location(path),undefined);
+});
 
 test('rejected kernel qualification removes only its private working directory',async t=>{
   const root=realpathSync.native(mkdtempSync(join(tmpdir(),'probe-')));
@@ -56,4 +66,35 @@ test('extended local paths, WSL drive mounts and junctions retain directory iden
   symlinkSync(join(dir,'work'),join(dir,'alias'),'junction');
   assert.ok(samePath(join(dir,'work'),join(dir,'alias')));
   assert.ok(!samePath(join(dir,'work'),dir));
+});
+
+test('a binary upgrade preserves the same native store but cannot adopt a replacement',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'codex-upgrade-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'codex-source.json');
+  const ids=new Map([['state_5.sqlite','original']]);
+  writeFileSync(file,JSON.stringify({format:1,root:'home',kernel:'prior-file',version:'prior-release',files:[...ids]}));
+  const source=provenance(dir,'home');
+  source.check(ids);
+  assert.throws(()=>provenance(dir,'another').check(ids),/source_mismatch/);
+  const replaced=new Map([['state_5.sqlite','replaced']]);
+  assert.throws(()=>source.check(replaced),/source_mismatch/);
+  source.record(ids);
+  source.check(ids);
+  assert.throws(()=>source.check(replaced),/source_mismatch/);
+  assert.deepEqual(JSON.parse(readFileSync(file,'utf8')),{format:2,root:'home',files:[...ids]});
+});
+
+test('observing a native turn does not copy or open the active journal',t=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'codex-commit-')));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const name='turn_metadata_1.sqlite';
+  writeFileSync(join(dir,name),'metadata');
+  writeFileSync(join(dir,name+'-journal'),'busy');
+  assert.throws(()=>inventory(dir,[name]),/store_busy/);
+  const active=inventory(dir,[name],true);
+  assert.deepEqual([...active.ids.keys()],[name]);
+  assert.deepEqual(active.files,[name]);
+  assert.throws(()=>inventory(dir,[],true),/incompatible_store/);
+  assert.throws(()=>inventory(dir,[name]),/store_busy/);
 });

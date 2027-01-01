@@ -382,6 +382,17 @@ test('history binds older pages to the original cut and exclusive before, checki
   })), true);
 });
 
+test('tail-anchored history can end above one only in its reserved range', () => {
+  const input = request('history.page');
+  const check = (cut: bigint) => validR4Reply(input, reply(input.op, {
+    view_id:'view', head:'11', cut:String(cut), records:[event(String(cut-1n)),event(String(cut))], has_more:false,
+  }));
+  assert.equal(check(2n**48n), true);
+  assert.equal(check(2n**47n), false);
+  assert.equal(check(2n**49n), false);
+  assert.equal(check(5n), false);
+});
+
 test('sync checks the complete suffix from after through latest_cursor without losing 64-bit precision', () => {
   const body = { view_id: 'view', after: '9007199254740992', limit: 2 };
   const input = request('sync.pull', body);
