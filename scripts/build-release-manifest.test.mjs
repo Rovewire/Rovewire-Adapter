@@ -38,7 +38,7 @@ function releaseZip(id, version, legacy = false) {
   }
   if (legacy) {
     const pkg = JSON.parse(files.get(prefix + 'package.json'));
-    for (const name of ['journal', 'server']) {
+    for (const name of ['journal', 'server', 'recent-history']) {
       delete pkg.exports['./' + name];
       files.delete(prefix + 'dist/' + name + '.js');
     }

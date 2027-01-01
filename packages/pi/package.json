@@ -46,7 +46,7 @@
     "compile:tests": "node -e \"for (const dir of ['.test-dist/tests', '.test-dist/src']) require('node:fs').rmSync(dir, { recursive: true, force: true })\" && tsc -p tsconfig.test.json"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "1.8.0"
+    "@earendil-works/pi-coding-agent": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {

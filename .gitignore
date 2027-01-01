@@ -28,3 +28,7 @@ Thumbs.db
 
 /packages/claude-code/src/native-history.ts
 /packages/antigravity/src/native-history.ts
+/packages/claude-code/src/tail-index.ts
+/packages/claude-code/src/transcript-index.ts
+/packages/antigravity/src/tail-index.ts
+/packages/antigravity/src/transcript-index.ts

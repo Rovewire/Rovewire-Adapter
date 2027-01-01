@@ -131,7 +131,7 @@ session to load changed project settings.
   Once the adapter has observed a session in the native list, a pending
   history check survives plugin restarts. Only a successful replay of
   that version clears the check.
-  The adapter compares the stored text with native history before appending
+  The adapter verifies the previous messages against native history before appending
   new messages. If an earlier message changed or disappeared, it returns
   `history_unavailable` and preserves the existing records. Local command
   output stays visible even if the agent leaves it out of its transcript.
@@ -148,6 +148,32 @@ session to load changed project settings.
   including tool rows, the adapter cannot confirm the compression.
   Later imports must match
   that transcript and any messages since, even if a question was repeated.
+
+## How history is stored
+
+See the [native history standard](../../docs/native-history-windows.md) for measurement limits. New passive imports of at least 256 visible messages store a single verified prefix. Each page reconstructs the requested events from the validated native replay. Imported pages keep deterministic identifiers. Local admissions keep their journal identifiers. A confirmed compaction can preserve the referenced records in the same transaction.
+
+For a new read-only ZCode session with at least 512 native rows and both history-first and resident range support, the driver requests only the latest snapshot and any required older ranges. Writer activation and explicit legacy imports can still require replay.
+
+When a driver supports loading and read-only replay, newly imported text
+uses references to the native message positions. The journal stores event
+identities, roles, original block identifiers, a count and a digest of the
+verified prefix. Repeated messages keep separate positions. A later replay
+can replace a newly admitted local text payload with a reference only if it
+reproduces the complete original blocks. The journal keeps older entries,
+unconfirmed turns, local output and content the driver cannot reproduce.
+It also retains referenced messages at confirmed compaction if the agent
+may discard them. A driver without passive replay retains the recovery
+journal and cannot be opened for a read-only import.
+
+A read-only binding can reuse metadata after restart. The first page then
+loads the native session passively and verifies its history. A missing
+grant prevents this load. The host keeps recently verified replays in
+memory with targets of eight sessions and 32 MiB of estimated payload.
+Active and reserved sessions may temporarily exceed those targets. A
+cold page may need a new agent process. ACP replay retains its existing
+limits of 8,192 message groups and 16 MiB of text per load. No prompt is
+sent during recovery.
 
 ## Development checks
 

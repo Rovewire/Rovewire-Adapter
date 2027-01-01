@@ -58,6 +58,8 @@ export class TurnHistory {
     this.pending.set(session, {attempt, baseline});
   }
 
+  baseline(session: string) { return this.pending.get(session)?.baseline; }
+
   release(session: string, attempt: string) {
     if (this.pending.get(session)?.attempt === attempt) this.pending.delete(session);
   }
@@ -78,7 +80,7 @@ export class TurnHistory {
   }
 
   async read(x: LocalExchange, entries: readonly PiSessionEntry[], reasoning: boolean,
-    details: boolean, writer?: string) {
+    details: boolean, writer?: string, segment=false) {
     const {session_id:session, binding_id:scope} = x.target;
     const run = this.pending.get(session);
     // The SDK can flush its JSONL before agent_settled. Never let a reader
@@ -115,7 +117,7 @@ export class TurnHistory {
       }
       return rows;
     };
-    const window = await historyPage(x, entries, project, count);
+    const window:Row = segment ? {records:entries.flatMap(project)} : await historyPage(x, entries, project, count);
     if (writer && Array.isArray(window.records)) {
       for (const event of window.records as Row[]) {
         const entry = ends.get(event.key);

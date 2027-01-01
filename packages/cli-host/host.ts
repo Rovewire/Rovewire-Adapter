@@ -1,12 +1,14 @@
-import {claudeHistory,antigravityHistory,inWorkspace,type NativeThread} from './native-history.js';
-import { randomUUID } from 'node:crypto';
+import {claudeHistory,antigravityHistory,readAntigravityThread,inWorkspace,type NativeThread,type TranscriptView} from './native-history.js';
+import {TailIndex,anchored,type Bookmarks} from './tail-index.js';
+import {TranscriptIndex} from './transcript-index.js';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { join } from 'node:path';
 import type { Installation } from './installation.js';
-import { Journal, type Decision, type Session } from './journal.js';
+import { Journal, textBlocks, type Decision, type Session, type NativePrefix } from './journal.js';
 import { idle, TurnWindow } from '@rovewire-labs/common/live-window';
 import { lanes, manifest, reads } from '@rovewire-labs/common/manifest';
 import {
-  alias, entry, exchange, isWrite, receipt, Rejection, respond, row, status,
+  alias, entry, exchange, isWrite, receipt, record, Rejection, respond, row, status,
   type LocalExchange, type Row,
 } from '@rovewire-labs/common/session-exchange';
 
@@ -23,7 +25,54 @@ type Active = {
 };
 const maximumWriters = 4;
 const maximumText = 64 * 1024;
-const head = (s: Session) => alias(s.id, s.sequence);
+const head = (s: Session) => s.nativePrefix
+  ? alias(s.id, s.sequence, s.nativePrefix.digest) : alias(s.id, s.sequence);
+
+// ACP loadSession returns an entire immutable replay. Preserve the wire
+// digest of [id, messages] while avoiding one large JSON string per page.
+const replayHashes=new WeakMap<object,{id:string;points:Hash[]}>();
+function digestAt(id:string,messages:TranscriptView,at:number) {
+  if (!Array.isArray(messages)) return messages.revision(at);
+  if (!Number.isSafeInteger(at)||at<0||at>messages.length)throw new Rejection('history_unavailable');
+  let saved=replayHashes.get(messages);
+  if (!saved || saved.id!==id) {
+    saved={id,points:[createHash('sha256').update('['+JSON.stringify(id)+',[')]};
+    replayHashes.set(messages,saved);
+  }
+  const block=Math.min(Math.floor(at/256),saved.points.length-1);
+  const hash=saved.points[block]!.copy();
+  for(let i=block*256;i<at;i++) {
+    if(i)hash.update(',');
+    hash.update(JSON.stringify(messages[i]));
+    if((i+1)%256===0)saved.points.push(hash.copy());
+  }
+  return hash.update(']]').digest('hex');
+}
+
+function nativePrefix(id:string, messages:TranscriptView, count:number): NativePrefix {
+  const revisions = new Map<number,string>();
+  return {
+    count,
+    revision(at) {
+      if (!revisions.has(at)) revisions.set(at,digestAt(id,messages,at));
+      return revisions.get(at)!;
+    },
+    text(at,role) {
+      const value=messages.at(at-1);
+      if(!value || role!==value.role)throw new Rejection('history_unavailable');
+      return value.text;
+    },
+    read(at) {
+      const value=messages.at(at-1);
+      if(!value)throw new Rejection('stale_cursor');
+      const {role,text}=value;
+      const message_id=alias(id,'native',at);
+      return record(alias(id,at),'message.committed',message_id,{
+        message_id,role,blocks:textBlocks(message_id,text),
+      });
+    },
+  };
+}
 const occupancy = (s: Session) => s.uncertain ? 'external_unknown' : s.active ? 'managed_active' : 'detached_idle';
 const stateKinds = ['session.state', 'session.controls', 'session.permissions'];
 
@@ -72,8 +121,46 @@ export class Host {
   }
 
   private readonly discovered = new Map<string,NativeThread>();
+  // Discovered sessions can outlive open bindings. Retain only recent
+  // offset tables. An in-flight reader keeps its own immutable index.
+  private readonly replays=new WeakMap<NativeThread,Promise<TranscriptView>>();
+  private readonly indexed = new Map<NativeThread,number>();
+  private async transcript(item:NativeThread,session:Session) {
+    const id=session.id;
+    const prefix=session.nativePrefix;
+    const fixed=!!prefix && session.sequence>prefix.count;
+    // Never change the positions of messages with admitted local turns.
+    const store:Bookmarks|undefined=this.install.name==='claude-code' ? {
+      ...(fixed && !anchored(prefix.count) && {legacy:{prefix,...(session.nativeTail && {tail:session.nativeTail})}}),
+      ...(session.nativeTail && {settled:session.nativeTail.count}),
+      load:()=>this.journal.find('tail-index-v1',id),
+      save:value=>this.journal.remember(value,'tail-index-v1',id),
+      fixed,
+    } : undefined;
+    const messages=await item.read(id,store).catch(()=>{throw new Rejection('history_unavailable')});
+    this.indexed.delete(item);
+    if(!Array.isArray(messages)) {
+      // Bound retained index metadata across bindings. Evicting after
+      // eight files made a rotating set of active sessions scan on every poll.
+      this.indexed.set(item,messages instanceof TranscriptIndex || messages instanceof TailIndex ? messages.weight : 2*1024*1024);
+      let weight=0;
+      for(const cost of this.indexed.values())weight+=cost;
+      for(const [prior,cost] of this.indexed) {
+        if(prior===item || (this.indexed.size<=128 && weight<=256*1024*1024))break;
+        this.indexed.delete(prior);
+        prior.releaseIndex?.();
+        weight-=cost;
+      }
+    }
+    return messages;
+  }
   get busy(){return this.writers.size>0}
+  private discoveryEnabled=false;
   async discoverHistory() {
+    this.discoveryEnabled=true;
+    for(const item of this.discovered.values())item.releaseIndex?.();
+    this.discovered.clear();
+    this.indexed.clear();
     const roots=new Set(Object.values(this.install.workspaces).map(w=>w.root));
     if(!roots.size)return;
     const items=this.install.name==='antigravity'?await antigravityHistory(this.install,roots):claudeHistory(this.install.home,roots,this.install.env.CLAUDE_CONFIG_DIR);
@@ -85,7 +172,7 @@ export class Host {
         const previous=known.get(item.id);
         if(previous){
           // The installation's journal survives changes to the host generation.
-          if(!previous.sequence)this.discovered.set(previous.id,item);
+          if(!previous.sequence || previous.nativePrefix)this.discovered.set(previous.id,item);
           continue;
         }
         const id=alias(this.install.host,workspace,item.id);
@@ -97,19 +184,116 @@ export class Host {
     }
   }
 
-  private async loadHistory(id:string,root:string){
+  // Some headless Antigravity sessions do not appear in session/list
+  // until resumed. The ID must come from this installation's own writer.
+  private headless(session:Session):NativeThread|undefined {
+    if(this.install.name!=='antigravity' || !session.native || !this.discoveryEnabled)return;
+    const target={id:session.native,cwd:session.root};
+    return {...target,title:session.title,read:()=>readAntigravityThread(this.install,target,[target.cwd])};
+  }
+
+  private async loadHistory(id:string,root:string,workspace:string,submitting=false) {
     const session=this.journal.session(id,root);
-    if(!session.native||session.sequence)return;
-    const item=this.discovered.get(id);
-    if(!item||!inWorkspace(item.cwd,root)||item.id!==session.native)throw new Rejection('history_unavailable');
-    const messages=await item.read();
-    this.journal.atomic(()=>{
-      const fresh=this.journal.session(id,root);
-      if(fresh.sequence)return;
-      for(const message of messages)this.journal.message(fresh,message.role,message.text);
-      this.journal.save(fresh);
-    });
-    this.discovered.delete(id);
+    if(session.workspace!==workspace)throw new Rejection('grant_denied');
+    // Old installations may have admitted turns with no native prefix.
+    // Their original receipts and checkpoints must remain valid.
+    if(!session.native || (session.sequence && !session.nativePrefix))return;
+    let item=this.discovered.get(id);
+    if(!item && session.nativePrefix?.count===0 && session.nativeTail) {
+      item=this.headless(session);
+      if(item)this.discovered.set(id,item);
+    }
+    if(!item || !inWorkspace(item.cwd,root) || item.id!==session.native)throw new Rejection('history_unavailable');
+    // Only concurrent passive readers may share one ACP process. Never
+    // reuse a settled load, or share a precondition with an active writer.
+    let messages:TranscriptView;
+    if(this.install.name==='antigravity' && !submitting && !this.writers.has(id)) {
+      const load=this.replays.get(item)??this.transcript(item,session);
+      this.replays.set(item,load);
+      try {messages=await load}
+      finally {if(this.replays.get(item)===load)this.replays.delete(item)}
+    } else {
+      this.replays.delete(item);
+      messages=await this.transcript(item,session);
+    }
+    if(submitting && (messages instanceof TranscriptIndex || messages instanceof TailIndex))
+      messages.verifyRecent();
+    const current=this.journal.session(id,root);
+    if(current.native!==item.id || current.workspace!==workspace || this.discovered.get(id)!==item)
+      throw new Rejection('stale_revision');
+    const fixed=current.sequence>(current.nativePrefix?.count??0);
+    if(fixed && !current.nativePrefix)throw new Rejection('stale_revision');
+    const count=fixed ? current.nativePrefix!.count : messages.length;
+    if(messages.length<count)throw new Rejection('history_unavailable');
+    const prefix=nativePrefix(id,messages,count);
+    const digest=prefix.revision(count);
+    if(current.nativeTail && prefix.revision(current.nativeTail.count)!==current.nativeTail.digest)
+      throw new Rejection('history_unavailable');
+    const tail=current.nativeTail;
+    // A local admission already has durable public event IDs. Extend only
+    // an exact settled tail with newly observed native message references.
+    if(tail && tail.count<messages.length && tail.sequence===current.sequence &&
+        !current.active && !current.uncertain && !this.writers.has(id)) {
+      this.journal.atomic(()=>{
+        const append=(at:number,role:'user'|'assistant')=>{
+          const message_id=alias(id,'native',at);
+          this.journal.event(current,'message.committed',message_id,{
+            message_id,role,blocks:{native:at,block:message_id},
+          });
+        };
+        if(messages instanceof TailIndex)messages.appendRoles(tail.count,append);
+        else for(let at=tail.count+1;at<=messages.length;at++)append(at,messages.at(at-1)!.role);
+        current.nativeTail={count:messages.length,digest:prefix.revision(messages.length),sequence:current.sequence};
+        this.journal.save(current);
+      });
+    }
+    if(current.nativePrefix?.digest!==digest) {
+      if(fixed)throw new Rejection('history_unavailable');
+      if(current.nativePrefix?.digest!==session.nativePrefix?.digest)throw new Rejection('stale_revision');
+      current.nativePrefix={count,digest};
+      current.sequence=count;
+      this.journal.save(current);
+    }
+    if(messages instanceof TailIndex) {
+      if(submitting) {
+        messages.pin(count);
+        messages.commit();
+      }
+      return {...prefix,window:messages};
+    }
+    return prefix;
+  }
+
+  private tailPage(session:Session,route:Row,op:string,body:Row,prefix:NativePrefix,index:TailIndex) {
+    if(route.native_window!==4) {
+      const early=index.legacy(route,prefix.count,session.sequence,(offset,message)=>{
+        const id=alias(session.id,'native-byte',offset);
+        return record(alias(id,'history'),'message.committed',id,{
+          message_id:id,role:message.role,blocks:textBlocks(id,message.text),
+        });
+      });
+      if(early)return early;
+    } else if(op==='history.page') {
+      const last=body.before===undefined ? Number(body.through??session.sequence) : Number(body.before)-1;
+      const limit=Number(body.limit??50);
+      if(last>session.sequence || !Number.isSafeInteger(last))throw new Rejection('stale_cursor');
+      if(!Number.isSafeInteger(limit) || limit<1 || limit>256)throw new Rejection('invalid_request');
+      if(prefix.count && last-limit<prefix.count) {
+        const bound=Math.min(last,prefix.count);
+        index.prepare(bound,limit-(last-bound),true);
+      }
+      if(index.floor) {
+        if(last<index.floor)throw new Rejection('stale_cursor');
+        body={...body,after:String(Math.max(Number(body.after??0),index.floor-1))};
+      }
+    }
+    if(route.native_window===4 && op!=='history.page' && anchored(prefix.count) &&
+        !anchored(Number(body.after??0)))throw new Rejection('stale_cursor');
+    const page=this.journal.history(session,route,op,body,prefix);
+    if(route.native_window===4 && op==='history.page' && anchored(index.floor) && !page.has_more)
+      Object.assign(page.checkpoint,{floor:String(index.floor)});
+    index.commit();
+    return page;
   }
 
   private workspace(peer: string, key: string) {
@@ -150,19 +334,34 @@ export class Host {
       const open = op === 'session.create' || op === 'session.bind';
       const write = open ? op === 'session.create' || body.mode === 'continue'
         : isWrite(op);
-      if (write && !ws.write.includes(peer) || op === 'session.create' && !ws.create.includes(peer)) {
-        throw new Rejection('grant_denied');
-      }
+      const authorize=()=>{
+        const current=this.workspace(peer,workspace);
+        if(current!==ws || (write && !current.write.includes(peer)) ||
+          (op==='session.create' && !current.create.includes(peer)) || signal?.aborted || this.closing)
+          throw new Rejection('grant_denied');
+      };
+      authorize();
 
-      if(op==='session.bind')await this.loadHistory(String(body.native_handle),ws.root);
-      if (open) return this.decide(peer, x, () => this.open(peer, x, ws.root));
+      if(op==='session.bind')await this.loadHistory(String(body.native_handle),ws.root,workspace);
+      if (open) {
+        authorize();
+        return this.decide(peer, x, () => this.open(peer, x, ws.root));
+      }
       const binding = this.binding(peer, target.session_id, workspace);
       const writable = ws.write.includes(peer) && binding.mode === 'continue' && x.route?.mode === 'continue';
       if (write && !writable) throw new Rejection('grant_denied');
+      const history = x.route?.import === true && ['history.page', 'sync.snapshot', 'sync.pull'].includes(op);
+      const prefix = history || (op==='message.submit' && !this.journal.find('receipt',peer,x.request_id))
+        ? await this.loadHistory(binding.session,ws.root,workspace,op==='message.submit') : undefined;
+      authorize();
       const session = this.journal.session(binding.session, ws.root);
       const writer = this.writers.get(session.id);
-      if (x.route?.import === true && ['history.page', 'sync.snapshot', 'sync.pull'].includes(op)) {
-        return this.journal.history(session, x.route, op, body);
+      if (history) {
+        if(prefix && 'window' in prefix && prefix.window instanceof TailIndex) {
+          try {return this.tailPage(session,x.route!,op,body,prefix,prefix.window)}
+          finally {prefix.window.finishPage()}
+        }
+        return this.journal.history(session, x.route!, op, body, prefix);
       }
       if (op === 'live.baseline') return writer?.window.baseline() ?? idle();
       if (op === 'live.pull') {
@@ -216,7 +415,8 @@ export class Host {
           throw new Rejection('unsupported_capability');
         }
         const own = writer && writer.peer === peer && writable;
-        return status(this.capabilities, head(session), occupancy(session), writable && !session.uncertain, { permissions: permissions(session), ...(choices.length && { model: current() }) }, {
+        return status(this.capabilities, head(session), occupancy(session), writable && !session.uncertain, {
+          truncated:false,permissions: permissions(session), ...(choices.length && { model: current() }) }, {
           ...(own ? { source: 'panel', can_cancel: true, active_attempt_id: writer.window.attempt, turn_id: writer.window.turn } : {}),
         });
       }
@@ -338,6 +538,33 @@ export class Host {
     };
   }
 
+  // Prefer exact references when a native CLI persisted both messages.
+  // The normal journal remains the recovery source for an incomplete turn
+  // or a driver which did not persist this pair in its native profile.
+  private async confirmedTurn(session:Session,prompt:string,answer:string) {
+    if(!this.discoveryEnabled || !session.native || !answer)return;
+    try {
+      let item=this.discovered.get(session.id)??this.headless(session);
+      if(!item && this.install.name==='claude-code') {
+        const found=claudeHistory(this.install.home,new Set([session.root]),
+          this.install.env.CLAUDE_CONFIG_DIR,[],session.native);
+        if(found.length!==1)return;
+        item=found[0];
+      }
+      if(!item || item.id!==session.native || !inWorkspace(item.cwd,session.root))return;
+      const messages=await this.transcript(item,session);
+      const through=messages.length;
+      const a=messages.at(through-2), b=messages.at(through-1);
+      if(a?.role!=='user' || a.text!==prompt || b?.role!=='assistant' || b.text!==answer)return;
+      const prior=session.nativeTail??session.nativePrefix;
+      if(prior && (through!==prior.count+2 || digestAt(session.id,messages,prior.count)!==prior.digest))return;
+      if(!prior && through!==2)return;
+      this.discovered.set(session.id,item);
+      session.nativePrefix??={count:0,digest:alias(session.id,[])};
+      return {through,digest:digestAt(session.id,messages,through)};
+    } catch {return;}
+  }
+
   private async execute(writer: Active, session: Session, prompt: string) {
     let outcome: 'completed' | 'failed' | 'interrupted' | 'unknown' = 'unknown';
     let gap: 'authentication' | 'provider_ineligible' | undefined;
@@ -371,8 +598,10 @@ export class Host {
       if (gap || code === 'execution_failed') outcome = 'failed';
     }
     try {
+      const confirmed=outcome==='completed' ? await this.confirmedTurn(session,prompt,text) : undefined;
       this.journal.atomic(() => {
-        if (outcome === 'completed') this.journal.message(session, 'assistant', text);
+        if (confirmed) this.journal.referenceTurn(session,confirmed.through,confirmed.digest);
+        else if (outcome === 'completed') this.journal.message(session, 'assistant', text);
         if (gap) {
           this.journal.event(session, 'gap.recorded', writer.window.turn, {
             code: gap, path: '/assistant', disposition: 'not_recorded', required: false, recoverable: gap === 'authentication',
@@ -394,6 +623,8 @@ export class Host {
     const active = [...this.writers.values()];
     for (const writer of active) writer.abort.abort();
     await Promise.all(active.map(writer => writer.done));
+    for(const item of this.discovered.values())item.releaseIndex?.();
+    this.indexed.clear();
     this.journal.close();
   }
 }

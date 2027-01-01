@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { alias, Rejection } from '@rovewire-labs/common/session-exchange';
+import { textBlocks } from '@rovewire-labs/common/journal';
+import { alias, record, Rejection } from '@rovewire-labs/common/session-exchange';
 import { workspaceIdentity } from '@rovewire-labs/common/workspace';
 import { probeDirectory } from './installation.mjs';
 import { identifier, normalize } from './controls.mjs';
@@ -251,10 +252,10 @@ function committedText(blocks, agent) {
 // A checkpoint counts all events, including tools and turn boundaries. Compare
 // only committed text in order, even across pages. Never use text as a unique
 // identifier: identical requests and answers can legitimately occur twice.
-function prefix(journal, session, messages, agent) {
+function prefix(journal, session, messages, agent, source, matches) {
   let page;
   let turn;
-  let index = 0, sequence = 0;
+  let index = source?.count ?? 0, sequence = index;
   const base = journal.find('compression', session.id);
   if (base) {
     if (base.through > session.sequence || base.count > messages.length ||
@@ -278,7 +279,7 @@ function prefix(journal, session, messages, agent) {
   }
 
   do {
-    page = journal.history(session, {view_id:session.id, checkpoint:page?.checkpoint});
+    page = journal.history(session, {view_id:session.id, checkpoint:page?.checkpoint}, 'history.page', {}, source, true);
     for (const {kind, payload} of page.records) {
       sequence++;
       if (sequence <= base?.through) continue;
@@ -296,31 +297,110 @@ function prefix(journal, session, messages, agent) {
       if ((turn?.digest || turn?.noticesOnly) && payload.role === 'assistant') continue;
       const text = committedText(payload.blocks, agent);
       if (!text) continue;
+      const at=index;
       if (payload.role === 'assistant') matchAnswer(text);
       else {
         // User message boundaries stay exact, even for repeated prompts.
         const item = messages[index++];
         if (item?.role !== payload.role || item.text !== text) unavailable();
       }
+      if (matches && sequence >= session.referenceFrom && index===at+1 && messages[at].text===text)
+        matches.push({sequence,at:index,text});
     }
   } while (page.has_more);
   return index;
 }
 
+// Keep the latest, verified native replay in memory only. The owner may
+// evict it and reconstruct it from an explicitly read-only session load.
+function replaySource(messages,session) {
+  const id=session.id;
+  // Hash the native load once. Sparse in-memory hash states bound the
+  // cost of verifying a page boundary under the original digest format.
+  const hash=createHash('sha256'), anchors=[];
+  let bytes=0, oversized=false;
+  for(let i=0;i<messages.length;i++){
+    const {role,text}=messages[i];
+    const length=Buffer.byteLength(text);
+    if(length>384*1024) oversized=true;
+    bytes+=length+64;
+    if(i%256===0)anchors.push(hash.copy());
+    hash.update(JSON.stringify([role,text]));
+  }
+  const digest=hash.digest('hex');
+  return {
+    count:session.nativePrefix?.count ?? 0,
+    bytes, oversized,
+    revision(count) {
+      if (!Number.isSafeInteger(count)||count<0||count>messages.length) unavailable();
+      if (count===messages.length)return digest;
+      const block=Math.floor(count/256), partial=anchors[block].copy();
+      for(let i=block*256;i<count;i++){
+        const {role,text}=messages[i];
+        partial.update(JSON.stringify([role,text]));
+      }
+      return partial.digest('hex');
+    },
+    read(at) {
+      const item=messages[at-1];
+      if (!item) unavailable();
+      const key=alias(id,'replay',at-1);
+      return record(alias(id,at),'message.committed',key,{
+        message_id:key,role:item.role,blocks:textBlocks(key,item.text),
+      });
+    },
+    text(at,role) {
+      const item=messages[at-1];
+      if (!item || item.role!==role) unavailable();
+      return item.text;
+    },
+  };
+}
+
 // Called inside the same transaction that saves the session and the head.
-export function appendNativeHistory(journal, session, history, agent) {
+export function appendNativeHistory(journal, session, history, agent, passive) {
   if (!Array.isArray(history)) unavailable();
   const messages = [];
   for (const item of history) {
     if (!['user','assistant'].includes(item?.role) || typeof item.text !== 'string') unavailable();
     if (item.role === 'user' && identifier(item.guide) &&
         journal.find('zcode-guide', session.id, item.guide)?.guided === true) continue;
-    if (item.text) messages.push(item);
+    if (item.text) messages.push({role:item.role,text:item.text});
   }
-  const start = session.sequence ? prefix(journal, session, messages, agent) : 0;
+  if (!passive && session.nativeTail) unavailable();
+  const source=passive ? replaySource(messages,session) : undefined;
+  const prior=session.nativePrefix;
+  if (prior && (!source || source.revision(prior.count)!==prior.digest)) unavailable();
+  // A passively imported prefix has no local events. Represent it with
+  // one durable proof. Local continuations keep their existing event IDs.
+  if (source && (prior ? session.sequence===prior.count :
+      (session.imported || session.nativeRange) && !session.sequence && messages.length>=256)) {
+    if(source.oversized)throw new Rejection('payload_too_large');
+    session.sequence=source.count=messages.length;
+    session.nativePrefix={count:source.count,digest:source.revision(source.count)};
+    session.nativeTail={...session.nativePrefix,sequence:session.sequence};
+    return source;
+  }
+  const matches=source ? [] : undefined;
+  const start = session.sequence ? prefix(journal, session, messages, agent, source, matches) : 0;
+  let linked=session.nativeTail?.count ?? 0;
+  for (const {sequence,at,text} of matches??[]) {
+    if (journal.linkText(session,sequence,at,text)) linked=Math.max(linked,at);
+  }
   for (let i = start; i < messages.length; i++) {
     const item = messages[i];
     if (Buffer.byteLength(item.text) > 384 * 1024) throw new Rejection('payload_too_large');
-    journal.message(session, item.role, item.text);
+    if (!source) journal.message(session, item.role, item.text);
+    else {
+      const id=alias(session.id,'replay',session.sequence);
+      journal.event(session,'message.committed',id,{
+        message_id:id,role:item.role,blocks:{native:i+1,block:id},
+      });
+      linked=i+1;
+    }
+  }
+  if (linked) {
+    session.nativeTail={count:linked,digest:source.revision(linked),sequence:session.sequence};
+    return source;
   }
 }

@@ -20,6 +20,7 @@ export type HostSessionRequest =
       native_session_id: string;
       mode?: 'read' | 'continue';
       import_after?: string;
+      window_only?: boolean;
       max_entries?: number;
     }
   | {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { readdirSync, mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,6 +9,8 @@ import { registry, responses } from '@rovewire-labs/common/contract-data';
 import { valid, validReply } from '@rovewire-labs/common/manifest';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import { alias } from '@rovewire-labs/common/session-exchange';
+import { fileURLToPath } from 'node:url';
+import { connect as connectZcode } from '../zcode.mjs';
 import { Host } from '../host.mjs';
 import { config, failure, FixtureDriver } from './fixture-driver.mjs';
 
@@ -123,6 +126,43 @@ function rig(t, agent = 'opencode', version = '1.0.0') {
 }
 
 for (const agent of ['cline','copilot','cursor','hermes','kilo','kimi-code','minimax-code','opencode','qoder','zcode']) {
+  test(agent + ' keeps a large passive import virtual across restart, append and rewrite',async t=>{
+    const r=rig(t,agent);
+    r.native.capabilities.readOnlyReplay=true;
+    const content='native-only-'+randomUUID();
+    const history=Array.from({length:4096},(_,i)=>({
+      role:i%2?'assistant':'user',text:content+' '+i,
+    }));
+    r.native.sessions.set('origin',{cwd:r.root,title:'External',config,history});
+    await r.host.inventory();
+    const [item]=(await r.send('catalog.list')).sessions;
+    const route={import:true,native_window:4};
+    const s=await r.bind(item,'read',reader);
+    const first=await s.call('history.page',{limit:50},{route});
+    assert.equal(first.records.length,50);
+    assert.equal(first.records.at(-1).payload.blocks[0].text,content+' 4095');
+    const noRows=()=>{
+      const file=join(r.install.state,readdirSync(r.install.state).find(f=>f.endsWith('.sqlite')));
+      const db=new DatabaseSync(file,{readOnly:true});
+      try {assert.equal(db.prepare('SELECT count(*) AS n FROM events').get().n,0)}
+      finally {db.close()}
+      assert.ok(!readFileSync(file).includes(content));
+    };
+    await r.restart(noRows);
+    const again=await r.bind(item,'read',reader);
+    const resume={route:{...route,checkpoint:first.checkpoint}};
+    assert.deepEqual((await again.call('history.page',{limit:50},resume)).records,first.records);
+    history.push({role:'user',text:'extra'});
+    await r.host.inventory();
+    const updated=await r.bind(item,'read',reader);
+    const delta=await updated.call('sync.pull',{view_id:updated.view_id,after:first.checkpoint.head,limit:8},resume);
+    assert.deepEqual(delta.records.map(e=>e.payload.blocks[0].text),['extra']);
+    await r.restart(noRows);
+    history[3].text='unexpected rewrite';
+    await r.host.inventory();
+    await r.send('session.bind',{native_handle:item.native_handle,mode:'read'},
+      {peer:reader,error:'history_unavailable'});
+  });
   test(agent + ' serves the latest records directly and resumes the same snapshot', async t => {
     const r = rig(t, agent);
     const session = await r.create();
@@ -254,6 +294,79 @@ test('paged discovery imports only exact workspace matches and replays them once
   assert.equal(r.native.opens.at(-1).id, 'native-session');
   assert.equal((await s.history()).records.length, 2);
   assert.equal(r.native.prompts.length, 0);
+});
+
+for (const agent of ['cline','copilot','cursor','hermes','kilo','kimi-code','minimax-code','opencode','qoder','zcode']) {
+  test(agent + ' retains native references and restores a cold page without a prompt',async t=>{
+    const r=rig(t,agent);
+    r.native.capabilities.readOnlyReplay=true;
+    const original='private native reply '+randomUUID();
+    const reply='verified answer '+randomUUID();
+    const external={cwd:r.root,title:'Title',config,history:[
+      {role:'user',text:'first'},{role:'assistant',text:original},
+    ]};
+    r.native.sessions.set('owned',external);
+    await r.host.inventory();
+    const [item]=(await r.send('catalog.list')).sessions;
+    const first=await r.bind(item);
+    const {turn}=await first.begin('second');
+    turn.emit({type:'text',text:reply});
+    turn.finish();
+    const before=await first.settled();
+    await first.call('session.release');
+    external.history.push({role:'user',text:'again'},{role:'assistant',text:reply});
+    await r.host.inventory();
+    const checked=await r.bind(item,'read',reader);
+    const result=await checked.history();
+    assert.deepEqual(result.records.slice(0,before.records.length),before.records);
+    const last=await checked.call('history.page',{limit:2},{route:{import:true,native_window:4}});
+    assert.deepEqual(last.records.map(row=>row.payload.blocks[0].text),['again',reply]);
+    await r.restart(()=>{
+      const file=join(r.install.state,alias(agent,r.install.installationId)+'.sqlite');
+      const data=readFileSync(file);
+      assert.equal(data.includes(original),false);
+      assert.equal(data.includes(reply),false);
+    });
+    const opens=r.native.opens.length;
+    const cold=await r.bind(item,'read',reader);
+    assert.equal(r.native.opens.length,opens);
+    assert.deepEqual(await cold.history(),result);
+    assert.deepEqual(await cold.history(),result);
+    assert.equal(r.native.opens.length,opens+1);
+    assert.equal(r.native.prompts.length,1);
+    await r.restart();
+    external.history[1].text='rewritten';
+    await cold.call('history.page',{}, {route:{import:true},error:'history_unavailable'});
+    assert.equal(r.native.prompts.length,1);
+  });
+}
+
+test('idle native replays are evicted, checked on reuse and never load without a read grant',async t=>{
+  const r=rig(t);
+  r.native.capabilities.readOnlyReplay=true;
+  for(let n=0;n<9;n++)r.native.sessions.set('owned-'+n,{
+    cwd:r.root,title:'Chat '+n,config,history:[{role:'user',text:'row '+n}],
+  });
+  await r.host.inventory();
+  const {sessions}=await r.send('catalog.list');
+  assert.equal(sessions.length,9);
+  const views=[];
+  for(const item of sessions)views.push(await r.bind(item,'read',reader));
+  assert.equal(r.native.opens.length,9);
+  assert.equal((await views[8].history()).records[0].payload.blocks[0].text,'row '+sessions[8].title.at(-1));
+  assert.equal(r.native.opens.length,9);
+  const workspace=r.install.workspaces[workspace_id];
+  const prior=workspace.read;
+  workspace.read=[owner];
+  await views[0].call('history.page',{}, {route:{import:true},error:'grant_denied'});
+  assert.equal(r.native.opens.length,9);
+  workspace.read=prior;
+  const restored=await views[0].history();
+  assert.equal(restored.records[0].payload.blocks[0].text,'row '+sessions[0].title.at(-1));
+  assert.deepEqual(await views[0].history(),restored);
+  assert.equal(r.native.opens.length,10);
+  assert.equal(r.native.opens.at(-1).replay,true);
+  assert.equal(r.native.prompts.length,0);
 });
 
 test('an explicit model directory joins the pending picker without delaying state or permission reads', async t => {
@@ -1884,6 +1997,67 @@ test('only an observed native ZCode compact command enables context.compact', as
   turn.finish();
   await s.settled();
   assert.equal(r.native.prompts.length,1);
+});
+
+test('ZCode reads resident ranges from a large passive session across restart',async t=>{
+  const r=rig(t,'zcode');
+  r.native.capabilities.readOnlyReplay=true;
+  r.native.sessions.set('sess_old',{cwd:r.root,title:'Local',config,history:[]});
+  await r.host.inventory();
+  const [item]=(await r.send('catalog.list')).sessions;
+  const peer=fileURLToPath(new URL('./zcode-fixture.mjs',import.meta.url));
+  let size=131072;
+  r.native.connect=options=>connectZcode({...options,command:process.execPath,env:{FIXTURE_ROWS:String(size)},
+    args:[peer,'large-history','app-server','--stdio']});
+  await r.restart();
+  const s=await r.bind(item,'read',reader);
+  const route={import:true,native_window:4};
+  const first=await s.call('history.page',{limit:50},{route});
+  assert.equal(first.records.length,50);
+  assert.match(first.records.at(-1).payload.blocks[0].text,/^131072 /);
+  await r.restart();
+  const cold=await r.bind(item,'read',reader);
+  const resume={route:{...route,checkpoint:first.checkpoint}};
+  const page=await cold.call('history.page',{limit:50,before:first.checkpoint.first,
+    through:first.checkpoint.head},resume);
+  assert.equal(page.records.length,50);
+  assert.match(page.records.at(-1).payload.blocks[0].text,/^131022 /);
+  const delta=await cold.call('sync.pull',{view_id:cold.view_id,after:first.checkpoint.head,limit:8},resume);
+  assert.deepEqual(delta.records,[]);
+  size+=2;
+  const more=await cold.call('sync.pull',{view_id:cold.view_id,after:first.checkpoint.head,limit:8},resume);
+  assert.equal(more.records.length,2);
+  assert.match(more.records[1].payload.blocks[0].text,/^131074 /);
+  assert.equal(r.host.processCount,0);
+});
+
+test('a virtual prefix and a local continuation retain stable IDs across external appends',async t=>{
+  const r=rig(t);
+  r.native.capabilities.readOnlyReplay=true;
+  const history=Array.from({length:512},(_,i)=>({role:i%2?'assistant':'user',text:'message '+i}));
+  const external={cwd:r.root,title:'Local',config,history};
+  r.native.sessions.set('owned',external);
+  await r.host.inventory();
+  const [item]=(await r.send('catalog.list')).sessions;
+  const writer=await r.bind(item);
+  const route={import:true,native_window:4};
+  const latest=s=>s.call('history.page',{limit:10},{route});
+  const {turn}=await writer.begin('continue');
+  turn.emit({type:'text',text:'settled'});
+  turn.finish();
+  while ((await writer.state()).state==='busy') {
+    const view=await writer.state();
+    if (view.state==='busy')await writer.call('state.wait',{after:view.revision,timeout_ms:25000});
+  }
+  const before=await latest(writer);
+  assert.equal(before.records.at(-1).payload.status,'completed');
+  await writer.call('session.release');
+  external.history.push({role:'user',text:'another'},{role:'assistant',text:'answer'});
+  await r.restart();
+  await r.host.inventory();
+  const fresh=await latest(await r.bind(item,'read',reader));
+  assert.deepEqual(fresh.records.slice(0,-2),before.records.slice(2));
+  assert.deepEqual(fresh.records.slice(-2).map(e=>e.payload.blocks[0].text),['another','answer']);
 });
 
 test('rediscovery replays only the new tail and preserves cursors across restarts and repeated text', async t => {

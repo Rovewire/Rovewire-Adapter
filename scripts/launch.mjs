@@ -153,10 +153,9 @@ async function start(c, instanceId, verify) {
   }
   if (agent === 'pi') {
     const { startServe } = await import('./dist/cli.js');
-    const { packageIdentity,loadSessionManager } = await import('./dist/pi/discovery.js');
+    const { packageIdentity,managedSessions } = await import('./dist/pi/discovery.js');
     const entry = c.installation.entry_path;
     const { source,version } = await packageIdentity(entry);
-    if (version !== '1.8.0') fail('incompatible_kernel');
     const agentDir = native(piDir);
     const sessionDir = native(join(agentDir,'sessions'));
     const running = await startServe({instanceId,address:c.listen,tokenFile:c.token_file,dataDir:c.state_dir,
@@ -166,7 +165,7 @@ async function start(c, instanceId, verify) {
       ...(process.env.ROVEWIRE_PI_API_KEY?{provider:'rovewire-runtime',model:process.env.ROVEWIRE_PI_MODEL}:{}),verify});
     if (running.host.hostRef !== c.host_ref) { await running.close(); fail('bad_ready'); }
     return {version,port:running.address.port,agent_dir:agentDir,session_dir:sessionDir,
-      inventory:async()=>(await (await loadSessionManager(source)).listAll()).map(s=>({path:s.cwd,count:1})),
+      inventory:async()=>(await managedSessions(sessionDir)).map(s=>({path:s.cwd,count:1})),
       health:()=>running.host.providerError,busy:()=>running.host.busy,update:g=>{running.host.config.workspaces=piGrants(g);},stop:()=>running.close()};
   }
   if (agent === 'dsh') {

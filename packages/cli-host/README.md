@@ -4,20 +4,124 @@ Claude Code and Antigravity each build a private Host Session R3 connector.
 Use an installation per native profile. By default the connector lists its local
 journal. Set `ROVEWIRE_IMPORT_HISTORY=1` for the connector process to discover
 native sessions at startup within the installation's granted workspace roots.
-Claude Code reads bounded JSONL transcripts in the isolated profile's
+Claude Code reads native JSONL transcripts in the isolated profile's
 `.claude/projects` directory. Antigravity uses ACP session listing and loading.
-When first opened, a discovered thread imports user and assistant text and
-retains its native ID for continuation. A later scan does not merge external
-edits into an already imported transcript. Disabling discovery leaves journal
-entries intact. Removing a workspace grant hides its entries.
+A discovered conversation keeps its native ID. The connector saves the
+cursor and validation metadata and reads existing messages from the source on
+demand. It checks requested data before display. External appends remain
+visible on an imported transcript and after a settled local turn. A detected
+rewrite invalidates the old checkpoint. Once a local turn depends on the
+original prefix, a conflicting prefix prevents continuation. Keep native
+discovery enabled for these conversations.
+
+A pending prompt remains in the recovery journal during execution. If the
+native program persists an exact prompt and reply after the indexed prefix,
+the connector replaces the pending prompt with a reference and records the
+reply by reference. The binding, block IDs and receipts remain stable.
+Unverified or interrupted turns use the recovery journal. This change leaves
+previously imported journal events intact. A withdrawn grant hides its entries.
+
+## Large Claude Code histories
+
+### Opening a conversation
+
+Discovery checks the header in 16 KiB reads, up to 256 KiB, to obtain
+the first visible message and workspace. If metadata hides the title, it
+can look for a visible message within the last 2 MiB. A session without a
+usable title and workspace in either probe is skipped. Discovery does
+not build a message index.
+
+For a newly bound file of at least 256 KiB, the connector checks file
+identity and both edges, then walks backwards in 64 KiB steps to locate
+the newest visible row. The default R4 page requests 50 rows and allows
+one lookahead row to determine whether another page exists. The reader
+reuses parsed rows within that request and releases them afterwards.
+The opening page is an ordinary view. Reading earlier pages, submitting
+where authorized and caching recent messages do not wait for a background
+scan. An individual line is limited to 16 MiB. A reverse lookup stops
+after 18 MiB of input. A single jump requiring over 1,024 missing positions
+requires a fresh view. Sequential pages can continue to the beginning.
+
+The first visible tail position starts at 2^48. Cursors in [2^47, 2^49)
+are positions. Never use them to infer a message count. Contiguous pages
+decrease towards the beginning and increase with appends. The final page
+can end above one. R4 readers must follow `has_more` and `next`. Update
+the connector, gateway and clients together for this behavior. A stale
+view requires a new opening page. A legacy forward import still starts
+at the beginning and resumes with a private byte offset.
+
+### Restoring and checking a window
+
+The existing local SQLite recovery journal keeps a versioned checkpoint
+per session. It includes the source scope, file identity, change stamps,
+end offset, hashes of the first and last 4 KiB, cursor namespace, known
+oldest position and up to 192 message positions, lengths and SHA-256
+digests. It contains no transcript text. The host retains up to 128 recent
+indexes within a soft metadata budget of 256 MiB. This estimate covers
+neither native runtime memory nor the size of the journal on disk.
+
+1. After restart or eviction, validate the checkpoint and reread the two
+   edges. An unchanged open index needs no periodic file reads.
+2. On growth, verify the old end and record separator, then parse the new
+   range. If more than 4 MiB arrived on a view without local receipts,
+   start a fresh window at the tail. An admitted turn fixes the original
+   event numbering. Its settled suffix must be reconciled in order.
+   A large unjournaled suffix can require a second pass over the new range.
+3. Before submission check up to eight recently read records, with at most
+   32 KiB of raw data and delimiters. Validate workspace and session when
+   parsing a page. A retained marker can detect a changed row on access.
+   For an unread or evicted row there is no previous digest to compare.
+   An append may conceal an earlier edit. A prompt can be admitted before
+   a later page detects a conflict.
+4. On detected replacement, truncation, failed checks or conflicting
+   bytes, invalidate the view. An incompatible source under an admitted
+   turn prevents continuation. A partial write may need a retry.
+
+Smaller files use the numbered index. A live numbered reader can continue
+incrementally across the size threshold. Old numbered receipts without a
+saved position require one initial verification of their original prefix
+and tail. This migration can read the whole file once. Subsequent opens
+use the saved positions. A failed migration never renumbers a receipt.
+
+Antigravity uses its protocol's listing and load operations and retains a
+16 MiB limit on the total response stream for one query. A headless
+session can be absent from the list. The connector can verify an exact
+turn by loading the identifier returned by its own writer in the same
+workspace. After restart this fallback requires a previously verified
+local turn. A missing or conflicting replay cannot supply the page.
+
+To measure 1 GiB temporary transcripts, run the following command from
+a built `claude-code` package with sufficient scratch space. The minute
+test drives six submissions through a simulated local writer. It advances
+the timer and counts synchronous reads during each turn, background
+interval and empty pull. The large page test also exercises an explicit
+legacy page. Counters measure synchronous file reads in the connector,
+including bytes served by the operating system cache. SQLite internals
+and model context loading are outside this measurement. Neither test
+uses a model service.
+
+```sh
+ROVEWIRE_HISTORY_STRESS_MIB=1024 node --max-old-space-size=192 --test --test-name-pattern 'minute-spaced|large native JSONL' ../cli-host/tests/host.test.mjs
+```
+
+To exercise 100 bindings in a single host, use the following command.
+Each round appends an external message to every file, reads the deltas,
+runs local turns within the four-writer limit and measures one simulated
+minute plus an unchanged pull. The test also measures discovery, the first
+one-row read and reuse of all checkpoints after a host restart.
+
+```sh
+ROVEWIRE_HISTORY_SESSIONS=100 ROVEWIRE_HISTORY_ROUNDS=6 node --max-old-space-size=192 --test --test-name-pattern 'many native conversations' ../cli-host/tests/host.test.mjs
+```
 
 ## Start a connector
 
 From either connector directory, run `node ../../scripts/build-common.mjs`,
 `npm ci --ignore-scripts` and `npm run build`
 with Node 22.19 or newer. Use an official native executable on the same system.
-The version check accepts Claude Code 2.x from 2.1.220 and Antigravity 1.x
-from 1.6.1. Select the `claude` or `agy` executable directly (`.exe` on Windows).
+The connector reads the release identifier for diagnostics and checks
+the required streaming and continuation flags in the executable's help.
+Select the `claude` or `agy` executable directly (`.exe` on Windows).
 Shell wrappers, the IDE launcher and foreign-platform binaries are rejected.
 
 The local workbench launcher can provision the listener and grants. For a

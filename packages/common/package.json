@@ -30,6 +30,10 @@
       "types": "./dist/manifest.d.ts",
       "default": "./dist/manifest.js"
     },
+    "./recent-history": {
+      "types": "./dist/recent-history.d.ts",
+      "default": "./dist/recent-history.js"
+    },
     "./session-exchange": {
       "types": "./dist/session-exchange.d.ts",
       "default": "./dist/session-exchange.js"

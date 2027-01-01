@@ -1,3 +1,4 @@
+import {backend,wslPath} from './wsl.js';
 import {execFileSync} from 'node:child_process';
 import {lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,type BigIntStats} from 'node:fs';
 import {privateTempDirectory} from '@rovewire-labs/common/workspace';
@@ -6,27 +7,22 @@ import {inventory,evaluate,provenance} from './store.js';
 import {environment} from './process.js';
 import {Rpc,observeCreation} from './rpc.js';
 import {Rejection} from '@rovewire-labs/common/session-exchange';
-import data from "./compatibility-matrix.json" with {type:"json"};
-const matrix:Record<string,typeof data[keyof typeof data]>=data;
+import storage from './compatibility-matrix.json' with {type:'json'};
+const {generations}=storage;
 export const methods=['thread/list','thread/read','thread/turns/list','thread/items/list','modelProvider/list','model/list','permissionProfile/list'];
 export const questions=['item/commandExecution/requestApproval','item/fileChange/requestApproval','item/permissions/requestApproval','item/tool/requestUserInput','mcpServer/elicitation/request'];
-export function checkStore(files:string[],version:string,writer?:string){
-  if(files.length===0)return;
-  const row=matrix[version];
-  if(!row||!writer||row.writer!==writer||files.some(f=>{
+// The version is a diagnostic label. Both release and preview binaries
+// must demonstrate the required operations and pass the same storage probes.
+export function checkStore(files:string[]){
+  if(files.some(f=>{
     const base=f.replace(/-(wal|shm|journal)$/i,'');
-    return /\.(sqlite|db)$/i.test(base)&&(!row.generations.includes(base)||!files.includes(base));
-  }))
-    throw new Rejection('incompatible_store',{detected_version:version,remedy:'A verified desktop connection is required for this store.'});
+    return /\.(sqlite|db)$/i.test(base)&&(!generations.includes(base)||!files.includes(base));
+  }))throw new Rejection('incompatible_store');
 }
 export function versionOf(output:string){
-  const version=output.trim().match(/^codex-cli (0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/);
-  if(!version||version.slice(1,4).some(n=>!Number.isSafeInteger(+n))||
-    Number(version[1])===0&&(Number(version[2])<177||Number(version[2])===177&&Number(version[3])<3)||
-    version[4]&&!Object.hasOwn(matrix,version[0].slice(10)))
-    throw new Rejection('incompatible_kernel',{detected_version:version?.[0].slice(10)??'unknown',required_version:'0.177.3',
-      remedy:'Use the desktop kernel or upgrade the official CLI.'});
-  return version[0].slice(10);
+  const match=output.trim().match(/^codex-cli\s+(\S{1,128})$/);
+  if(!match||/[\p{Cc}\p{Cf}]/u.test(match[1]!))throw new Rejection('incompatible_kernel');
+  return match[1]!;
 }
 export async function qualify(exe:string,home:string,scratch:string,writer?:string){
   if(writer!==undefined)throw new Rejection('incompatible_store');
@@ -43,45 +39,51 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
   }finally{
     const current=lstatSync(dir,{bigint:true,throwIfNoEntry:false});
     if(current?.isDirectory()&&current.dev===created.dev&&current.ino===created.ino&&
-      current.birthtimeNs===created.birthtimeNs)rmSync(dir,{recursive:true,maxRetries:3});
+      current.birthtimeNs===created.birthtimeNs)rmSync(dir,{recursive:true,force:true,maxRetries:6});
   }
 }
 async function qualifyInDirectory(exe:string,home:string,scratch:string,initial:BigIntStats,dir:string){
-  const identity=()=>{const s=statSync(exe,{bigint:true});return [s.ino,s.size,s.mtimeNs,s.dev].join('/')};
+  const wsl=backend(home);
+  if(wsl&&(!initial.ino||wslPath(scratch)))throw new Rejection('incompatible_store');
+  const identity=()=>[exe,...(wsl?[wsl.exe]:[])].map(file=>{
+    const s=statSync(file,{bigint:true});
+    if(!s.isFile())throw new Rejection('invalid_host_binary');
+    return [s.ino,s.size,s.mtimeNs,s.dev].join('/');
+  }).join('|');
   const stamp=identity();
   const verify=()=>{if(stamp!==identity())throw new Rejection('incompatible_kernel')};
   const env=environment(dir);
-  const run=(...args:string[])=>execFileSync(exe,args,{cwd:dir,env,timeout:30000,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','ignore']});
+  const run=(...args:string[])=>execFileSync(wsl?.file??exe,wsl?wsl.launch(dir,args):args,
+    {cwd:dir,env,timeout:30000,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','ignore']});
   const version=versionOf(run('--version'));
   for(const experimental of [false,true]){
     const out=join(dir,experimental?'experimental':'default');mkdirSync(out);
-    run('app-server','generate-json-schema','--out',out,...(experimental?['--experimental']:[]));
+    run('app-server','generate-json-schema','--out',wsl?.toLinux(out)??out,...(experimental?['--experimental']:[]));
     for(const [key,list] of Object.entries({ClientRequest:[...methods,...(experimental?['thread/queue/list','thread/queue/add','thread/queue/delete','thread/queue/update','project/list','project/create']:[]),'thread/start','thread/resume','turn/start','turn/steer','turn/interrupt'],
       ServerRequest:questions,ServerNotification:['turn/started','turn/completed','item/started','item/completed','serverRequest/resolved','turn/diff/updated']})){
       const set=JSON.parse(readFileSync(join(out,key+'.json'),'utf8')).oneOf.map((s:any)=>s.properties.method.enum?.[0]??s.properties.method.const);
-      if(list.some(m=>!set.includes(m)))throw new Rejection('incompatible_kernel',{detected_version:version});
+      const missing=list.filter(m=>!set.includes(m));
+      if(missing.length)throw new Rejection('incompatible_kernel',{detected_version:version,missing});
     }
   }
-  const row=matrix[version];
-  if(!row)throw new Rejection('incompatible_kernel');
   const initialize=async (location:string)=>{
-    const probe=new Rpc({exe,home:location,version,verify},()=>{});
+    const probe=new Rpc({exe,home:location,version,verify,probeOnly:true,...(wsl&&{wsl})},()=>{});
     try{
       await probe.initialize();
     }finally{await probe.close()}
   };
   await initialize(dir);
-  const source=provenance(scratch,[initial.dev,initial.ino,initial.birthtimeNs].join('/'),stamp,version);
-  const inspect=()=>{
+  const source=provenance(scratch,[initial.dev,initial.ino,wslPath(home)?home:initial.birthtimeNs].join('/'));
+  const inspect=(identityOnly=true)=>{
     verify();
     const current=statSync(home,{bigint:true});
     if(initial.ino!==current.ino||initial.dev!==current.dev||realpathSync(home)!==home)throw new Rejection('store_changed');
-    return inventory(home,row.generations).ids;
+    return inventory(home,generations,identityOnly).ids;
   };
-  let known=inspect();
+  let known=inspect(false);
   source.check(known);
   const existing=readdirSync(home).length>0;
-  const confirm=existing?await evaluate(home,scratch,row.generations,dir,initialize):undefined;
+  const confirm=existing?await evaluate(home,scratch,generations,dir,initialize):undefined;
   let admitted=false;
   const check=()=>{
     const now=inspect();
@@ -91,7 +93,7 @@ async function qualifyInDirectory(exe:string,home:string,scratch:string,initial:
       confirm?.();
     }
   };
-  const installation={exe,version,home,verify:check};
+  const installation={exe,version,home,verify:check,...(wsl&&{wsl})};
   observeCreation(installation,event=>{
     if(!admitted&&event!=='initialized')throw new Rejection('incompatible_store');
     const now=inspect();

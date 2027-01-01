@@ -49,6 +49,7 @@ function commonDigests(files, prefix, expanded) {
   const modules = ['index', 'gateway-transport', 'gateway-wire', 'json', 'manifest',
     'session-exchange', 'live-window', 'contract-data', 'workspace', 'launch-contract'];
   if (expanded) modules.push('journal', 'server');
+  if (expanded && Object.hasOwn(pkg.exports, './recent-history')) modules.push('recent-history');
   const keys = modules.map(name => name === 'index' ? '.' : './' + name);
   assert.deepEqual(Object.keys(pkg.exports).sort(), keys.sort(), 'Unexpected common exports');
   const result = { version: pkg.version };

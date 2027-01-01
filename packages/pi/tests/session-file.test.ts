@@ -4,9 +4,23 @@ import { appendFile, mkdir, rm, stat, utimes, writeFile } from 'node:fs/promises
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PiHostService } from '../src/host.js';
-import { readSessionFile } from '../src/pi/discovery.js';
+import { readSessionFile, readSessionHeader } from '../src/pi/discovery.js';
 import { selectActiveBranch } from '../src/projection.js';
 import { createTestEnvironment, userEntry, writeSessionFixture } from './support/fake-runtime.js';
+
+test('locating a Pi session reads only its header and a real open still rejects a damaged body', async t => {
+  const env = await createTestEnvironment();
+  t.after(() => rm(env.root, { recursive: true, force: true }));
+  const header = { type: 'session', id: env.sessionId, cwd: env.workspace };
+  const line = JSON.stringify(header);
+  await writeFile(env.sessionFile, '\n' + line + '\r\n{bad\n' + 'x'.repeat(1024 * 1024));
+  const found = await readSessionHeader(env.sessionFile);
+  assert.equal(found.id, env.sessionId);
+  assert.equal(found.cwd, env.workspace);
+  await assert.rejects(readSessionFile(env.sessionFile), /malformed JSON at line 3/);
+  await writeFile(env.sessionFile, line);
+  await assert.rejects(readSessionHeader(env.sessionFile), { code: 'not_found' });
+});
 
 test('native JSONL keeps exact UTF-8, blank lines and a torn tail across read boundaries', async t => {
   const env = await createTestEnvironment();

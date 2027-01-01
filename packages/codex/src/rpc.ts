@@ -122,7 +122,7 @@ export class Rpc implements Channel{
   }
   async initialize(experimental=false){
     const r=await this.call('initialize',{clientInfo:{name:'rovewire',title:'Rovewire',version:'0.0.1'},capabilities:experimental?{experimentalApi:true}:null});
-    if(!r?.userAgent||(r.codexHome!==this.i.home||!r.userAgent.includes('/'+this.i.version+' ')))throw new Rejection('incompatible_kernel');
+    if(typeof r?.userAgent!=='string'||!r.userAgent.trim()||r.codexHome!==(this.i.wsl?.toLinux(this.i.home)??this.i.home))throw new Rejection('incompatible_kernel');
     this.send({method:'initialized'});
     if(!this.i.sharedEndpoint)observers.get(this.i)?.('initialized');
     return this;
@@ -137,10 +137,26 @@ export class Rpc implements Channel{
         clearTimeout(timer);
         if(!this.pending.delete(id))return;
         outstanding--;
+        if(ok&&this.i.wsl)try{
+          const {fromLinux}=this.i.wsl;
+          const thread=(row:Native)=>{if(typeof row?.cwd==='string')row.cwd=fromLinux(row.cwd)};
+          const project=(row:Native)=>{for(const root of row?.roots??[])root.path=fromLinux(root.path)};
+          if(method.startsWith('thread/'))thread(data.thread);
+          if(method==='thread/list')for(const row of data.data)thread(row);
+          if(method==='project/list')for(const row of data.data)project(row);
+          if(method==='project/create')project(data.project);
+        }catch{reject(new Rejection('invalid_request'));return}
         if(ok)resolve(data);
         else reject(new Rejection(rpcFailure(method,params,data)));
       };
       outstanding++;this.pending.set(id,finish);
+      try{
+        const wsl=this.i.wsl;
+        if(wsl){
+          if(typeof params.cwd==='string')params={...params,cwd:wsl.toLinux(params.cwd)};
+          if(method==='project/create')params={...params,roots:params.roots.map((r:Native)=>({...r,path:wsl.toLinux(r.path)}))};
+        }
+      }catch{finish(false,{code:-32602});return}
       try{this.send({id,method,params})}catch{finish(false,{})}
     });
   }

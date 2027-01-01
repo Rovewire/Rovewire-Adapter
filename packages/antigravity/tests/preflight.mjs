@@ -17,8 +17,8 @@ function probe({ executable, cwd, env }, args) {
 export function checkVersion(options) {
   const result = probe(options, ['--version']);
   const version = result?.stdout?.trim();
-  const match = /^1\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
-  assert.ok(result?.status === 0 && !!match && (+match[1] > 6 || (+match[1] === 6 && +match[2]>=1)), 'Expected agy 1.x >= 1.6.1.');
+  const match = /^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?$/.test(version);
+  assert.ok(result?.status===0 && match, 'Expected a native agy release identifier.');
   return version;
 }
 

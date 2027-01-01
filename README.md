@@ -37,6 +37,7 @@ separately. Adapter ZIPs exclude the host application, Gateway and Core.
 - [Managed host control](docs/managed-host-control.md) — registration, inventory, workspace access and shutdown.
 - [Contributing guide](CONTRIBUTING.md) — repository layout, per-package build/test workflow, coding rules, and PR checklist.
 - [Release contracts](docs/release-contracts.md) — discovery, launch, grant updates and independent Windows packages.
+- [Native history windows](docs/native-history-windows.md) — source limits, cursor verification and qualification tests for every adapter.
 - [Adapter authoring guide](docs/adapter-authoring-guide.md) — technical guide for implementing new Host Session R3 adapters (capability manifests, occupancy model, Reader/Writer process lifecycle, bounded live windows, interactions, and verification gates).
 - [Local R3 acceptance](docs/acceptance.md) — paired real-Gateway and real-host acceptance procedures.
 - [Migration notes](docs/migration.md) — import provenance and R3 cutover rules.
