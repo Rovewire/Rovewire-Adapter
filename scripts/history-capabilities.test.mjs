@@ -9,6 +9,11 @@ const read=path=>readFileSync(new URL('../'+path,import.meta.url),'utf8');
 test('every published adapter declares its history evidence and measurement boundary',()=>{
   assert.deepEqual(Object.keys(historyCapabilities).sort(),[...ids].sort());
   const guide=read('docs/native-history-windows.md');
+  // The two archive builders ship only exported common modules.
+  const pkg=JSON.parse(read('packages/common/package.json'));
+  assert.deepEqual(pkg.exports['./recent-history'],{
+    types:'./dist/recent-history.d.ts',default:'./dist/recent-history.js',
+  });
   for (const id of ids) {
     const manifest=JSON.parse(read('packages/'+id+'/adapter.json'));
     assert.equal(manifest.agent_id,id);

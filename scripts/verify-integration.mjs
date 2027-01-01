@@ -18,6 +18,7 @@ assert.equal(pkg.name, '@rovewire-labs/common');
 assert.equal(pkg.version, meta.version);
 const subpaths = ['.', './gateway-transport', './gateway-wire', './json', './manifest',
   './session-exchange', './live-window', './contract-data', './workspace', './launch-contract'];
+if (typeof api.recentWindow === 'function') subpaths.push('./recent-history');
 // The original five-adapter release predates the standalone session modules.
 const standalone = hasSessionHost ? { './journal': 'Journal', './server': 'serve' } : {};
 assert.deepEqual(Object.keys(pkg.exports).sort(), [...subpaths, ...Object.keys(standalone)].sort());
