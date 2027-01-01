@@ -474,7 +474,9 @@ if(driverName==='antigravity')test('a locally created headless session absent fr
       if(query.method==='session/list')return respond({sessions:[]});
       assert.equal(query.method,'session/load');
       assert.equal(query.params.sessionId,id);
-      assert.equal(query.params.cwd,install.workspaces.local.root);
+      // The native reader resolves the granted directory. Windows TEMP can
+      // use short names or a different spelling of the same directory.
+      assert.equal(query.params.cwd,fs.realpathSync.native(install.workspaces.local.root));
       for(const [sessionUpdate,text] of [['user_message_chunk',prompt],['agent_message_chunk',last]]) {
         send({method:'session/update',params:{sessionId:id,update:{sessionUpdate,content:{type:'text',text}}}});
       }
