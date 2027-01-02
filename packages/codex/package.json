@@ -1,6 +1,6 @@
 {
   "name": "@rovewire-labs/codex-rovewire",
-  "version": "0.0.2.26.1230.1",
+  "version": "0.0.3.27.0102.1",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
